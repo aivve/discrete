@@ -370,15 +370,13 @@ namespace CryptoNote
       Crypto::Hash h;
 
       // step 1: sing the block
-      
-      CachedBlock cb1(b);
-      BinaryArray ba = cb1.getBlockHashingBinaryArray();
-      h = Crypto::cn_fast_hash(ba.data(), ba.size());
 
+      CachedBlock sb(b);
+      BinaryArray ba = sb.getBlockHashingBinaryArray();
+      h = Crypto::cn_fast_hash(ba.data(), ba.size());
       try {
         Crypto::generate_signature(h, m_mine_address.spendPublicKey, m_mine_key, b.signature);
-      }
-      catch (std::exception& e) {
+      } catch (std::exception& e) {
         logger(WARNING) << "Signing failed: " << e.what();
       }
 

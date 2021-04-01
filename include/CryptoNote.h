@@ -109,11 +109,11 @@ struct BlockHeader {
 };
 
 struct BlockTemplate : public BlockHeader {
+  Transaction baseTransaction;
   AccountPublicAddress minerAddress;
   RewardProof rewardProof;
-  Crypto::Signature signature;
   ParentBlock parentBlock;
-  Transaction baseTransaction;
+  Crypto::Signature signature;
   std::vector<Crypto::Hash> transactionHashes;
 };
 

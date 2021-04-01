@@ -703,7 +703,9 @@ std::error_code Core::addBlock(const CachedBlock& cachedBlock, RawBlock&& rawBlo
   
   if (blockTemplate.majorVersion >= CryptoNote::BLOCK_MAJOR_VERSION_5) {
     // check block signature
-    if (!Crypto::check_signature(blockHash, blockTemplate.minerAddress.spendPublicKey, blockTemplate.signature))
+    BinaryArray ba = cachedBlock.getBlockHashingBinaryArray();
+    Crypto::Hash sigHash = Crypto::cn_fast_hash(ba.data(), ba.size());
+    if (!Crypto::check_signature(sigHash, blockTemplate.minerAddress.spendPublicKey, blockTemplate.signature))
     {
       logger(Logging::WARNING, Logging::BRIGHT_RED) << "Signature mismatch in block " << blockStr;
       return error::BlockValidationError::BLOCK_SIGNATURE_MISMATCH;
