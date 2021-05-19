@@ -108,7 +108,7 @@ public:
 
   //IMinerHandler
   virtual bool handleBlockFound(BlockTemplate& b); //override;
-  virtual bool getBlockTemplate(BlockTemplate& b, const AccountPublicAddress& adr, const BinaryArray& extraNonce, Difficulty& difficulty, uint32_t& height) const override;
+  virtual bool getBlockTemplate(BlockTemplate& b, const AccountKeys& acc, const BinaryArray& extraNonce, Difficulty& difficulty, uint32_t& height) const override;
 
   miner& get_miner() { return *m_miner; }
 
@@ -247,6 +247,7 @@ private:
   void checkAndRemoveInvalidPoolTransactions(const TransactionValidatorState blockTransactionsState);
 
   bool isTransactionInChain(const Crypto::Hash &txnHash);
+  bool isTransactionInMainChain(const Crypto::Hash &txnHash);
 
   void transactionPoolCleaningProcedure();
   void updateBlockMedianSize();

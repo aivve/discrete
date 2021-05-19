@@ -275,7 +275,7 @@ uint64_t Core::getBlockTimestampByIndex(uint32_t blockIndex) const {
   throwIfNotInitialized();
 
   auto timestamps = chainsLeaves[0]->getLastTimestamps(1, blockIndex, addGenesisBlock);
-  assert(!(timestamps.size() == 1));
+  //assert(!(timestamps.size() == 1));
 
   return timestamps[0];
 }
@@ -644,6 +644,12 @@ std::error_code Core::addBlock(const CachedBlock& cachedBlock, RawBlock&& rawBlo
       return error::BlockValidationError::TRANSACTIONS_INCONSISTENCY;
     }
 
+    if (cache->hasTransaction(transactionHash)) {
+      logger(Logging::WARNING) << "Block " << blockStr << " has a transaction " 
+                               << transactionHash << " that is already in blockchain";
+      return error::BlockValidationError::DUPLICATE_TRANSACTION;
+    }
+
     // check that there's no duplicate
     auto result = txBlobsHashes.insert(transactionHash);
     if (!result.second) {
@@ -673,21 +679,21 @@ std::error_code Core::addBlock(const CachedBlock& cachedBlock, RawBlock&& rawBlo
     cumulativeFee += fee;
   }
 
-  uint64_t reward = 0;
+  uint64_t expectedReward = 0;
   int64_t emissionChange = 0;
   auto alreadyGeneratedCoins = cache->getAlreadyGeneratedCoins(previousBlockIndex);
   auto lastBlocksSizes = cache->getLastBlocksSizes(currency.rewardBlocksWindow(), previousBlockIndex, addGenesisBlock);
   auto blocksSizeMedian = Common::medianValue(lastBlocksSizes);
 
   if (!currency.getBlockReward(blockTemplate.majorVersion, blocksSizeMedian,
-                               cumulativeBlockSize, alreadyGeneratedCoins, cumulativeFee, reward, emissionChange)) {
+                               cumulativeBlockSize, alreadyGeneratedCoins, cumulativeFee, expectedReward, emissionChange)) {
     logger(Logging::WARNING) << "Block " << blockStr << " has too big cumulative size";
     return error::BlockValidationError::CUMULATIVE_BLOCK_SIZE_TOO_BIG;
   }
 
-  if (minerReward != reward) {
+  if (minerReward != expectedReward) {
     logger(Logging::WARNING) << "Block reward mismatch for block " << blockStr
-                             << ". Expected reward: " << currency.formatAmount(reward) << ", got reward: " << currency.formatAmount(minerReward);
+                             << ". Expected reward: " << currency.formatAmount(expectedReward) << ", got reward: " << currency.formatAmount(minerReward);
     return error::BlockValidationError::BLOCK_REWARD_MISMATCH;
   }
 
@@ -702,6 +708,13 @@ std::error_code Core::addBlock(const CachedBlock& cachedBlock, RawBlock&& rawBlo
   }
   
   if (blockTemplate.majorVersion >= CryptoNote::BLOCK_MAJOR_VERSION_5) {
+    // check miner account
+    Crypto::PublicKey pub;
+    if (!secret_key_to_public_key(blockTemplate.minerViewKey, pub) && pub != blockTemplate.minerAddress.viewPublicKey) {
+      logger(Logging::WARNING, Logging::BRIGHT_RED) << "Miner address doesn't match miner's view key.";
+      return error::BlockValidationError::BLOCK_MINER_ADDRESS_MISMATCH;
+    }
+
     // check block signature
     BinaryArray ba = cachedBlock.getBlockHashingBinaryArray();
     Crypto::Hash sigHash = Crypto::cn_fast_hash(ba.data(), ba.size());
@@ -712,46 +725,22 @@ std::error_code Core::addBlock(const CachedBlock& cachedBlock, RawBlock&& rawBlo
     }
 
     // check that reward goes to the miner adddress
-    Crypto::PublicKey R = getTransactionPublicKeyFromExtra(blockTemplate.baseTransaction.extra);
-    if (Crypto::check_tx_proof(getObjectHash(blockTemplate.baseTransaction), R, blockTemplate.minerAddress.viewPublicKey, blockTemplate.rewardProof.rA, blockTemplate.rewardProof.sig))
-    {
-      // obtain key derivation by multiplying scalar 1 to the pubkey r*A included in the signature
-      Crypto::KeyDerivation derivation;
-      if (!Crypto::generate_key_derivation(blockTemplate.rewardProof.rA, Crypto::EllipticCurveScalar2SecretKey(Crypto::I), derivation)) {
-        logger(Logging::WARNING) << "Failed to generate key derivation in reward proof of block " << blockStr;
-        return error::BlockValidationError::BLOCK_REWARD_MISMATCH;
-      }
+    AccountKeys minerAcc;
+    minerAcc.address = blockTemplate.minerAddress;
+    minerAcc.viewSecretKey = blockTemplate.minerViewKey;
+    
+    uint64_t received = 0;
+    std::vector<size_t> outs;
 
-      // look for outputs
-      uint64_t received(0);
-      size_t keyIndex(0);
-      try {
-        for (const TransactionOutput& o : blockTemplate.baseTransaction.outputs) {
-          if (o.target.type() == typeid(KeyOutput)) {
-            const KeyOutput out_key = boost::get<KeyOutput>(o.target);
-            Crypto::PublicKey pubkey;
-            derive_public_key(derivation, keyIndex, blockTemplate.minerAddress.spendPublicKey, pubkey);
-            if (pubkey == out_key.key) {
-              received += o.amount;
-            }
-          }
-          ++keyIndex;
-        }
-      }
-      catch (...)
-      {
-        logger(Logging::WARNING) << "Unknown error during validation of the block reward " << blockStr;
-        return error::BlockValidationError::BLOCK_REWARD_MISMATCH;
-      }
-
-      if (reward != received) {
-        logger(Logging::WARNING) << "Miner address only got " << currency.formatAmount(received)
-          << " of expected " << currency.formatAmount(reward) << " in the block " << blockStr;
-        return error::BlockValidationError::BLOCK_REWARD_MISMATCH;
-      }
+    if (!lookup_acc_outs(minerAcc, blockTemplate.baseTransaction, outs, received)) {
+      logger(Logging::WARNING) << "Failed to lookup miner reward in block " << blockStr;
+      return error::BlockValidationError::BLOCK_REWARD_MISMATCH;
     }
-    else {
-      logger(Logging::WARNING) << "Miner reward destination mismatch in the block " << blockStr;
+
+    if (expectedReward != received) {
+      logger(Logging::WARNING) << "Block reward mismatch for block " << blockStr
+                               << ". Attached miner address only got " << currency.formatAmount(received)
+                               << " of expected " << currency.formatAmount(expectedReward);                               
       return error::BlockValidationError::BLOCK_REWARD_MISMATCH;
     }
   }
@@ -992,7 +981,7 @@ void Core::checkAndRemoveInvalidPoolTransactions(const TransactionValidatorState
     bool isValid = true;
 
     /* If the transaction is in the chain but somehow was not previously removed, fail */
-    if (isTransactionInChain(poolTxHash)) {
+    if (isTransactionInMainChain(poolTxHash)) {
       isValid = false;
     }
     /* If the transaction does not have the right number of mixins, fail */
@@ -1026,6 +1015,25 @@ bool Core::isTransactionInChain(const Crypto::Hash &txnHash) {
   if (segment != nullptr) {
     return true;
   }
+
+  return false;
+}
+
+/* This quickly finds out if a transaction is in the main chain somewhere */
+bool Core::isTransactionInMainChain(const Crypto::Hash &txnHash) {
+  assert(!chainsLeaves.empty());
+  assert(!chainsStorage.empty());
+
+  IBlockchainCache* segment = chainsLeaves[0];
+  assert(segment != nullptr);
+
+  do {
+    if (segment->hasTransaction(txnHash)) {
+      return true;
+    }
+
+    segment = segment->getParent();
+  } while (segment != nullptr);
 
   return false;
 }
@@ -1272,6 +1280,12 @@ bool Core::addTransactionToPool(CachedTransaction&& cachedTransaction) {
 bool Core::isTransactionValidForPool(const CachedTransaction& cachedTransaction, TransactionValidatorState& validatorState) {
   uint64_t fee = 0;
 
+  if (isTransactionInMainChain(cachedTransaction.getTransactionHash())) {
+    logger(Logging::DEBUGGING) << "Transaction " << cachedTransaction.getTransactionHash()
+      << " is already in blockchain, not valid for pool";
+    return false;
+  }
+
   if (auto validationResult = validateTransaction(cachedTransaction, validatorState, chainsLeaves[0], m_transactionValidationThreadPool, fee, getMinimalFee(), getTopBlockIndex(), true)) {
     logger(Logging::DEBUGGING) << "Transaction " << cachedTransaction.getTransactionHash()
       << " is not valid. Reason: " << validationResult.message();
@@ -1370,8 +1384,7 @@ bool Core::getPoolChangesLite(const Crypto::Hash& lastBlockHash, const std::vect
   return getTopBlockHash() == lastBlockHash;
 }
 
-bool Core::getBlockTemplate(BlockTemplate& b, const AccountPublicAddress& adr, const BinaryArray& extraNonce,
-                            Difficulty& difficulty, uint32_t& height) const {
+bool Core::getBlockTemplate(BlockTemplate& b, const AccountKeys& acc, const BinaryArray& extraNonce, Difficulty& difficulty, uint32_t& height) const {
   throwIfNotInitialized();
 
   height = getTopBlockIndex() + 1;
@@ -1444,7 +1457,7 @@ bool Core::getBlockTemplate(BlockTemplate& b, const AccountPublicAddress& adr, c
      expected block size
   */
   // make blocks coin-base tx looks close to real coinbase tx to get truthful blob size
-  bool r = currency.constructMinerTx(b.majorVersion, height, medianSize, alreadyGeneratedCoins, transactionsSize, fee, adr,
+  bool r = currency.constructMinerTx(b.majorVersion, height, medianSize, alreadyGeneratedCoins, transactionsSize, fee, acc.address,
                                      b.baseTransaction, tx_key, extraNonce, 14);
   if (!r) {
     logger(Logging::ERROR, Logging::BRIGHT_RED) << "Failed to construct miner tx, first chance";
@@ -1454,7 +1467,7 @@ bool Core::getBlockTemplate(BlockTemplate& b, const AccountPublicAddress& adr, c
   size_t cumulativeSize = transactionsSize + getObjectBinarySize(b.baseTransaction);
   const size_t TRIES_COUNT = 10;
   for (size_t tryCount = 0; tryCount < TRIES_COUNT; ++tryCount) {
-    r = currency.constructMinerTx(b.majorVersion, height, medianSize, alreadyGeneratedCoins, cumulativeSize, fee, adr,
+    r = currency.constructMinerTx(b.majorVersion, height, medianSize, alreadyGeneratedCoins, cumulativeSize, fee, acc.address,
                                   b.baseTransaction, tx_key, extraNonce, 14);
     if (!r) {
       logger(Logging::ERROR, Logging::BRIGHT_RED) << "Failed to construct miner tx, second chance";
@@ -1503,22 +1516,9 @@ bool Core::getBlockTemplate(BlockTemplate& b, const AccountPublicAddress& adr, c
       return false;
     }
 
-    // prove that specific miner address received the reward
     if (b.majorVersion >= BLOCK_MAJOR_VERSION_5) {
-      b.minerAddress = adr;
-      Crypto::KeyImage p = *reinterpret_cast<const Crypto::KeyImage*>(&adr.viewPublicKey);
-      Crypto::KeyImage k = *reinterpret_cast<const Crypto::KeyImage*>(&tx_key);
-      Crypto::KeyImage pk = Crypto::scalarmultKey(p, k);
-      Crypto::PublicKey R;
-      b.rewardProof.rA = reinterpret_cast<const PublicKey&>(pk);
-      Crypto::secret_key_to_public_key(tx_key, R);
-      try {
-        Crypto::generate_tx_proof(getObjectHash(b.baseTransaction), R, adr.viewPublicKey, b.rewardProof.rA, tx_key, b.rewardProof.sig);
-      }
-      catch (const std::runtime_error& e) {
-        logger(Logging::ERROR, Logging::BRIGHT_RED) << "Proof generation error: " << *e.what();
-        return false;
-      }
+        b.minerAddress = acc.address;
+        b.minerViewKey = acc.viewSecretKey;
     }
 
     return true;
@@ -2348,6 +2348,12 @@ BlockDetails Core::getBlockDetails(const Crypto::Hash& blockHash) const {
     blockDetails.totalFeeAmount += blockDetails.transactions.back().fee;
   }
 
+  if (blockDetails.majorVersion >= BLOCK_MAJOR_VERSION_5) {
+    blockDetails.minerAddress = blockTemplate.minerAddress;
+    blockDetails.minerViewKey = blockTemplate.minerViewKey;
+    blockDetails.minerSignature = blockTemplate.signature;
+  }
+
   return blockDetails;
 }
 
@@ -2384,7 +2390,8 @@ BlockDetailsShort Core::getBlockDetailsLite(const Crypto::Hash& blockHash) const
   uint64_t coinbaseTransactionSize = getObjectBinarySize(blockTemplate.baseTransaction);
   blockDetails.blockSize = blockBlobSize + sizes.front() - coinbaseTransactionSize;
   blockDetails.transactionsCount = blockTemplate.transactionHashes.size() + 1;
-
+  if (blockTemplate.majorVersion >= BLOCK_MAJOR_VERSION_5)
+    blockDetails.minerAddress = blockTemplate.minerAddress;
   return blockDetails;
 }
 
