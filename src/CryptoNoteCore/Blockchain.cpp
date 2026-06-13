@@ -40,6 +40,7 @@
 #include "PqValidation.h"
 #include "PqTxType.h"
 #include "crypto_pq/PqDerive.h"
+#include "crypto_pq/PqDsa.h"
 
 #include "../crypto/hash.h"
 
@@ -1267,22 +1268,21 @@ bool Blockchain::prevalidate_miner_transaction(const Block& b, uint32_t height) 
     logger(ERROR, BRIGHT_RED) << "Coinbase transaction in the block has no inputs";
     return false;
   }
-  if (b.majorVersion >= CryptoNote::BLOCK_MAJOR_VERSION_5) {
-    if (!(b.baseTransaction.outputs.size() == 1)) {
-      logger(ERROR, BRIGHT_RED) << "Only 1 output in coinbase transaction allowed";
-      return false;
-    }
-    if (!(b.baseTransaction.outputs[0].target.type() == typeid(KeyOutput))) {
-      logger(ERROR, BRIGHT_RED) << "Coinbase transaction in the block has the wrong output type";
-      return false;
-    }
+  // Discrete: coinbase is a PQ transaction with one PqOutput.
+  if (!(b.baseTransaction.outputs.size() == 1)) {
+    logger(ERROR, BRIGHT_RED) << "Only 1 output in coinbase transaction allowed";
+    return false;
+  }
+  if (!(b.baseTransaction.outputs[0].target.type() == typeid(PqOutput))) {
+    logger(ERROR, BRIGHT_RED) << "Coinbase transaction must have a PqOutput";
+    return false;
   }
   if (!(b.baseTransaction.signatures.empty())) {
-    logger(ERROR, BRIGHT_RED) << "Coinbase transaction in the block shouldn't have signatures";
+    logger(ERROR, BRIGHT_RED) << "Coinbase transaction must not have legacy ring signatures";
     return false;
   }
   if (!(b.baseTransaction.inputs[0].type() == typeid(BaseInput))) {
-    logger(ERROR, BRIGHT_RED) << "Coinbase transaction in the block has the wrong input type";
+    logger(ERROR, BRIGHT_RED) << "Coinbase transaction must have a BaseInput as first input";
     return false;
   }
   if (boost::get<BaseInput>(b.baseTransaction.inputs[0]).blockIndex != height) {
@@ -1349,20 +1349,41 @@ bool Blockchain::validate_miner_transaction(const Block& b, uint32_t height,
 }
 
 bool Blockchain::validate_block_signature(const Block& b, const Crypto::Hash& id, uint32_t height) {
-  if (b.majorVersion >= CryptoNote::BLOCK_MAJOR_VERSION_5) {
-    BinaryArray ba;
-    if (!get_block_hashing_blob(b, ba)) {
-      logger(ERROR, BRIGHT_RED) << "Failed to get_block_hashing_blob of block " << id
-                                 << " at height " << height;
-      return false;
-    }
-    Crypto::Hash sigHash = Crypto::cn_fast_hash(ba.data(), ba.size());
-    Crypto::PublicKey ephPubKey = boost::get<KeyOutput>(b.baseTransaction.outputs[0].target).key;
-    if (!Crypto::check_signature(sigHash, ephPubKey, b.signature)) {
-      logger(Logging::ERROR, Logging::BRIGHT_RED) << "Signature mismatch in block "
-        << id << " at height " << height;
-      return false;
-    }
+  // All Discrete blocks are v6+ with ML-DSA-65 block signature.
+  if (b.signature.size() != CryptoNote::PQ_SIGNATURE_SIZE) {
+    logger(ERROR, BRIGHT_RED) << "Block " << id << " at height " << height
+                               << " has wrong signature size " << b.signature.size();
+    return false;
+  }
+  if (b.baseTransaction.outputs.empty()) {
+    logger(ERROR, BRIGHT_RED) << "Block " << id << " has no coinbase outputs";
+    return false;
+  }
+
+  // Get miner spend pub from coinbase extra.
+  std::array<uint8_t, CryptoNote::PQ_AUTH_PUB_SIZE> spendPubBytes;
+  if (!getPqMinerSpendPubFromExtra(b.baseTransaction.extra, spendPubBytes)) {
+    logger(ERROR, BRIGHT_RED) << "Block " << id << " coinbase extra missing PQ miner spend pub";
+    return false;
+  }
+
+  // Compute signing hash over the base block blob (header + tx_tree + tx_count).
+  BinaryArray ba;
+  if (!get_block_hashing_blob(b, ba)) {
+    logger(ERROR, BRIGHT_RED) << "Failed to get_block_hashing_blob of block " << id;
+    return false;
+  }
+  Crypto::Hash sigHash = Crypto::cn_fast_hash(ba.data(), ba.size());
+
+  // Verify ML-DSA-65 signature.
+  CryptoPQ::DsaPublicKey spendPub;
+  std::copy(spendPubBytes.begin(), spendPubBytes.end(), spendPub.begin());
+  CryptoPQ::DsaSignature sig;
+  std::copy(b.signature.begin(), b.signature.end(), sig.begin());
+  if (!CryptoPQ::dsa_verify(spendPub, sigHash.data, sizeof(sigHash.data), sig)) {
+    logger(Logging::ERROR, Logging::BRIGHT_RED) << "ML-DSA block signature mismatch in block "
+      << id << " at height " << height;
+    return false;
   }
   return true;
 }
@@ -2100,69 +2121,31 @@ bool Blockchain::checkTransactionInputs(const Transaction& tx, uint32_t* pmax_us
 
 bool Blockchain::checkTransactionInputs(const Transaction& tx, const Crypto::Hash& tx_prefix_hash,
                                          uint32_t* pmax_used_block_height) {
-  // PQ (v2) transactions. TX_PQ references outputs by outpoint and carries no
-  // legacy signatures — its own pipeline. TX_BRIDGE has classical (ring-signed)
-  // KeyInputs, so after a height gate it flows through the classical loop below.
-  if (tx.version >= TRANSACTION_VERSION_PQ) {
+  // Discrete: only PQ transactions are accepted. TX_BRIDGE and legacy v1 are rejected.
+  if (tx.version == TRANSACTION_VERSION_PQ) {
     if (tx.txType == TX_PQ) {
       return checkPqInputs(tx, pmax_used_block_height);
     } else if (tx.txType == TX_FREE_REG) {
       return checkFreeRegInputs(tx, pmax_used_block_height);
-    } else if (tx.txType == TX_BRIDGE) {
-      if (getBlockMajorVersionForHeight(getCurrentBlockchainHeight()) < BLOCK_MAJOR_VERSION_6) {
-        logger(INFO, BRIGHT_WHITE) << "bridge transaction seen before v6 activation, rejected: "
-                                   << getObjectHash(tx);
-        return false;
-      }
-      // fall through to the classical KeyInput validation loop
+    } else if (tx.txType == TX_COINBASE) {
+      // Coinbase inputs are validated by block-level checks, not here.
+      return true;
     } else {
+      logger(ERROR, BRIGHT_RED) << "Unknown PQ tx type " << (int)tx.txType
+                                 << " in tx " << getObjectHash(tx);
       return false;
     }
   }
-
-  size_t inputIndex = 0;
-  if (pmax_used_block_height) *pmax_used_block_height = 0;
-
-  Crypto::Hash transactionHash = getObjectHash(tx);
-  for (const auto& txin : tx.inputs) {
-    assert(inputIndex < tx.signatures.size());
-    if (txin.type() == typeid(KeyInput)) {
-      const KeyInput& in_to_key = boost::get<KeyInput>(txin);
-      if (!(!in_to_key.outputIndexes.empty())) {
-        logger(ERROR, BRIGHT_RED) << "empty in_to_key.outputIndexes in transaction with id " << getObjectHash(tx);
-        return false;
-      }
-      if (have_tx_keyimg_as_spent(in_to_key.keyImage)) {
-        logger(DEBUGGING) << "Key image already spent in blockchain: " << Common::podToHex(in_to_key.keyImage);
-        return false;
-      }
-      if (!isInCheckpointZone(getCurrentBlockchainHeight())) {
-        if (!check_tx_input(in_to_key, tx_prefix_hash, tx.signatures[inputIndex], pmax_used_block_height)) {
-          logger(INFO, BRIGHT_WHITE) << "Failed to check input in transaction " << transactionHash;
-          return false;
-        }
-      }
-      ++inputIndex;
-    } else {
-      logger(INFO, BRIGHT_WHITE) << "Transaction << " << transactionHash
-        << " contains input of unsupported type.";
-      return false;
-    }
-  }
-  return true;
+  // All other versions (including ECC v1) are rejected.
+  logger(ERROR, BRIGHT_RED) << "Non-PQ transaction version " << (int)tx.version
+                             << " rejected in Discrete";
+  return false;
 }
 
 bool Blockchain::checkPqInputs(const Transaction& tx, uint32_t* pmax_used_block_height) {
   std::lock_guard<decltype(m_blockchain_lock)> lk(m_blockchain_lock);
   if (pmax_used_block_height) *pmax_used_block_height = 0;
-
-  // Height gate: PQ transactions are only valid once block major v6 is active.
-  uint32_t curHeight = getCurrentBlockchainHeight();
-  if (getBlockMajorVersionForHeight(curHeight) < BLOCK_MAJOR_VERSION_6) {
-    logger(INFO, BRIGHT_WHITE) << "PQ transaction seen before v6 activation, rejected: "
-                               << getObjectHash(tx);
-    return false;
-  }
+  // Discrete: PQ is active from genesis — no height gate needed.
 
   // Resolve each PqInput's referenced output from the chain.
   std::vector<PqResolvedInput> resolved;
@@ -2253,12 +2236,7 @@ bool Blockchain::getPqTransactionFee(const Transaction& tx, uint64_t& fee) {
 bool Blockchain::checkFreeRegInputs(const Transaction& tx, uint32_t* pmax_used_block_height) {
   std::lock_guard<decltype(m_blockchain_lock)> lk(m_blockchain_lock);
   if (pmax_used_block_height) *pmax_used_block_height = 0;
-
-  uint32_t curHeight = getCurrentBlockchainHeight();
-  if (getBlockMajorVersionForHeight(curHeight) < BLOCK_MAJOR_VERSION_6) {
-    logger(INFO, BRIGHT_WHITE) << "free-reg transaction before v6 activation, rejected";
-    return false;
-  }
+  // Discrete: free-reg is active from genesis.
 
   TransactionExtraPqAccountRegistration reg;
   TransactionExtraPow pow;
@@ -2979,16 +2957,11 @@ bool Blockchain::pushTransaction(BlockEntry& block, const Crypto::Hash& transact
   }
 
   // Record key outputs and fill global output indexes
+  // Discrete: all outputs are PqOutput; no KeyOutput global-index table is used.
+  // PQ inputs reference outputs directly by (prevTxid, prevOutIndex), not by
+  // amount + global index.
   auto& gidx = block.transactions[transactionIndex.transaction].m_global_output_indexes;
   gidx.resize(tx.outputs.size(), 0);
-  for (uint16_t o = 0; o < static_cast<uint16_t>(tx.outputs.size()); ++o) {
-    if (tx.outputs[o].target.type() == typeid(KeyOutput)) {
-      uint32_t globalIdx = m_db.getKeyOutputCount(tx.outputs[o].amount);
-      m_db.putKeyOutput(tx.outputs[o].amount, globalIdx,
-                        block.height, transactionIndex.transaction, o);
-      gidx[o] = globalIdx;
-    }
-  }
 
   // Record tx index
   m_db.putTxIndex(transactionHash, block.height, transactionIndex.transaction);
@@ -3001,16 +2974,7 @@ bool Blockchain::pushTransaction(BlockEntry& block, const Crypto::Hash& transact
     }
   }
 
-  // Record account registration (non-coinbase only, well-formed only)
-  if (transactionIndex.transaction != 0) {
-    TransactionExtraAccountRegistration reg;
-    if (getAccountRegistrationFromExtra(tx.extra, reg) &&
-        isWellFormedAccountRegistration(tx.extra)) {
-      m_db.putAccountRegistration(block.height, transactionIndex.transaction,
-                                  reg.spendPublicKey.data, reg.viewPublicKey.data);
-      invalidateAccountRegistrationsCountCache();
-    }
-  }
+  // ECC account registration (tag 0x04) is not used in Discrete; skip.
 
   // PQ account registration (tag 0x05) — FIRST-REGISTRATION-WINS. A registration
   // for an already-registered viewPub invalidates the tx (and the block). On a
@@ -3052,17 +3016,8 @@ bool Blockchain::pushTransaction(BlockEntry& block, const Crypto::Hash& transact
 void Blockchain::popTransaction(const Transaction& transaction,
                                  const Crypto::Hash& transactionHash,
                                  uint32_t blockHeight) {
-  // Remove key outputs in reverse output order
-  for (int o = static_cast<int>(transaction.outputs.size()) - 1; o >= 0; --o) {
-    const auto& out = transaction.outputs[o];
-    if (out.target.type() == typeid(KeyOutput)) {
-      if (!m_db.removeLastKeyOutput(out.amount)) {
-        logger(ERROR, BRIGHT_RED) << "Blockchain consistency broken - removeLastKeyOutput failed for amount=" << out.amount;
-      }
-    }
-  }
-
-  // Remove spent tags (classical key images AND PQ nullifiers) from the single
+  // Discrete: no KeyOutput global index to roll back — all outputs are PqOutput.
+  // Remove spent tags (PQ nullifiers) from the single
   // spent-key set. After this a rolled-back KeyInput's key image or a PqInput's
   // (auth_pub, rho_reveal) pair may re-enter on the competing chain.
   for (const auto& input : transaction.inputs) {

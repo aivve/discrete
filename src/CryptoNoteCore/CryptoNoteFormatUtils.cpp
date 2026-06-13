@@ -317,16 +317,18 @@ bool get_block_hashing_blob(const Block& b, BinaryArray& ba) {
 }
 
 bool get_signed_block_hashing_blob(const Block& b, BinaryArray& ba) {
-  if (!toBinaryArray(static_cast<const BlockHeader&>(b), ba)) {
+  if (!get_block_hashing_blob(b, ba)) {
     return false;
   }
-
-  Hash treeRootHash = get_tx_tree_hash(b);
-  ba.insert(ba.end(), treeRootHash.data, treeRootHash.data + 32);
-  auto transactionCount = asBinaryArray(Tools::get_varint_data(b.transactionHashes.size() + 1));
-  ba.insert(ba.end(), transactionCount.begin(), transactionCount.end());
-  BinaryArray sig = Common::asBinaryArray(std::string((const char *)&b.signature, sizeof(Crypto::Signature)));
-  ba.insert(ba.end(), sig.begin(), sig.end());
+  // Append SHA3-256(ML-DSA-65 block signature) — binds the PoW to the miner's
+  // signed commitment without including 3309 B in every PoW input blob.
+  if (!b.signature.empty()) {
+    Hash sigHash = cn_fast_hash(b.signature.data(), b.signature.size());
+    ba.insert(ba.end(), sigHash.data, sigHash.data + 32);
+  } else {
+    // Signature not yet computed (template construction): use zero hash.
+    ba.insert(ba.end(), 32, 0);
+  }
   return true;
 }
 

@@ -1,10 +1,8 @@
 // Copyright (c) 2012-2016, The CryptoNote developers, The Bytecoin developers
-// Copyright (c) 2014-2018, The Monero project
-// Copyright (c) 2014-2018, The Forknote developers
-// Copyright (c) 2018-2019, The TurtleCoin developers
 // Copyright (c) 2016-2026, The Karbo developers
+// Copyright (c) 2026, The Discrete developers
 //
-// This file is part of Karbo.
+// This file is part of Discrete — a post-quantum-only cryptocurrency.
 //
 // Karbo is free software: you can redistribute it and/or modify
 // it under the terms of the GNU Lesser General Public License as published by
@@ -41,11 +39,11 @@ const uint64_t CRYPTONOTE_MAX_BLOCK_NUMBER                   = 500000000;
 const uint64_t CRYPTONOTE_MAX_UNLOCK_HEIGHT_V6               = UINT64_C(10000000);
 const size_t   CRYPTONOTE_MAX_BLOCK_BLOB_SIZE                = 500000000;
 const size_t   CRYPTONOTE_MAX_TX_SIZE                        = 1000000000;
-const uint64_t CRYPTONOTE_PUBLIC_ADDRESS_BASE58_PREFIX       = 111; // addresses start with "K"
+// No legacy (ECC) address prefix — Discrete has no KeyOutput addresses.
 const uint64_t CRYPTONOTE_PUBLIC_PQ_ADDRESS_BASE58_PREFIX    = 0x8f; // PQ addresses start with "Q"
-const uint64_t CRYPTONOTE_TX_PROOF_BASE58_PREFIX             = 3576968; // (0x369488), starts with "Proof..."
-const uint64_t CRYPTONOTE_RESERVE_PROOF_BASE58_PREFIX        = 44907175188; // (0xa74ad1d14), starts with "RsrvPrf..."
-const uint64_t CRYPTONOTE_KEYS_SIGNATURE_BASE58_PREFIX       = 176103705; // (0xa7f2119), starts with "SigV1..."
+const uint64_t CRYPTONOTE_TX_PROOF_BASE58_PREFIX             = 3576968;
+const uint64_t CRYPTONOTE_RESERVE_PROOF_BASE58_PREFIX        = 44907175188;
+const uint64_t CRYPTONOTE_KEYS_SIGNATURE_BASE58_PREFIX       = 176103705;
 const size_t   CRYPTONOTE_MINED_MONEY_UNLOCK_WINDOW          = 10;
 const size_t   CRYPTONOTE_TX_SPENDABLE_AGE                   = 6;
 const uint64_t CRYPTONOTE_BLOCK_FUTURE_TIME_LIMIT            = DIFFICULTY_TARGET * 7;
@@ -69,19 +67,16 @@ const size_t   CRYPTONOTE_BLOCK_GRANTED_FULL_REWARD_ZONE_CURRENT = CRYPTONOTE_BL
 const size_t   CRYPTONOTE_COINBASE_BLOB_RESERVED_SIZE        = 600;
 const size_t   CRYPTONOTE_DISPLAY_DECIMAL_POINT              = 12;
 
-const uint64_t MINIMUM_FEE_V1                                = UINT64_C(100000000);
-const uint64_t MINIMUM_FEE_V2                                = UINT64_C(100000000000);
-const uint64_t MINIMUM_FEE_V3                                = UINT64_C(10000000000);
-const uint64_t MINIMUM_FEE                                   = MINIMUM_FEE_V3;
+// Single fee tier — no ECC-era ladder.
+const uint64_t MINIMUM_FEE                                   = UINT64_C(10000000000);
 const uint64_t MAXIMUM_FEE                                   = UINT64_C(100000000000);
 
 const uint64_t DEFAULT_DUST_THRESHOLD                        = UINT64_C(100000000);
-const uint64_t MIN_TX_MIXIN_SIZE                             = 2;
-const uint64_t MAX_TX_MIXIN_SIZE                             = 20;
-const uint64_t MAX_EXTRA_SIZE                                = 1024;
-// PQ account-registration tags carry a 1184-byte ML-KEM view key, which does
-// not fit in the legacy 1024-byte cap. From block major v6 (PQ activation) the
-// cap is raised to 4096; pre-fork blocks keep 1024 (no retroactive change).
+// No ring mixins in PQ; constants kept for compilation of legacy stubs.
+const uint64_t MIN_TX_MIXIN_SIZE                             = 0;
+const uint64_t MAX_TX_MIXIN_SIZE                             = 0;
+// All blocks are PQ blocks (v6+); only one extra-size cap applies.
+const uint64_t MAX_EXTRA_SIZE                                = 4096;
 const uint64_t MAX_EXTRA_SIZE_PQ                             = 4096;
 
 // PQ Phase 1 transaction limits (spec §1.2). These are consensus caps.
@@ -106,13 +101,10 @@ const size_t   DANDELION_STEMS                               = 2;
 const size_t   DANDELION_STEM_EMBARGO                        = 173;
 const uint8_t  DANDELION_STEM_TX_PROPAGATION_PROBABILITY     = 90;
 
-const size_t   DIFFICULTY_WINDOW                             = EXPECTED_NUMBER_OF_BLOCKS_PER_DAY; // blocks
-const size_t   DIFFICULTY_WINDOW_V2                          = 17;  // blocks
-const size_t   DIFFICULTY_WINDOW_V3                          = 60;  // blocks
-const size_t   DIFFICULTY_WINDOW_V4                          = 120; // blocks
-const size_t   DIFFICULTY_CUT                                = 60;  // timestamps to cut after sorting
-const size_t   DIFFICULTY_LAG                                = 15;  // !!!
-static_assert(2 * DIFFICULTY_CUT <= DIFFICULTY_WINDOW - 2, "Bad DIFFICULTY_WINDOW or DIFFICULTY_CUT");
+// LWMA-1 (V5) is the only difficulty algorithm; legacy windows removed.
+const size_t   DIFFICULTY_WINDOW                             = 60;  // LWMA-1 window (blocks)
+const size_t   DIFFICULTY_CUT                                = 0;   // unused in LWMA-1
+const size_t   DIFFICULTY_LAG                                = 0;   // unused in LWMA-1
 
 const size_t   MAX_BLOCK_SIZE_INITIAL                        = 1000000;
 const uint64_t MAX_BLOCK_SIZE_GROWTH_SPEED_NUMERATOR         = 100 * 1024;
@@ -125,21 +117,26 @@ const uint64_t CRYPTONOTE_MEMPOOL_TX_LIVETIME                = 60 * 60 * 24;    
 const uint64_t CRYPTONOTE_MEMPOOL_TX_FROM_ALT_BLOCK_LIVETIME = 60 * 60 * 24 * 7; //seconds, one week
 const uint64_t CRYPTONOTE_NUMBER_OF_PERIODS_TO_FORGET_TX_DELETED_FROM_POOL = 7;  // CRYPTONOTE_NUMBER_OF_PERIODS_TO_FORGET_TX_DELETED_FROM_POOL * CRYPTONOTE_MEMPOOL_TX_LIVETIME = time to forget tx
 
-const size_t   FUSION_TX_MAX_SIZE                            = CRYPTONOTE_BLOCK_GRANTED_FULL_REWARD_ZONE_V1 * 30 / 100;
-const size_t   FUSION_TX_MIN_INPUT_COUNT                     = 12;
-const size_t   FUSION_TX_MIN_IN_OUT_COUNT_RATIO              = 4;
+// No fusion (mixin-coalesce) transactions in PQ; constants kept for stubs.
+const size_t   FUSION_TX_MAX_SIZE                            = 0;
+const size_t   FUSION_TX_MIN_INPUT_COUNT                     = 0;
+const size_t   FUSION_TX_MIN_IN_OUT_COUNT_RATIO              = 0;
 
-const uint32_t UPGRADE_HEIGHT_V2                             = 60000;  // Block v2, pre-LWMA
-const uint32_t UPGRADE_HEIGHT_V3                             = 216000; // Block v3, LWMA1
-const uint32_t UPGRADE_HEIGHT_V3_1                           = 216394; // Min fee v2, cap max mixin
-const uint32_t UPGRADE_HEIGHT_V4                             = 266000; // Block v4, LWMA2, adaptive min fee, min mixin, disable slave merge mining
-const uint32_t UPGRADE_HEIGHT_V4_1                           = 300000; // LWMA3
-const uint32_t UPGRADE_HEIGHT_V4_2                           = 500000; // Fee per-byte for extra, ban unmixable denominations
-const uint32_t UPGRADE_HEIGHT_V4_3                           = 667000; // Fixed min fee + fee per-byte for extra
-const uint32_t UPGRADE_HEIGHT_V5                             = 700000; // Block v5, back to LWMA1+, Alt. Signed Proof-of-Work
-const uint32_t UPGRADE_HEIGHT_V6                             = 4294967294; // Block v6, PQ-plain (Phase 1) activation
-const uint32_t UPGRADE_HEIGHT_V7                             = 4294967294; // Block v7, reserved: PQ confidential amounts (Phase 2)
-const uint32_t UPGRADE_HEIGHT_V8                             = 4294967294; // Block v8, reserved: PQ unlinkable (Phase 3)
+// Discrete starts at block major v6 (PQ-only) from genesis.
+// All legacy upgrade heights are 0 — the chain has never been at an older
+// block version. Code that checks height >= UPGRADE_HEIGHT_Vx will correctly
+// evaluate to true for every block, including the genesis block.
+const uint32_t UPGRADE_HEIGHT_V2                             = 0;
+const uint32_t UPGRADE_HEIGHT_V3                             = 0;
+const uint32_t UPGRADE_HEIGHT_V3_1                           = 0;
+const uint32_t UPGRADE_HEIGHT_V4                             = 0;
+const uint32_t UPGRADE_HEIGHT_V4_1                           = 0;
+const uint32_t UPGRADE_HEIGHT_V4_2                           = 0;
+const uint32_t UPGRADE_HEIGHT_V4_3                           = 0;
+const uint32_t UPGRADE_HEIGHT_V5                             = 0;
+const uint32_t UPGRADE_HEIGHT_V6                             = 0; // PQ active from genesis
+const uint32_t UPGRADE_HEIGHT_V7                             = 4294967294; // reserved
+const uint32_t UPGRADE_HEIGHT_V8                             = 4294967294; // reserved
 
 const unsigned UPGRADE_VOTING_THRESHOLD                      = 90; // percent
 const uint32_t UPGRADE_VOTING_WINDOW                         = EXPECTED_NUMBER_OF_BLOCKS_PER_DAY;  // blocks
@@ -156,22 +153,13 @@ const char     P2P_NET_DATA_FILENAME[]                       = "p2pstate.bin";
 const char     MINER_CONFIG_FILE_NAME[]                      = "miner_conf.json";
 } // parameters
 
-const char     CRYPTONOTE_NAME[]                             = "karbowanec";
-const char     CRYPTONOTE_TICKER[]                           = "KRB";
-const char     GENESIS_COINBASE_TX_HEX[]                     = 
-"01"                                                                // tx version
-"0a"                                                                // unlock time
-"01"                                                                // vin length
-"ff"                                                                // vin type
-"00"                                                                // height
-"01"                                                                // vout length
-"fac484c69cd608"                                                    // output #1 amount
-"02"                                                                // output #1 type
-"9b2e4c0281c0b02e7c53291a94d1d0cbff8883f8024f5142ee494ffbbd088071"  // output #1 key (stealth address)
-"21"                                                                // extra length in bytes
-"01"                                                                // extra pubkey tag
-"f904925cc23f86f9f3565188862275dc556a9bdfb6aec22c5aca7f0177c45ba8"; // tx pubkey
-const char     DNS_CHECKPOINTS_HOST[]                        = "checkpoints.karbo.org";
+const char     CRYPTONOTE_NAME[]                             = "discrete";
+const char     CRYPTONOTE_TICKER[]                           = "DISC";
+// TODO: regenerate genesis coinbase using PQ coinbase constructor once
+// PQ address generation tooling is ready. This hex is a placeholder that
+// will be replaced before mainnet launch.
+const char     GENESIS_COINBASE_TX_HEX[]                     = "PLACEHOLDER";
+const char     DNS_CHECKPOINTS_HOST[]                        = "checkpoints.discrete.network";
 
 // Approved signer addresses for DNS checkpoint records.
 //
@@ -214,33 +202,28 @@ const char     DNS_CHECKPOINTS_HOST[]                        = "checkpoints.karb
 // COUNT auto-track the entry count via sizeof, requires no manual sizing,
 // and works for any count including zero (MSVC rejects zero-element C
 // arrays, but a one-element `{ nullptr }` is well-formed).
+// TODO: replace with PQ (ML-DSA) checkpoint signer addresses once tooling is ready.
 constexpr const char* const DNS_CHECKPOINT_SIGNERS[]         = {
-  // "Kxxx...maintainer-1-address...",
-  // "Kxxx...maintainer-2-address...",
-  "Kdns13W9JuUHg8D12yWk9CSMREzZRw5bzFP4qHuMuAYtDwdgQbCdFJJMZEn6iPuZuAMRDuY5S4QcWTj55P7aYfP2SXtTQz7",
-  nullptr   // sentinel — must remain the final entry
+  nullptr   // sentinel — no signers provisioned yet
 };
 constexpr size_t DNS_CHECKPOINT_SIGNERS_COUNT                =
   (sizeof(DNS_CHECKPOINT_SIGNERS) / sizeof(DNS_CHECKPOINT_SIGNERS[0])) - 1;
 
-const uint8_t  CURRENT_TRANSACTION_VERSION                   =  1;
-// Post-quantum transaction family (Phase 1, plain amounts). On this CT-less
-// branch PQ is the next free transaction version after plain v1, and activates
-// at block major v6 (the previously reserved, never-activated slot).
-const uint8_t  TRANSACTION_VERSION_PQ                        =  2;
-const uint8_t  BLOCK_MAJOR_VERSION_1                         =  1;
-const uint8_t  BLOCK_MAJOR_VERSION_2                         =  2;
-const uint8_t  BLOCK_MAJOR_VERSION_3                         =  3;
-const uint8_t  BLOCK_MAJOR_VERSION_4                         =  4;
-const uint8_t  BLOCK_MAJOR_VERSION_5                         =  5;
-const uint8_t  BLOCK_MAJOR_VERSION_6                         =  6;  // PQ-plain (Phase 1) activation
-const uint8_t  BLOCK_MAJOR_VERSION_7                         =  7;  // reserved: PQ confidential amounts (Phase 2)
-const uint8_t  BLOCK_MAJOR_VERSION_8                         =  8;  // reserved: PQ unlinkable (Phase 3)
+// Discrete has only one transaction version: PQ (plain amounts, ML-DSA + ML-KEM).
+// Legacy v1 (ECC ring-sig) transactions are not accepted on this chain.
+const uint8_t  TRANSACTION_VERSION_PQ                        =  1;
+const uint8_t  CURRENT_TRANSACTION_VERSION                   =  TRANSACTION_VERSION_PQ;
 
-// Version-gated extra-size cap. Behaviour-preserving for all historical
-// (< v6) blocks; loosened to MAX_EXTRA_SIZE_PQ only from the PQ fork onward.
-inline uint64_t maxExtraSize(uint8_t blockMajorVersion) {
-  return blockMajorVersion >= BLOCK_MAJOR_VERSION_6 ? parameters::MAX_EXTRA_SIZE_PQ : parameters::MAX_EXTRA_SIZE;
+// Discrete starts at block major version 6 from genesis.
+// Legacy block versions 1-5 never exist on this chain.
+const uint8_t  BLOCK_MAJOR_VERSION_1                         =  6;  // alias: genesis version
+const uint8_t  BLOCK_MAJOR_VERSION_6                         =  6;  // PQ-only (from genesis)
+const uint8_t  BLOCK_MAJOR_VERSION_7                         =  7;  // reserved: PQ confidential amounts
+const uint8_t  BLOCK_MAJOR_VERSION_8                         =  8;  // reserved: PQ unlinkable
+
+// All blocks are v6+; extra size cap is always the PQ limit.
+inline uint64_t maxExtraSize(uint8_t /*blockMajorVersion*/) {
+  return parameters::MAX_EXTRA_SIZE_PQ;
 }
 const uint8_t  BLOCK_MINOR_VERSION_0                         =  0;
 const uint8_t  BLOCK_MINOR_VERSION_1                         =  1;
@@ -249,13 +232,13 @@ const size_t   BLOCKS_IDS_SYNCHRONIZING_DEFAULT_COUNT        =  10000;  //by def
 const size_t   BLOCKS_SYNCHRONIZING_DEFAULT_COUNT            =  128;    //by default, blocks count in blocks downloading
 const size_t   COMMAND_RPC_GET_BLOCKS_FAST_MAX_COUNT         =  1000;
 
-const int      P2P_DEFAULT_PORT                              =  32347;
-const int      RPC_DEFAULT_PORT                              =  32348;
-const int      RPC_DEFAULT_SSL_PORT                          =  32448;
-const int      WALLET_RPC_DEFAULT_PORT                       =  15000;
-const int      WALLET_RPC_DEFAULT_SSL_PORT                   =  15100;
-const int      GATE_RPC_DEFAULT_PORT                         =  16000;
-const int      GATE_RPC_DEFAULT_SSL_PORT                     =  16100;
+const int      P2P_DEFAULT_PORT                              =  41747;
+const int      RPC_DEFAULT_PORT                              =  41748;
+const int      RPC_DEFAULT_SSL_PORT                          =  41848;
+const int      WALLET_RPC_DEFAULT_PORT                       =  41749;
+const int      WALLET_RPC_DEFAULT_SSL_PORT                   =  41849;
+const int      GATE_RPC_DEFAULT_PORT                         =  41750;
+const int      GATE_RPC_DEFAULT_SSL_PORT                     =  41850;
 const char     RPC_DEFAULT_CHAIN_FILE[]                      = "rpc_server.crt";
 const char     RPC_DEFAULT_KEY_FILE[]                        = "rpc_server.key";
 
@@ -298,12 +281,10 @@ const uint32_t P2P_IDLE_CONNECTION_KILL_INTERVAL             = (5 * 60);      //
 
 const char     P2P_STAT_TRUSTED_PUB_KEY[]                    = "8f80f9a5a434a9f1510d13336228debfee9c918ce505efe225d8c94d045fa115";
 
+// TODO: replace with Discrete seed nodes.
 const char* const SEED_NODES[] = {
-  "seed1.karbowanec.com:32347",
-  "seed2.karbowanec.com:32347",
-  "seed.karbo.org:32347",
-  "seed.karbo.io:32347",
-  "108.61.198.115:32347"
+  "seed1.discrete.network:41747",
+  "seed2.discrete.network:41747",
 };
 
 } // CryptoNote

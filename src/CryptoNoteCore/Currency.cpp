@@ -32,6 +32,8 @@
 #include "CryptoNoteTools.h"
 #include "TransactionExtra.h"
 #include "UpgradeDetector.h"
+#include "crypto_pq/PqOutputBuilder.h"
+#include "crypto_pq/PqHash.h"
 
 #undef ERROR
 
@@ -215,23 +217,35 @@ namespace CryptoNote {
   }
 
   bool Currency::constructMinerTx(uint8_t blockMajorVersion, uint32_t height, size_t medianSize, uint64_t alreadyGeneratedCoins, size_t currentBlockSize,
-    uint64_t fee, const AccountPublicAddress& minerAddress, Transaction& tx, Crypto::SecretKey& txKey, const BinaryArray& extraNonce/* = BinaryArray()*/, size_t maxOuts/* = 1*/) const {
+    uint64_t fee, const AccountPublicAddress& /*minerAddress_ECC_unused*/, Transaction& tx, Crypto::SecretKey& /*txKey_unused*/, const BinaryArray& extraNonce/* = BinaryArray()*/, size_t /*maxOuts*/) const {
+    // ECC miner address path is dead on Discrete. Caller must use the PqAddress overload.
+    // This stub exists only so legacy callers (e.g. test harness) compile.
+    logger(ERROR, BRIGHT_RED) << "constructMinerTx: ECC miner address not supported in Discrete; use the PqAddress overload";
+    return false;
+  }
+
+  bool Currency::constructMinerTxPq(uint8_t blockMajorVersion, uint32_t height, size_t medianSize,
+    uint64_t alreadyGeneratedCoins, size_t currentBlockSize, uint64_t fee,
+    const CryptoPQ::KemPublicKey& minerViewPub,
+    const CryptoPQ::DsaPublicKey& minerSpendPub,
+    Transaction& tx,
+    const BinaryArray& extraNonce) const {
 
     tx.inputs.clear();
     tx.outputs.clear();
     tx.extra.clear();
+    tx.signatures.clear();
 
-    KeyPair txkey = generateKeyPair();
-    addTransactionPublicKeyToExtra(tx.extra, txkey.publicKey);
-    if (!extraNonce.empty()) {
-      if (!addExtraNonceToTransactionExtra(tx.extra, extraNonce)) {
-        return false;
-      }
-    }
+    tx.version   = TRANSACTION_VERSION_PQ;
+    tx.txType    = TX_COINBASE;
+    tx.unlockTime = height + minedMoneyUnlockWindow();
 
+    // Coinbase input: block height.
     BaseInput in;
     in.blockIndex = height;
+    tx.inputs.push_back(in);
 
+    // Block reward calculation.
     uint64_t blockReward;
     int64_t emissionChange;
     if (!getBlockReward(blockMajorVersion, medianSize, currentBlockSize, alreadyGeneratedCoins, fee, blockReward, emissionChange)) {
@@ -239,59 +253,29 @@ namespace CryptoNote {
       return false;
     }
 
-    std::vector<uint64_t> outAmounts;
-    decompose_amount_into_digits(blockReward, UINT64_C(0),
-      [&outAmounts](uint64_t a_chunk) { outAmounts.push_back(a_chunk); },
-      [&outAmounts](uint64_t a_dust) { outAmounts.push_back(a_dust); });
+    // Single PQ output to the miner's address.
+    // inputsHash = zeros (coinbase has no PQ inputs, no prior outpoints).
+    CryptoPQ::Hash256 inputsHash{};
+    CryptoPQ::PqBuiltOutput built = CryptoPQ::buildPqOutput(
+        minerViewPub, minerSpendPub, inputsHash, /*outputIndex=*/0, blockReward);
 
-    if (!(1 <= maxOuts)) { logger(ERROR, BRIGHT_RED) << "max_out must be non-zero"; return false; }
-    while (maxOuts < outAmounts.size()) {
-      outAmounts[outAmounts.size() - 2] += outAmounts.back();
-      outAmounts.resize(outAmounts.size() - 1);
+    PqOutput po;
+    po.kemCt.assign(built.kemCt.begin(), built.kemCt.end());
+    po.encPayload = built.encPayload;
+    std::memcpy(po.spendCommit.data, built.spendCommit.data(), 32);
+
+    TransactionOutput out;
+    out.amount = blockReward;
+    out.target = std::move(po);
+    tx.outputs.push_back(std::move(out));
+
+    // Extra: miner ML-DSA spend pub key (used by validate_block_signature).
+    addPqMinerSpendPubToExtra(tx.extra, minerSpendPub);
+
+    if (!extraNonce.empty()) {
+      addExtraNonceToTransactionExtra(tx.extra, extraNonce);
     }
 
-    uint64_t summaryAmounts = 0;
-    for (size_t no = 0; no < outAmounts.size(); no++) {
-      Crypto::KeyDerivation derivation = boost::value_initialized<Crypto::KeyDerivation>();
-      Crypto::PublicKey outEphemeralPubKey = boost::value_initialized<Crypto::PublicKey>();
-
-      bool r = Crypto::generate_key_derivation(minerAddress.viewPublicKey, txkey.secretKey, derivation);
-
-      if (!(r)) {
-        logger(ERROR, BRIGHT_RED)
-          << "while creating outs: failed to generate_key_derivation("
-          << minerAddress.viewPublicKey << ", " << txkey.secretKey << ")";
-        return false;
-      }
-
-      r = Crypto::derive_public_key(derivation, no, minerAddress.spendPublicKey, outEphemeralPubKey);
-
-      if (!(r)) {
-        logger(ERROR, BRIGHT_RED)
-          << "while creating outs: failed to derive_public_key("
-          << derivation << ", " << no << ", "
-          << minerAddress.spendPublicKey << ")";
-        return false;
-      }
-
-      KeyOutput tk;
-      tk.key = outEphemeralPubKey;
-
-      TransactionOutput out;
-      summaryAmounts += out.amount = outAmounts[no];
-      out.target = tk;
-      tx.outputs.push_back(out);
-    }
-
-    if (!(summaryAmounts == blockReward)) {
-      logger(ERROR, BRIGHT_RED) << "Failed to construct miner tx, summaryAmounts = " << summaryAmounts << " not equal blockReward = " << blockReward;
-      return false;
-    }
-
-    tx.version = CURRENT_TRANSACTION_VERSION;
-    //lock
-    tx.unlockTime = height + minedMoneyUnlockWindow();
-    tx.inputs.push_back(in);
     return true;
   }
 
@@ -435,21 +419,9 @@ namespace CryptoNote {
 
   Difficulty Currency::nextDifficulty(uint32_t height, uint8_t blockMajorVersion, std::vector<uint64_t> timestamps,
     std::vector<Difficulty> cumulativeDifficulties) const {
-    if (blockMajorVersion >= BLOCK_MAJOR_VERSION_5) {
-      return nextDifficultyV5(height, blockMajorVersion, timestamps, cumulativeDifficulties);
-    }
-    else if (blockMajorVersion == BLOCK_MAJOR_VERSION_4) {
-      return nextDifficultyV4(height, blockMajorVersion, timestamps, cumulativeDifficulties);
-    }
-    else if (blockMajorVersion == BLOCK_MAJOR_VERSION_3) {
-      return nextDifficultyV3(timestamps, cumulativeDifficulties);
-    }
-    else if (blockMajorVersion == BLOCK_MAJOR_VERSION_2) {
-      return nextDifficultyV2(timestamps, cumulativeDifficulties);
-    }
-    else {
-      return nextDifficultyV1(timestamps, cumulativeDifficulties);
-    }
+    // Discrete: LWMA-1 (V5) is the sole difficulty algorithm from genesis.
+    (void)blockMajorVersion;
+    return nextDifficultyV5(height, blockMajorVersion, timestamps, cumulativeDifficulties);
   }
 
   Difficulty Currency::nextDifficultyV1(std::vector<uint64_t> timestamps,

@@ -38,6 +38,7 @@
 
 #include "CryptoNoteFormatUtils.h"
 #include "TransactionExtra.h"
+#include "crypto_pq/PqDsa.h"
 
 #undef ERROR
 
@@ -244,8 +245,20 @@ namespace CryptoNote
     return !m_stop;
   }
   //-----------------------------------------------------------------------------------------------------
+  bool miner::startPq(const CryptoPQ::KemPublicKey& viewPub,
+                      const CryptoPQ::DsaPublicKey& spendPub,
+                      const CryptoPQ::DsaSecretKey& spendSk,
+                      size_t threads_count) {
+    m_pq_view_pub   = viewPub;
+    m_pq_spend_pub  = spendPub;
+    m_pq_spend_sk   = spendSk;
+    m_pq_keys_set   = true;
+    // Delegate to the common threading setup (with a dummy ECC account).
+    return start(AccountKeys{}, threads_count);
+  }
+
   bool miner::start(const AccountKeys& acc, size_t threads_count)
-  {   
+  {
     if (is_mining()) {
       logger(ERROR) << "Starting miner but it's already started";
       return false;
@@ -447,29 +460,25 @@ namespace CryptoNote
 
       b.nonce = nonce;
 
-      // step 1: sign the block
-      if (b.majorVersion >= CryptoNote::BLOCK_MAJOR_VERSION_5) {
-        BinaryArray ba;
-        if (!get_block_hashing_blob(b, ba)) {
-          logger(ERROR) << "get_block_hashing_blob for signature failed.";
-          m_stop = true;
-        }
-        Crypto::Hash h = Crypto::cn_fast_hash(ba.data(), ba.size());
+      // step 1: sign the block with miner's ML-DSA-65 spend key.
+      if (!m_pq_keys_set) {
+        logger(ERROR) << "PQ miner keys not set — call startPq() before mining.";
+        m_stop = true;
+      }
+      if (!m_stop) {
         try {
-          Crypto::PublicKey txPublicKey = getTransactionPublicKeyFromExtra(b.baseTransaction.extra);
-          Crypto::KeyDerivation derivation;
-          if (!Crypto::generate_key_derivation(txPublicKey, m_mine_account.viewSecretKey, derivation)) {
-            logger(WARNING) << "failed to generate_key_derivation for block signature";
+          BinaryArray ba;
+          if (!get_block_hashing_blob(b, ba)) {
+            logger(ERROR) << "get_block_hashing_blob for PQ block signature failed.";
             m_stop = true;
+          } else {
+            Crypto::Hash h = Crypto::cn_fast_hash(ba.data(), ba.size());
+            CryptoPQ::DsaSignature sig = CryptoPQ::dsa_sign(
+                m_pq_spend_sk, h.data, sizeof(h.data));
+            b.signature.assign(sig.begin(), sig.end());
           }
-          Crypto::SecretKey ephSecKey;
-          Crypto::derive_secret_key(derivation, 0, m_mine_account.spendSecretKey, ephSecKey);
-          Crypto::PublicKey ephPubKey = boost::get<KeyOutput>(b.baseTransaction.outputs[0].target).key;
-
-          Crypto::generate_signature(h, ephPubKey, ephSecKey, b.signature);
-        }
-        catch (std::exception& e) {
-          logger(WARNING) << "Signing block failed: " << e.what();
+        } catch (const std::exception& e) {
+          logger(WARNING) << "PQ block signing failed: " << e.what();
           m_stop = true;
         }
       }

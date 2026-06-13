@@ -575,29 +575,9 @@ bool Core::get_block_template(Block& b, const AccountKeys& acc, Difficulty& diff
       return false;
     }
 
-    if (b.majorVersion == BLOCK_MAJOR_VERSION_1) {
-      b.minorVersion = m_currency.upgradeHeight(BLOCK_MAJOR_VERSION_2) == UpgradeDetectorBase::UNDEF_HEIGHT ? BLOCK_MINOR_VERSION_1 : BLOCK_MINOR_VERSION_0;
-    } else if (b.majorVersion == BLOCK_MAJOR_VERSION_2 || b.majorVersion == BLOCK_MAJOR_VERSION_3) {
-      if (m_currency.upgradeHeight(BLOCK_MAJOR_VERSION_3) == UpgradeDetectorBase::UNDEF_HEIGHT) {
-        b.minorVersion = b.majorVersion == BLOCK_MAJOR_VERSION_2 ? BLOCK_MINOR_VERSION_1 : BLOCK_MINOR_VERSION_0;
-      } else {
-        b.minorVersion = BLOCK_MINOR_VERSION_0;
-      }
-
-      b.parentBlock.majorVersion = BLOCK_MAJOR_VERSION_1;
-      b.parentBlock.minorVersion = BLOCK_MINOR_VERSION_0;
-      b.parentBlock.transactionCount = 1;
-      TransactionExtraMergeMiningTag mm_tag = boost::value_initialized<decltype(mm_tag)>();
-
-      if (!appendMergeMiningTagToExtra(b.parentBlock.baseTransaction.extra, mm_tag)) {
-        logger(ERROR, BRIGHT_RED) << "Failed to append merge mining tag to extra of the parent block miner transaction";
-        return false;
-      }
-    } else if (b.majorVersion == BLOCK_MAJOR_VERSION_4) {
-      b.minorVersion = m_currency.upgradeHeight(BLOCK_MAJOR_VERSION_4) == UpgradeDetectorBase::UNDEF_HEIGHT ? BLOCK_MINOR_VERSION_1 : BLOCK_MINOR_VERSION_0;
-    } else if (b.majorVersion >= BLOCK_MAJOR_VERSION_5) {
-      b.minorVersion = m_currency.upgradeHeight(BLOCK_MAJOR_VERSION_5) == UpgradeDetectorBase::UNDEF_HEIGHT ? BLOCK_MINOR_VERSION_1 : BLOCK_MINOR_VERSION_0;
-    }
+    // Discrete: always block major v6, no parent block, no merge mining.
+    b.majorVersion = BLOCK_MAJOR_VERSION_6;
+    b.minorVersion = BLOCK_MINOR_VERSION_0;
 
     // Don't generate a block template with invalid timestamp
     // Fix by Jagerman
@@ -673,6 +653,71 @@ bool Core::get_block_template(Block& b, const AccountKeys& acc, Difficulty& diff
 
   logger(ERROR, BRIGHT_RED) <<
     "Failed to create_block_template with " << 10 << " tries";
+  return false;
+}
+
+bool Core::get_block_template_pq(Block& b, const CryptoPQ::KemPublicKey& viewPub,
+                                  const CryptoPQ::DsaPublicKey& spendPub,
+                                  Difficulty& diffic, uint32_t& height,
+                                  const BinaryArray& ex_nonce) {
+  size_t median_size;
+  uint64_t already_generated_coins;
+
+  {
+    LockedBlockchainStorage blockchainLock(m_blockchain);
+    height = m_blockchain.getCurrentBlockchainHeight();
+    b = boost::value_initialized<Block>();
+    b.majorVersion = BLOCK_MAJOR_VERSION_6;  // Discrete: always v6
+    b.minorVersion = BLOCK_MINOR_VERSION_0;
+    b.previousBlockHash = get_tail_id();
+    b.timestamp = time(nullptr);
+    diffic = m_blockchain.getDifficultyForNextBlock(b.previousBlockHash);
+    if (!diffic) {
+      logger(ERROR, BRIGHT_RED) << "difficulty overhead.";
+      return false;
+    }
+
+    if (height >= m_currency.timestampCheckWindow(b.majorVersion)) {
+      std::vector<uint64_t> timestamps;
+      for (uint32_t offset = height - static_cast<uint32_t>(m_currency.timestampCheckWindow(b.majorVersion));
+           offset < height; ++offset) {
+        timestamps.push_back(m_blockchain.getBlockTimestamp(offset));
+      }
+      uint64_t median_ts = Common::medianValue(timestamps);
+      if (b.timestamp < median_ts) {
+        b.timestamp = median_ts;
+      }
+    }
+
+    median_size = m_blockchain.getCurrentCumulativeBlocksizeLimit() / 2;
+    already_generated_coins = m_blockchain.getCoinsInCirculation();
+  }
+
+  size_t txs_size;
+  uint64_t fee;
+  if (!m_mempool.fill_block_template(b, median_size, m_currency.maxBlockCumulativeSize(height), already_generated_coins, txs_size, fee)) {
+    return false;
+  }
+
+  // PQ coinbase construction.
+  bool r = m_currency.constructMinerTxPq(b.majorVersion, height, median_size, already_generated_coins, txs_size, fee, viewPub, spendPub, b.baseTransaction, ex_nonce);
+  if (!r) {
+    logger(ERROR, BRIGHT_RED) << "Failed to construct PQ miner tx (first chance)";
+    return false;
+  }
+
+  size_t cumulative_size = txs_size + getObjectBinarySize(b.baseTransaction);
+  for (size_t try_count = 0; try_count != 10; ++try_count) {
+    r = m_currency.constructMinerTxPq(b.majorVersion, height, median_size, already_generated_coins, cumulative_size, fee, viewPub, spendPub, b.baseTransaction, ex_nonce);
+    if (!r) { logger(ERROR, BRIGHT_RED) << "Failed to construct PQ miner tx (retry)"; return false; }
+    size_t coinbase_blob_size = getObjectBinarySize(b.baseTransaction);
+    if (coinbase_blob_size <= cumulative_size - txs_size) {
+      return true;
+    }
+    cumulative_size = txs_size + coinbase_blob_size;
+  }
+
+  logger(ERROR, BRIGHT_RED) << "Failed to create PQ block template after 10 tries";
   return false;
 }
 

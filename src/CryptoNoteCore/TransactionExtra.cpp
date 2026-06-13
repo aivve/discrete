@@ -119,6 +119,13 @@ bool parseTransactionExtra(const std::vector<uint8_t> &transactionExtra, std::ve
         transactionExtraFields.push_back(pow);
         break;
       }
+
+      case TX_EXTRA_TAG_PQ_MINER_SPEND_PUB: {
+        TransactionExtraPqMinerSpendPub minerKey;
+        read(iss, minerKey.spendPub.data(), minerKey.spendPub.size());
+        transactionExtraFields.push_back(minerKey);
+        break;
+      }
       }
     }
   } catch (std::exception &) {
@@ -418,9 +425,28 @@ bool isPowTagLastField(const std::vector<uint8_t>& tx_extra) {
       ++powCount;
     }
   }
-  // Fields are parsed in wire order, so back() is the last field on the wire.
   return powCount == 1 && extraFields.back().type() == typeid(TransactionExtraPow);
 }
 
+bool addPqMinerSpendPubToExtra(std::vector<uint8_t>& tx_extra,
+                               const std::array<uint8_t, TX_EXTRA_PQ_SPEND_PUBKEY_SIZE>& spendPub) {
+  tx_extra.push_back(TX_EXTRA_TAG_PQ_MINER_SPEND_PUB);
+  tx_extra.insert(tx_extra.end(), spendPub.begin(), spendPub.end());
+  return true;
+}
+
+bool getPqMinerSpendPubFromExtra(const std::vector<uint8_t>& tx_extra,
+                                 std::array<uint8_t, TX_EXTRA_PQ_SPEND_PUBKEY_SIZE>& spendPub) {
+  std::vector<TransactionExtraField> fields;
+  if (!parseTransactionExtra(tx_extra, fields)) {
+    return false;
+  }
+  TransactionExtraPqMinerSpendPub field;
+  if (!findTransactionExtraFieldByType(fields, field)) {
+    return false;
+  }
+  spendPub = field.spendPub;
+  return true;
+}
 
 }

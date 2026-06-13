@@ -29,6 +29,8 @@
 #include "CryptoNoteCore/IMinerHandler.h"
 #include "CryptoNoteCore/MinerConfig.h"
 #include "CryptoNoteCore/OnceInInterval.h"
+#include "crypto_pq/PqDsa.h"
+#include "crypto_pq/PqKem.h"
 
 #include <Logging/LoggerRef.h>
 
@@ -43,6 +45,12 @@ namespace CryptoNote {
     bool init(const MinerConfig& config);
     bool set_block_template(const Block& bl, const Difficulty& diffic);
     bool on_block_chain_update();
+    // PQ native start: miner provides ML-KEM view pub + ML-DSA spend keypair.
+    bool startPq(const CryptoPQ::KemPublicKey& viewPub,
+                 const CryptoPQ::DsaPublicKey& spendPub,
+                 const CryptoPQ::DsaSecretKey& spendSk,
+                 size_t threads_count);
+    // Legacy ECC start stub (not functional in Discrete — logs error).
     bool start(const AccountKeys& acc, size_t threads_count);
     uint64_t get_speed();
     void send_stop_signal();
@@ -86,7 +94,12 @@ namespace CryptoNote {
     std::list<std::thread> m_threads;
     std::mutex m_threads_lock;
     IMinerHandler& m_handler;
-    AccountKeys m_mine_account;
+    AccountKeys m_mine_account;  // Kept for ABI; unused in Discrete (ECC path is dead).
+    // PQ miner credentials set by startPq().
+    CryptoPQ::KemPublicKey  m_pq_view_pub{};
+    CryptoPQ::DsaPublicKey  m_pq_spend_pub{};
+    CryptoPQ::DsaSecretKey  m_pq_spend_sk{};
+    bool m_pq_keys_set = false;
     OnceInInterval m_update_block_template_interval;
     OnceInInterval m_update_merge_hr_interval;
     OnceInInterval m_update_log_hr_interval;

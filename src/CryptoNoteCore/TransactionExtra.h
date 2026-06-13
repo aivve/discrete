@@ -37,6 +37,10 @@
 // PQ Phase 1 tags (spec §4 / §11). Distinct from the classical 0x04 tag.
 #define TX_EXTRA_TAG_PQ_ACCOUNT_REGISTRATION  0x05
 #define TX_EXTRA_TAG_POW                      0x06
+// Coinbase (miner) ML-DSA-65 spend public key — carried in every coinbase extra
+// so that validate_block_signature can recover the miner's spend pub without a
+// separate index lookup. On the wire: tag(1) || spendPub(1952).
+#define TX_EXTRA_TAG_PQ_MINER_SPEND_PUB       0x07
 
 #define TX_EXTRA_NONCE_PAYMENT_ID           0x00
 
@@ -79,6 +83,11 @@ struct TransactionExtraPqAccountRegistration {
   std::array<uint8_t, TX_EXTRA_PQ_SPEND_PUBKEY_SIZE> spendPub;
 };
 
+// Miner spend public key in coinbase transaction (tag 0x07).
+struct TransactionExtraPqMinerSpendPub {
+  std::array<uint8_t, TX_EXTRA_PQ_SPEND_PUBKEY_SIZE> spendPub;
+};
+
 // Anti-spam PoW for free-fee registration (spec §11.2). On the wire this tag is
 // laid out as: tag(1) || refBlockHash(32) || nonce(8, little-endian). It MUST be
 // the LAST field in tx_extra so the nonce is the final 8 bytes — letting a phone
@@ -92,7 +101,7 @@ struct TransactionExtraPow {
 //   varint tag;
 //   varint size;
 //   varint data[];
-typedef boost::variant<TransactionExtraPadding, TransactionExtraPublicKey, TransactionExtraNonce, TransactionExtraMergeMiningTag, TransactionExtraAccountRegistration, TransactionExtraPqAccountRegistration, TransactionExtraPow> TransactionExtraField;
+typedef boost::variant<TransactionExtraPadding, TransactionExtraPublicKey, TransactionExtraNonce, TransactionExtraMergeMiningTag, TransactionExtraAccountRegistration, TransactionExtraPqAccountRegistration, TransactionExtraPow, TransactionExtraPqMinerSpendPub> TransactionExtraField;
 
 
 
@@ -137,6 +146,12 @@ Crypto::Hash getPqAccountIdentityHash(const TransactionExtraPqAccountRegistratio
 Crypto::Hash getPqAccountIdentityHash(
     const std::array<uint8_t, TX_EXTRA_PQ_VIEW_PUBKEY_SIZE>& viewPub,
     const std::array<uint8_t, TX_EXTRA_PQ_SPEND_PUBKEY_SIZE>& spendPub);
+
+// PQ miner spend pub tag (tag 0x07) — coinbase identity.
+bool addPqMinerSpendPubToExtra(std::vector<uint8_t>& tx_extra,
+                               const std::array<uint8_t, TX_EXTRA_PQ_SPEND_PUBKEY_SIZE>& spendPub);
+bool getPqMinerSpendPubFromExtra(const std::vector<uint8_t>& tx_extra,
+                                 std::array<uint8_t, TX_EXTRA_PQ_SPEND_PUBKEY_SIZE>& spendPub);
 
 // PQ anti-spam PoW tag (tag 0x06). appendPowTagToExtra MUST be the final write
 // into tx_extra; the layout guarantees the nonce occupies the last 8 bytes.
