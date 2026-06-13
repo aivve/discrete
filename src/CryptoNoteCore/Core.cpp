@@ -295,24 +295,8 @@ bool Core::get_stat_info(core_stat_info& st_inf) {
   return true;
 }
 
-bool Core::check_tx_mixin(const Transaction& tx, const Crypto::Hash& txHash, uint32_t height) {
-  size_t inputIndex = 0;
-  for (const auto& txin : tx.inputs) {
-    assert(inputIndex < tx.signatures.size());
-    if (txin.type() == typeid(KeyInput)) {
-      uint64_t txMixin = boost::get<KeyInput>(txin).outputIndexes.size();
-      if ((height > CryptoNote::parameters::UPGRADE_HEIGHT_V3_1 &&
-           txMixin > CryptoNote::parameters::MAX_TX_MIXIN_SIZE)) {
-        logger(ERROR) << "Transaction " << Common::podToHex(txHash) << " has too large mixIn count, rejected";
-        return false;
-      }
-      if (getCurrentBlockMajorVersion() >= BLOCK_MAJOR_VERSION_4 && txMixin < m_currency.minMixin() && txMixin != 1) {
-        logger(ERROR) << "Transaction " << Common::podToHex(txHash) << " has mixIn count below the required minimum, rejected";
-        return false;
-      }
-      ++inputIndex;
-    }
-  }
+bool Core::check_tx_mixin(const Transaction& /*tx*/, const Crypto::Hash& /*txHash*/, uint32_t /*height*/) {
+  // PQ inputs have no ring-mixin; ECC mixin check is not applicable in Discrete.
   return true;
 }
 
@@ -444,20 +428,7 @@ bool Core::check_tx_semantic(const Transaction& tx, const Crypto::Hash& txHash, 
     return false;
   }
 
-  if (tx.inputs.size() != tx.signatures.size()) {
-    logger(ERROR) << "tx signatures size doesn't match inputs size, rejected for tx id= " << Common::podToHex(txHash);
-    return false;
-  }
-
-  for (size_t i = 0; i < tx.inputs.size(); ++i) {
-    if (tx.inputs[i].type() == typeid(KeyInput)) {
-      if (boost::get<KeyInput>(tx.inputs[i]).outputIndexes.size() != tx.signatures[i].size()) {
-        logger(ERROR) << "tx signatures count doesn't match outputIndexes count for input " 
-          << i << ", rejected for tx id= " << Common::podToHex(txHash);
-        return false;
-      }
-    }
-  }
+  // PQ inputs carry their own signatures; no separate tx.signatures[] needed.
 
   if (!check_inputs_types_supported(tx)) {
     logger(ERROR) << "unsupported input types for tx id= " << Common::podToHex(txHash);
@@ -506,24 +477,11 @@ bool Core::check_tx_semantic(const Transaction& tx, const Crypto::Hash& txHash, 
 
 bool Core::check_tx_inputs_keyimages_diff(const Transaction& tx) {
   std::unordered_set<Crypto::KeyImage> ki;
-  std::set<std::pair<uint64_t, uint32_t>> outputsUsage;
   for (const auto& input : tx.inputs) {
-    if (input.type() == typeid(KeyInput)) {
-      const KeyInput& in = boost::get<KeyInput>(input);
-      if (!ki.insert(in.keyImage).second) {
-        logger(ERROR) << "Transaction has identical key images";
-          return false;
-      }
-
-      if (in.outputIndexes.empty()) {
-        logger(ERROR) << "Transaction's input uses empty output";
-        return false;
-      }
-
-      // outputIndexes are packed here, first is absolute, others are offsets to previous,
-      // so first can be zero, others can't
-      if (std::find(++std::begin(in.outputIndexes), std::end(in.outputIndexes), 0) != std::end(in.outputIndexes)) {
-        logger(ERROR) << "Transaction has identical output indexes";
+    if (input.type() == typeid(PqInput)) {
+      const auto ki_val = pqInputNullifierAsKeyImage(boost::get<PqInput>(input));
+      if (!ki.insert(ki_val).second) {
+        logger(ERROR) << "Transaction has duplicate PQ nullifiers";
         return false;
       }
     }
@@ -1458,17 +1416,9 @@ std::unique_ptr<IBlock> Core::getBlock(const Crypto::Hash& blockId) {
   return blockPtr;
 }
 
-bool Core::getMixin(const Transaction& transaction, uint64_t& mixin) {
+bool Core::getMixin(const Transaction& /*transaction*/, uint64_t& mixin) {
+  // PQ transactions have no ring mixins.
   mixin = 0;
-  for (const TransactionInput& txin : transaction.inputs) {
-    if (txin.type() != typeid(KeyInput)) {
-      continue;
-    }
-    uint64_t currentMixin = boost::get<KeyInput>(txin).outputIndexes.size();
-    if (currentMixin > mixin) {
-      mixin = currentMixin;
-    }
-  }
   return true;
 }
 

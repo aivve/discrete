@@ -172,6 +172,10 @@ struct ExtraSerializerVisitor : public boost::static_visitor<bool> {
   bool operator()(const TransactionExtraPow& t) {
     return appendPowTagToExtra(extra, t);
   }
+
+  bool operator()(const TransactionExtraPqMinerSpendPub& t) {
+    return addPqMinerSpendPubToExtra(extra, t.spendPub);
+  }
 };
 
 bool writeTransactionExtra(std::vector<uint8_t>& tx_extra, const std::vector<TransactionExtraField>& tx_extra_fields) {

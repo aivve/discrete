@@ -17,6 +17,10 @@ namespace CryptoNote {
 enum PqTxType : uint8_t {
   TX_COINBASE = 0x00,
   TX_PQ       = 0x01,
+  // TX_BRIDGE (0x02) does not exist in Discrete — there is no legacy chain.
+  // The value is reserved here only so that code ported from dev/pq that
+  // references TX_BRIDGE compiles; consensus rejects any tx with txType==0x02.
+  TX_BRIDGE   = 0x02,
   TX_FREE_REG = 0x03,
 };
 

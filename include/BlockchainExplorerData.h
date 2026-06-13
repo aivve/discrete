@@ -160,7 +160,7 @@ struct BlockDetails {
   uint64_t effectiveSizeMedian = 0;
   double penalty = 0.0;
   uint64_t totalFeeAmount = 0;
-  Crypto::Signature minerSignature;
+  std::vector<uint8_t> minerSignature;  // ML-DSA-65 block signature (3309 B)
   std::vector<TransactionDetails> transactions;
 };
 

@@ -37,17 +37,8 @@ m_core(core),
 protocol(protocol) {
 }
 
-bool BlockchainExplorerDataBuilder::getMixin(const Transaction& transaction, uint64_t& mixin) {
-  mixin = 0;
-  for (const TransactionInput& txin : transaction.inputs) {
-    if (txin.type() != typeid(KeyInput)) {
-      continue;
-    }
-    uint64_t currentMixin = boost::get<KeyInput>(txin).outputIndexes.size();
-    if (currentMixin > mixin) {
-      mixin = currentMixin;
-    }
-  }
+bool BlockchainExplorerDataBuilder::getMixin(const Transaction& /*transaction*/, uint64_t& mixin) {
+  mixin = 0;  // PQ transactions have no ring mixins
   return true;
 }
 
@@ -188,10 +179,7 @@ bool BlockchainExplorerDataBuilder::fillBlockDetails(const Block &block, BlockDe
     blockDetails.penalty = static_cast<double>(maxReward - currentReward) / static_cast<double>(maxReward);
   }
 
-  blockDetails.minerSignature = boost::value_initialized<Crypto::Signature>();
-  if (block.majorVersion >= BLOCK_MAJOR_VERSION_5) {
-    blockDetails.minerSignature = block.signature;
-  }
+  blockDetails.minerSignature = block.signature;
 
   blockDetails.transactions.reserve(block.transactionHashes.size() + 1);
   TransactionDetails transactionDetails;
@@ -316,22 +304,6 @@ bool BlockchainExplorerDataBuilder::fillTransactionDetails(const Transaction& tr
         txInGenDetails.amount += out.amount;
       }
       txInDetails = txInGenDetails;
-    } else if (txIn.type() == typeid(KeyInput)) {
-      CryptoNote::KeyInputDetails txInToKeyDetails;
-      const KeyInput& txInToKey = boost::get<KeyInput>(txIn);
-      txInToKeyDetails.input = txInToKey; 
-      std::list<std::pair<Crypto::Hash, size_t>> outputReferences;
-      if (!m_core.scanOutputkeysForIndices(txInToKey, outputReferences)) {
-        return false;
-      }
-      txInToKeyDetails.mixin = txInToKey.outputIndexes.size();
-      for (const auto& r : outputReferences) {
-        TransactionOutputReferenceDetails d;
-        d.number = r.second;
-        d.transactionHash = r.first;
-        txInToKeyDetails.outputs.push_back(d);
-      }
-      txInDetails = txInToKeyDetails;
     } else if (txIn.type() == typeid(PqInput)) {
       PqInputDetails txInPqDetails;
       const PqInput& txInPq = boost::get<PqInput>(txIn);

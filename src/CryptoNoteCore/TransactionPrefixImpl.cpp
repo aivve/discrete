@@ -156,8 +156,9 @@ TransactionTypes::InputType TransactionPrefixImpl::getInputType(size_t index) co
   return getTransactionInputType(getInputChecked(m_txPrefix, index));
 }
 
-void TransactionPrefixImpl::getInput(size_t index, KeyInput& input) const {
-  input = boost::get<KeyInput>(getInputChecked(m_txPrefix, index, TransactionTypes::InputType::Key));
+void TransactionPrefixImpl::getInput(size_t /*index*/, KeyInput& /*input*/) const {
+  // KeyInput does not exist in Discrete; this path is unreachable.
+  throw std::runtime_error("KeyInput not supported in Discrete");
 }
 
 std::vector<TransactionInput> TransactionPrefixImpl::getInputs() const {

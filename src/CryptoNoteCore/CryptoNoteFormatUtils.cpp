@@ -93,11 +93,8 @@ bool get_tx_fee(const Transaction& tx, uint64_t & fee) {
   uint64_t amount_in = 0;
   uint64_t amount_out = 0;
 
-  for (const auto& in : tx.inputs) {
-    if (in.type() == typeid(KeyInput)) {
-      amount_in += boost::get<KeyInput>(in).amount;
-    }
-  }
+  // PQ inputs don't carry inline amounts; fee is computed from referenced outputs.
+  (void)tx;
 
   for (const auto& o : tx.outputs) {
     amount_out += o.amount;
@@ -118,18 +115,9 @@ uint64_t get_tx_fee(const Transaction& tx) {
   return r;
 }
 
-bool get_inputs_money_amount(const Transaction& tx, uint64_t& money) {
+bool get_inputs_money_amount(const Transaction& /*tx*/, uint64_t& money) {
+  // PQ inputs don't carry inline amounts; amount is resolved from referenced outputs.
   money = 0;
-
-  for (const auto& in : tx.inputs) {
-    uint64_t amount = 0;
-
-    if (in.type() == typeid(KeyInput)) {
-      amount = boost::get<KeyInput>(in).amount;
-    }
-
-    money += amount;
-  }
   return true;
 }
 
@@ -216,21 +204,8 @@ bool check_money_overflow(const TransactionPrefix &tx) {
   return check_inputs_overflow(tx) && check_outs_overflow(tx);
 }
 
-bool check_inputs_overflow(const TransactionPrefix &tx) {
-  uint64_t money = 0;
-
-  for (const auto &in : tx.inputs) {
-    uint64_t amount = 0;
-
-    if (in.type() == typeid(KeyInput)) {
-      amount = boost::get<KeyInput>(in).amount;
-    }
-
-    if (money > amount + money)
-      return false;
-
-    money += amount;
-  }
+bool check_inputs_overflow(const TransactionPrefix& /*tx*/) {
+  // PQ inputs have no inline amount; no overflow to check.
   return true;
 }
 

@@ -40,6 +40,7 @@ const uint64_t CRYPTONOTE_MAX_UNLOCK_HEIGHT_V6               = UINT64_C(10000000
 const size_t   CRYPTONOTE_MAX_BLOCK_BLOB_SIZE                = 500000000;
 const size_t   CRYPTONOTE_MAX_TX_SIZE                        = 1000000000;
 // No legacy (ECC) address prefix — Discrete has no KeyOutput addresses.
+const uint64_t CRYPTONOTE_PUBLIC_ADDRESS_BASE58_PREFIX       = 0x8f; // legacy alias for PQ prefix
 const uint64_t CRYPTONOTE_PUBLIC_PQ_ADDRESS_BASE58_PREFIX    = 0x8f; // PQ addresses start with "Q"
 const uint64_t CRYPTONOTE_TX_PROOF_BASE58_PREFIX             = 3576968;
 const uint64_t CRYPTONOTE_RESERVE_PROOF_BASE58_PREFIX        = 44907175188;
@@ -70,6 +71,10 @@ const size_t   CRYPTONOTE_DISPLAY_DECIMAL_POINT              = 12;
 // Single fee tier — no ECC-era ladder.
 const uint64_t MINIMUM_FEE                                   = UINT64_C(10000000000);
 const uint64_t MAXIMUM_FEE                                   = UINT64_C(100000000000);
+// Legacy fee tier aliases — all map to the single Discrete fee.
+const uint64_t MINIMUM_FEE_V1                                = MINIMUM_FEE;
+const uint64_t MINIMUM_FEE_V2                                = MINIMUM_FEE;
+const uint64_t MINIMUM_FEE_V3                                = MINIMUM_FEE;
 
 const uint64_t DEFAULT_DUST_THRESHOLD                        = UINT64_C(100000000);
 // No ring mixins in PQ; constants kept for compilation of legacy stubs.
@@ -101,8 +106,11 @@ const size_t   DANDELION_STEMS                               = 2;
 const size_t   DANDELION_STEM_EMBARGO                        = 173;
 const uint8_t  DANDELION_STEM_TX_PROPAGATION_PROBABILITY     = 90;
 
-// LWMA-1 (V5) is the only difficulty algorithm; legacy windows removed.
+// LWMA-1 (V5) is the only difficulty algorithm; legacy windows aliased.
 const size_t   DIFFICULTY_WINDOW                             = 60;  // LWMA-1 window (blocks)
+const size_t   DIFFICULTY_WINDOW_V2                          = 60;  // legacy alias
+const size_t   DIFFICULTY_WINDOW_V3                          = 60;  // legacy alias
+const size_t   DIFFICULTY_WINDOW_V4                          = 60;  // legacy alias (LWMA-1)
 const size_t   DIFFICULTY_CUT                                = 0;   // unused in LWMA-1
 const size_t   DIFFICULTY_LAG                                = 0;   // unused in LWMA-1
 
@@ -216,7 +224,13 @@ const uint8_t  CURRENT_TRANSACTION_VERSION                   =  TRANSACTION_VERS
 
 // Discrete starts at block major version 6 from genesis.
 // Legacy block versions 1-5 never exist on this chain.
+// Aliases pointing to 6 so that code referencing old version constants compiles;
+// any runtime branch that checks v<6 will never fire (all blocks are v6+).
 const uint8_t  BLOCK_MAJOR_VERSION_1                         =  6;  // alias: genesis version
+const uint8_t  BLOCK_MAJOR_VERSION_2                         =  6;  // legacy alias
+const uint8_t  BLOCK_MAJOR_VERSION_3                         =  6;  // legacy alias
+const uint8_t  BLOCK_MAJOR_VERSION_4                         =  6;  // legacy alias
+const uint8_t  BLOCK_MAJOR_VERSION_5                         =  6;  // legacy alias
 const uint8_t  BLOCK_MAJOR_VERSION_6                         =  6;  // PQ-only (from genesis)
 const uint8_t  BLOCK_MAJOR_VERSION_7                         =  7;  // reserved: PQ confidential amounts
 const uint8_t  BLOCK_MAJOR_VERSION_8                         =  8;  // reserved: PQ unlinkable

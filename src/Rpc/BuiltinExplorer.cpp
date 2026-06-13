@@ -438,9 +438,9 @@ bool BuiltinExplorer::on_get_explorer_block_by_hash(const COMMAND_EXPLORER_GET_B
     body += Common::podToHex(blk.previousBlockHash);
     body += "</a>\n";
     body += "  </li>\n";
-    if (blk.majorVersion >= BLOCK_MAJOR_VERSION_5) {
+    {
       body += "  <li>\n";
-      body += "    Miner signature: <span class=\"wrap\">" + Common::podToHex(blk.signature) + "</span>";
+      body += "    Miner signature: <span class=\"wrap\">" + Common::toHex(blk.signature.data(), blk.signature.size()) + "</span>";
       body += "  </li>\n";
     }
     body += "</ul>";

@@ -106,6 +106,13 @@ Crypto::Hash pqNullifier(const PqInput& in) {
   return toHash(CryptoPQ::nullifier(toDsaPub(in.authPub), toRho(in.rhoReveal)));
 }
 
+Crypto::KeyImage pqInputNullifierAsKeyImage(const PqInput& in) {
+  Crypto::Hash nf = pqNullifier(in);
+  Crypto::KeyImage ki;
+  std::memcpy(&ki, &nf, sizeof(ki));
+  return ki;
+}
+
 bool checkPqTransactionSemantic(const Transaction& tx, std::string* error) {
   if (tx.txType != TX_PQ) {
     return fail(error, "not a TX_PQ subtype");

@@ -23,6 +23,7 @@
 #include "CryptoNoteCore/Account.h"
 #include "CryptoNoteFormatUtils.h"
 #include "TransactionExtra.h"
+#include "PqValidation.h"
 
 using namespace Crypto;
 
@@ -31,8 +32,8 @@ namespace CryptoNote {
 bool checkInputsKeyimagesDiff(const CryptoNote::TransactionPrefix& tx) {
   std::unordered_set<Crypto::KeyImage> ki;
   for (const auto& in : tx.inputs) {
-    if (in.type() == typeid(KeyInput)) {
-      if (!ki.insert(boost::get<KeyInput>(in).keyImage).second)
+    if (in.type() == typeid(PqInput)) {
+      if (!ki.insert(pqInputNullifierAsKeyImage(boost::get<PqInput>(in))).second)
         return false;
     }
   }
@@ -41,24 +42,17 @@ bool checkInputsKeyimagesDiff(const CryptoNote::TransactionPrefix& tx) {
 
 // TransactionInput helper functions
 
-size_t getRequiredSignaturesCount(const TransactionInput& in) {
-  if (in.type() == typeid(KeyInput)) {
-    return boost::get<KeyInput>(in).outputIndexes.size();
-  }
+size_t getRequiredSignaturesCount(const TransactionInput& /*in*/) {
+  // PQ inputs carry their own signature; no separate signatures[] entry needed.
   return 0;
 }
 
-uint64_t getTransactionInputAmount(const TransactionInput& in) {
-  if (in.type() == typeid(KeyInput)) {
-    return boost::get<KeyInput>(in).amount;
-  }
+uint64_t getTransactionInputAmount(const TransactionInput& /*in*/) {
+  // PQ inputs reference a previous output by index; no inline amount.
   return 0;
 }
 
 TransactionTypes::InputType getTransactionInputType(const TransactionInput& in) {
-  if (in.type() == typeid(KeyInput)) {
-    return TransactionTypes::InputType::Key;
-  }
   if (in.type() == typeid(BaseInput)) {
     return TransactionTypes::InputType::Generating;
   }

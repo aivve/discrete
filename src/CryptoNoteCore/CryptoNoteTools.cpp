@@ -43,28 +43,14 @@ Crypto::Hash getBinaryArrayHash(const BinaryArray& binaryArray) {
   return hash;
 }
 
-uint64_t getInputAmount(const Transaction& transaction) {
-  uint64_t amount = 0;
-  for (auto& input : transaction.inputs) {
-    if (input.type() == typeid(KeyInput)) {
-      amount += boost::get<KeyInput>(input).amount;
-    }
-  }
-
-  return amount;
+uint64_t getInputAmount(const Transaction& /*transaction*/) {
+  // PQ inputs have no amount field; input amounts are resolved from prev outputs.
+  return 0;
 }
 
-std::vector<uint64_t> getInputsAmounts(const Transaction& transaction) {
-  std::vector<uint64_t> inputsAmounts;
-  inputsAmounts.reserve(transaction.inputs.size());
-
-  for (auto& input: transaction.inputs) {
-    if (input.type() == typeid(KeyInput)) {
-      inputsAmounts.push_back(boost::get<KeyInput>(input).amount);
-    }
-  }
-
-  return inputsAmounts;
+std::vector<uint64_t> getInputsAmounts(const Transaction& /*transaction*/) {
+  // PQ inputs have no amount field; amounts are resolved from prev outputs.
+  return {};
 }
 
 uint64_t getOutputAmount(const Transaction& transaction) {

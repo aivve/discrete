@@ -50,16 +50,7 @@ using namespace Logging;
 namespace CryptoNote {
 
 namespace {
-// A PQ input's nullifier is a 32-byte anti-double-spend tag. The mempool tracks
-// it in the same type-agnostic spent-image set as classical key images (raw 32
-// bytes), mirroring the consensus design, so an in-pool double-spend of a PQ
-// output is rejected just like a classical one.
-Crypto::KeyImage pqInputNullifierAsKeyImage(const PqInput& in) {
-  Crypto::Hash nf = pqNullifier(in);
-  Crypto::KeyImage ki;
-  std::memcpy(&ki, &nf, sizeof(ki));
-  return ki;
-}
+// Using CryptoNote::pqInputNullifierAsKeyImage from PqValidation.h.
 
 bool getPqAccountRegistrationId(const Transaction& tx, Crypto::Hash& accountId) {
   TransactionExtraPqAccountRegistration reg;
@@ -82,11 +73,7 @@ bool getPqAccountRegistrationId(const Transaction& tx, Crypto::Hash& accountId) 
         return false;
 
       for (const auto& in : tx.inputs) {
-        if (in.type() == typeid(KeyInput)) {
-          auto r = m_keyImages.insert(boost::get<KeyInput>(in).keyImage);
-          (void)r; //just to make compiler to shut up
-          assert(r.second);
-        } else if (in.type() == typeid(PqInput)) {
+        if (in.type() == typeid(PqInput)) {
           auto r = m_keyImages.insert(pqInputNullifierAsKeyImage(boost::get<PqInput>(in)));
           (void)r;
           assert(r.second);
@@ -115,11 +102,7 @@ bool getPqAccountRegistrationId(const Transaction& tx, Crypto::Hash& accountId) 
 
     bool canAdd(const Transaction& tx) {
       for (const auto& in : tx.inputs) {
-        if (in.type() == typeid(KeyInput)) {
-          if (m_keyImages.count(boost::get<KeyInput>(in).keyImage)) {
-            return false;
-          }
-        } else if (in.type() == typeid(PqInput)) {
+        if (in.type() == typeid(PqInput)) {
           if (m_keyImages.count(pqInputNullifierAsKeyImage(boost::get<PqInput>(in)))) {
             return false;
           }
@@ -676,9 +659,7 @@ bool getPqAccountRegistrationId(const Transaction& tx, Crypto::Hash& accountId) 
   bool tx_memory_pool::removeTransactionInputs(const Crypto::Hash& tx_id, const Transaction& tx, bool keptByBlock) {
     for (const auto& in : tx.inputs) {
       Crypto::KeyImage image;
-      if (in.type() == typeid(KeyInput)) {
-        image = boost::get<KeyInput>(in).keyImage;
-      } else if (in.type() == typeid(PqInput)) {
+      if (in.type() == typeid(PqInput)) {
         image = pqInputNullifierAsKeyImage(boost::get<PqInput>(in));
       } else {
         continue;
@@ -730,9 +711,7 @@ bool getPqAccountRegistrationId(const Transaction& tx, Crypto::Hash& accountId) 
     // should not fail
     for (const auto& in : tx.inputs) {
       Crypto::KeyImage image;
-      if (in.type() == typeid(KeyInput)) {
-        image = boost::get<KeyInput>(in).keyImage;
-      } else if (in.type() == typeid(PqInput)) {
+      if (in.type() == typeid(PqInput)) {
         image = pqInputNullifierAsKeyImage(boost::get<PqInput>(in));
       } else {
         continue;
@@ -775,12 +754,7 @@ bool getPqAccountRegistrationId(const Transaction& tx, Crypto::Hash& accountId) 
   //---------------------------------------------------------------------------------
   bool tx_memory_pool::haveSpentInputs(const Transaction& tx) const {
     for (const auto& in : tx.inputs) {
-      if (in.type() == typeid(KeyInput)) {
-        const auto& tokey_in = boost::get<KeyInput>(in);
-        if (m_spent_key_images.count(tokey_in.keyImage)) {
-          return true;
-        }
-      } else if (in.type() == typeid(PqInput)) {
+      if (in.type() == typeid(PqInput)) {
         if (m_spent_key_images.count(pqInputNullifierAsKeyImage(boost::get<PqInput>(in)))) {
           return true;
         }

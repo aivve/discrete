@@ -2105,8 +2105,9 @@ bool Blockchain::checkTransactionInputs(const Transaction& tx, uint32_t& max_use
 
 bool Blockchain::haveTransactionKeyImagesAsSpent(const Transaction& tx) {
   for (const auto& in : tx.inputs) {
-    if (in.type() == typeid(KeyInput)) {
-      if (have_tx_keyimg_as_spent(boost::get<KeyInput>(in).keyImage)) {
+    if (in.type() == typeid(PqInput)) {
+      const auto ki = pqInputNullifierAsKeyImage(boost::get<PqInput>(in));
+      if (have_tx_keyimg_as_spent(ki)) {
         return true;
       }
     }
@@ -2246,6 +2247,7 @@ bool Blockchain::checkFreeRegInputs(const Transaction& tx, uint32_t* pmax_used_b
   }
 
   // refBlockHash must be a main-chain block within the last FREE_REG_REF_WINDOW.
+  const uint32_t curHeight = getCurrentBlockchainHeight();
   uint32_t refHeight = 0;
   if (!m_db.getHashHeight(pow.refBlockHash, refHeight)) {
     logger(INFO, BRIGHT_WHITE) << "free-reg refBlockHash not on the main chain, rejected";
@@ -2908,13 +2910,8 @@ static Crypto::Hash pqInputNullifier(const PqInput& in) {
 // (reinterpreted as a key image — the two value spaces cannot collide). Returns
 // false for inputs that carry no spend tag (e.g. BaseInput).
 static bool spendImageForInput(const TransactionInput& in, Crypto::KeyImage& out) {
-  if (in.type() == typeid(KeyInput)) {
-    out = boost::get<KeyInput>(in).keyImage;
-    return true;
-  }
   if (in.type() == typeid(PqInput)) {
-    Crypto::Hash nf = pqInputNullifier(boost::get<PqInput>(in));
-    std::memcpy(&out, &nf, sizeof(out));
+    out = pqInputNullifierAsKeyImage(boost::get<PqInput>(in));
     return true;
   }
   return false;

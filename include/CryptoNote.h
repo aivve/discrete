@@ -14,6 +14,7 @@
 #include <boost/variant.hpp>
 #include "android.h"
 #include "CryptoTypes.h"
+#include "PqAddress.h"
 
 namespace CryptoNote {
 
@@ -105,17 +106,7 @@ struct Transaction : public TransactionPrefix {
   std::vector<std::vector<Crypto::Signature>> signatures;
 };
 
-// ---------------------------------------------------------------------------
-// PQ address (replaces ECC AccountPublicAddress).
-// spendPub: ML-DSA-65 public key (PQ_AUTH_PUB_SIZE bytes)
-// viewPub:  ML-KEM-768 public key (1184 bytes)
-// ---------------------------------------------------------------------------
 constexpr size_t PQ_VIEW_PUB_SIZE = 1184;  // ML-KEM-768 encapsulation key
-
-struct PqAddress {
-  std::vector<uint8_t> spendPub;  // PQ_AUTH_PUB_SIZE bytes (ML-DSA-65)
-  std::vector<uint8_t> viewPub;   // PQ_VIEW_PUB_SIZE bytes (ML-KEM-768)
-};
 
 // Legacy ECC address type — kept as a stub for code that references it but
 // must never appear in any valid Discrete transaction or wallet.

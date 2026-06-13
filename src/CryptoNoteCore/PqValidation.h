@@ -110,6 +110,10 @@ bool checkPqTransactionInputs(const Transaction& tx,
 // fields are malformed (wrong sizes).
 Crypto::Hash pqNullifier(const PqInput& in);
 
+// Map a PQ nullifier to a KeyImage so it can be stored in the type-agnostic
+// spent-keys set alongside classical key images.
+Crypto::KeyImage pqInputNullifierAsKeyImage(const PqInput& in);
+
 // The spec §8.1 signing digest for a v2 TX_PQ given its computed fee
 // (fee = sum(referenced amounts) - sum(output amounts)). The spender signs this
 // with its ML-DSA spend secret; the validator recomputes and verifies it.

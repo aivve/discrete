@@ -264,32 +264,16 @@ namespace CryptoNote {
     invalidateHash();
   }
 
-  size_t TransactionImpl::addInput(const KeyInput& input) {
-    checkIfSigning();
-    transaction.inputs.emplace_back(input);
-    invalidateHash();
-    return transaction.inputs.size() - 1;
+  size_t TransactionImpl::addInput(const KeyInput& /*input*/) {
+    // KeyInput not supported in Discrete — no-op stub.
+    throw std::runtime_error("KeyInput not supported in Discrete");
+    return 0;
   }
 
-  size_t TransactionImpl::addInput(const AccountKeys& senderKeys, const TransactionTypes::InputKeyInfo& info, KeyPair& ephKeys) {
-    checkIfSigning();
-    KeyInput input;
-    input.amount = info.amount;
-
-    generate_key_image_helper(
-      senderKeys,
-      info.realOutput.transactionPublicKey,
-      info.realOutput.outputInTransaction,
-      ephKeys,
-      input.keyImage);
-
-    // fill outputs array and use relative offsets
-    for (const auto& out : info.outputs) {
-      input.outputIndexes.push_back(out.outputIndex);
-    }
-
-    input.outputIndexes = absolute_output_offsets_to_relative(input.outputIndexes);
-    return addInput(input);
+  size_t TransactionImpl::addInput(const AccountKeys& /*senderKeys*/, const TransactionTypes::InputKeyInfo& /*info*/, KeyPair& /*ephKeys*/) {
+    // KeyInput not supported in Discrete — no-op stub.
+    throw std::runtime_error("KeyInput not supported in Discrete");
+    return 0;
   }
 
   size_t TransactionImpl::addOutput(uint64_t amount, const AccountPublicAddress& to) {
@@ -313,29 +297,8 @@ namespace CryptoNote {
     return outputIndex;
   }
 
-  void TransactionImpl::signInputKey(size_t index, const TransactionTypes::InputKeyInfo& info, const KeyPair& ephKeys) {
-    const auto& input = boost::get<KeyInput>(getInputChecked(transaction, index, TransactionTypes::InputType::Key));
-    Hash prefixHash = getTransactionPrefixHash();
-
-    std::vector<Signature> signatures;
-    std::vector<const PublicKey*> keysPtrs;
-
-    for (const auto& o : info.outputs) {
-      keysPtrs.push_back(reinterpret_cast<const PublicKey*>(&o.targetKey));
-    }
-
-    signatures.resize(keysPtrs.size());
-
-    generate_ring_signature(
-      reinterpret_cast<const Hash&>(prefixHash),
-      reinterpret_cast<const KeyImage&>(input.keyImage),
-      keysPtrs,
-      reinterpret_cast<const SecretKey&>(ephKeys.secretKey),
-      info.realOutput.transactionIndex,
-      signatures.data());
-
-    getSignatures(index) = signatures;
-    invalidateHash();
+  void TransactionImpl::signInputKey(size_t /*index*/, const TransactionTypes::InputKeyInfo& /*info*/, const KeyPair& /*ephKeys*/) {
+    // ECC ring-sig signing not supported in Discrete — no-op stub.
   }
 
   std::vector<Signature>& TransactionImpl::getSignatures(size_t input) {
@@ -418,8 +381,8 @@ namespace CryptoNote {
     return getTransactionInputType(getInputChecked(transaction, index));
   }
 
-  void TransactionImpl::getInput(size_t index, KeyInput& input) const {
-    input = boost::get<KeyInput>(getInputChecked(transaction, index, TransactionTypes::InputType::Key));
+  void TransactionImpl::getInput(size_t /*index*/, KeyInput& /*input*/) const {
+    throw std::runtime_error("KeyInput not supported in Discrete");
   }
 
   std::vector<TransactionInput> TransactionImpl::getInputs() const {

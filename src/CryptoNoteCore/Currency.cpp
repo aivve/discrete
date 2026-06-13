@@ -34,6 +34,7 @@
 #include "UpgradeDetector.h"
 #include "crypto_pq/PqOutputBuilder.h"
 #include "crypto_pq/PqHash.h"
+#include "PqTxType.h"
 
 #undef ERROR
 
@@ -879,20 +880,8 @@ namespace CryptoNote {
   }
 
   bool Currency::checkProofOfWork(Crypto::cn_context& context, const Block& block, Difficulty currentDiffic, Crypto::Hash& proofOfWork) const {
-    switch (block.majorVersion) {
-    case BLOCK_MAJOR_VERSION_1:
-    case BLOCK_MAJOR_VERSION_4:
-    case BLOCK_MAJOR_VERSION_5:
-    case BLOCK_MAJOR_VERSION_6:
-      return checkProofOfWorkV1(context, block, currentDiffic, proofOfWork);
-
-    case BLOCK_MAJOR_VERSION_2:
-    case BLOCK_MAJOR_VERSION_3:
-      return checkProofOfWorkV2(context, block, currentDiffic, proofOfWork);
-    }
-
-    logger(ERROR, BRIGHT_RED) << "Unknown block major version: " << block.majorVersion << "." << block.minorVersion;
-    return false;
+    // Discrete only has v6+ blocks; yespower (V1 PoW path reuses the yespower impl).
+    return checkProofOfWorkV1(context, block, currentDiffic, proofOfWork);
   }
 
   size_t Currency::getApproximateMaximumInputCount(size_t transactionSize, size_t outputCount, size_t mixinCount) const {
