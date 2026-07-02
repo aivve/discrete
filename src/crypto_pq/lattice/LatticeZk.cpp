@@ -89,15 +89,16 @@ ZeroOpeningProof proveZeroOpening(const CommitKey& key, const Commitment& c,
                                   const Randomness& r, uint64_t witnessNormBound,
                                   const char* domain,
                                   const std::vector<uint8_t>& context,
-                                  const std::array<uint8_t, 32>& rngSeed) {
-  const uint64_t bound = zBound(witnessNormBound);
+                                  const std::array<uint8_t, 32>& rngSeed,
+                                  uint64_t maskGamma) {
+  const uint64_t bound = zBound(witnessNormBound, maskGamma);
   ZeroOpeningProof proof;
   for (uint64_t attempt = 0;; ++attempt) {
     // Fresh mask per attempt (nonce = attempt ‖ lane index).
     std::array<Poly, kLambda> y;
     for (std::size_t i = 0; i < kLambda; ++i) {
       y[i] = polyBox(rngSeed.data(), rngSeed.size(), domain,
-                     (attempt << 8) | static_cast<uint64_t>(i), kGamma - 1);
+                     (attempt << 8) | static_cast<uint64_t>(i), maskGamma - 1);
     }
     const Commitment w = detail::commitZeroMap(key, y);
     const Hash256 ch = transcriptHash(domain, context, key, c, w);
@@ -118,8 +119,9 @@ ZeroOpeningProof proveZeroOpening(const CommitKey& key, const Commitment& c,
 
 bool verifyZeroOpening(const CommitKey& key, const Commitment& c,
                        const ZeroOpeningProof& proof, uint64_t witnessNormBound,
-                       const char* domain, const std::vector<uint8_t>& context) {
-  if (!zWithinBound(proof.z, zBound(witnessNormBound))) {
+                       const char* domain, const std::vector<uint8_t>& context,
+                       uint64_t maskGamma) {
+  if (!zWithinBound(proof.z, zBound(witnessNormBound, maskGamma))) {
     return false;
   }
   const Poly challenge =

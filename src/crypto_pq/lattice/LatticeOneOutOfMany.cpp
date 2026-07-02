@@ -17,9 +17,11 @@
 
 #include "LatticeOneOutOfMany.h"
 
+#include <cassert>
 #include <cstring>
 
 #include "../PqHash.h"
+#include "LatticePack.h"
 
 namespace CryptoPQ {
 namespace Lattice {
@@ -176,6 +178,21 @@ bool verifyValueInSet(const CommitKey& key, const Commitment& c,
     statements.push_back(commitSub(c, publicValueCommitment(d)));
   }
   return verifyOneOutOfMany(key, statements, proof, kEta, context);
+}
+
+std::vector<uint8_t> serializeOneOutOfManyProof(const OneOutOfManyProof& proof,
+                                                uint64_t witnessNormBound) {
+  const uint64_t bound = zBound(witnessNormBound);
+  BitWriter w;
+  for (std::size_t j = 0; j < proof.branchSeeds.size(); ++j) {
+    for (uint8_t b : proof.branchSeeds[j]) w.write(b, 8);
+    for (const auto& p : proof.z[j]) {
+      const bool ok = packPolyCentered(w, p, bound);
+      assert(ok);
+      (void)ok;
+    }
+  }
+  return w.take();
 }
 
 }  // namespace Lattice

@@ -21,12 +21,31 @@
 #include <cstring>
 #include <utility>
 
+#if defined(_MSC_VER) && defined(_M_X64)
+#include <intrin.h>
+#endif
+
 extern "C" {
 #include <oqs/sha3.h>
 }
 
 namespace CryptoPQ {
 namespace Lattice {
+
+uint64_t mulMod(uint64_t a, uint64_t b) {
+#if defined(_MSC_VER) && defined(_M_X64)
+  // a, b < q < 2^48 ⇒ the 128-bit product's high word is < 2^32 < q, which is
+  // the precondition _udiv128 requires (quotient must fit 64 bits).
+  unsigned __int64 hi;
+  const unsigned __int64 lo = _umul128(a, b, &hi);
+  unsigned __int64 rem;
+  (void)_udiv128(hi, lo, kQ, &rem);
+  return rem;
+#else
+  return static_cast<uint64_t>(
+      static_cast<unsigned __int128>(a) * b % kQ);
+#endif
+}
 
 uint64_t powMod(uint64_t base, uint64_t exp) {
   uint64_t r = 1;
@@ -70,11 +89,13 @@ public:
     read(&b, 1);
     return b;
   }
-  uint32_t u32() {
-    uint8_t b[4];
-    read(b, 4);
-    return static_cast<uint32_t>(b[0]) | (static_cast<uint32_t>(b[1]) << 8) |
-           (static_cast<uint32_t>(b[2]) << 16) | (static_cast<uint32_t>(b[3]) << 24);
+  // 48-bit little-endian chunk — the sampling granule for a 48-bit q.
+  uint64_t u48() {
+    uint8_t b[6];
+    read(b, 6);
+    uint64_t v = 0;
+    for (int i = 0; i < 6; ++i) v |= static_cast<uint64_t>(b[i]) << (8 * i);
+    return v;
   }
 
 private:
@@ -94,11 +115,12 @@ struct NttTables {
   uint64_t dInv;
 
   NttTables() {
-    // Find a generator g of Z_q^*: q − 1 = 3·2^30, so it suffices that
-    // g^((q-1)/2) != 1 and g^((q-1)/3) != 1.
+    // Find a generator g of Z_q^*: q − 1 = kQm1OddFactor·2^s, so it suffices
+    // that g^((q-1)/2) != 1 and g^((q-1)/kQm1OddFactor) != 1.
     uint64_t g = 0;
     for (uint64_t cand = 2;; ++cand) {
-      if (powMod(cand, (kQ - 1) / 2) != 1 && powMod(cand, (kQ - 1) / 3) != 1) {
+      if (powMod(cand, (kQ - 1) / 2) != 1 &&
+          powMod(cand, (kQ - 1) / kQm1OddFactor) != 1) {
         g = cand;
         break;
       }
@@ -232,24 +254,23 @@ uint64_t polyInfNorm(const Poly& a) {
 
 void polyAppendBytes(std::vector<uint8_t>& out, const Poly& a) {
   for (std::size_t i = 0; i < kD; ++i) {
-    const uint32_t v = static_cast<uint32_t>(a.c[i]);
-    out.push_back(static_cast<uint8_t>(v & 0xFF));
-    out.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
-    out.push_back(static_cast<uint8_t>((v >> 16) & 0xFF));
-    out.push_back(static_cast<uint8_t>((v >> 24) & 0xFF));
+    const uint64_t v = a.c[i];
+    for (int b = 0; b < 8; ++b) {
+      out.push_back(static_cast<uint8_t>((v >> (8 * b)) & 0xFF));
+    }
   }
 }
 
 Poly polyUniform(const uint8_t* seed, std::size_t seedLen,
                  const char* domain, uint64_t nonce) {
   ShakeStream s(seed, seedLen, domain, &nonce);
-  // Rejection bound: largest multiple of q below 2^32.
-  const uint32_t bound = static_cast<uint32_t>((uint64_t(1) << 32) / kQ * kQ);
+  // Rejection bound: largest multiple of q below 2^48.
+  const uint64_t bound = (uint64_t(1) << 48) / kQ * kQ;
   Poly r;
   for (std::size_t i = 0; i < kD; ++i) {
-    uint32_t v;
+    uint64_t v;
     do {
-      v = s.u32();
+      v = s.u48();
     } while (v >= bound);
     r.c[i] = v % kQ;
   }
@@ -274,14 +295,13 @@ Poly polyTernary(const uint8_t* seed, std::size_t seedLen,
 Poly polyBox(const uint8_t* seed, std::size_t seedLen,
              const char* domain, uint64_t nonce, uint64_t bound) {
   ShakeStream s(seed, seedLen, domain, &nonce);
-  const uint32_t range = 2 * static_cast<uint32_t>(bound) + 1;
-  const uint32_t rejectAt =
-      static_cast<uint32_t>((uint64_t(1) << 32) / range * range);
+  const uint64_t range = 2 * bound + 1;  // bound < q/4 < 2^46 ⇒ range < 2^47
+  const uint64_t rejectAt = (uint64_t(1) << 48) / range * range;
   Poly r;
   for (std::size_t i = 0; i < kD; ++i) {
-    uint32_t v;
+    uint64_t v;
     do {
-      v = s.u32();
+      v = s.u48();
     } while (v >= rejectAt);
     const int64_t centeredV =
         static_cast<int64_t>(v % range) - static_cast<int64_t>(bound);

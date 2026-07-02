@@ -124,5 +124,107 @@ void commitmentAppendBytes(std::vector<uint8_t>& out, const Commitment& c) {
   polyAppendBytes(out, c.t1);
 }
 
+// --- Vector-message commitment ----------------------------------------------
+
+namespace {
+constexpr char kDomainLatticeMatrixVec[] = "discrete-pq-ct-matrix-vec-v1";
+}
+
+VecCommitKey expandVecCommitKey(const std::array<uint8_t, 32>& seed,
+                                std::size_t ell) {
+  VecCommitKey key;
+  key.seed = seed;
+  key.ell = ell;
+  uint64_t nonce = 0;
+  key.A0p.resize(kMu);
+  for (std::size_t i = 0; i < kMu; ++i) {
+    key.A0p[i].resize(ell + 1);
+    for (std::size_t j = 0; j <= ell; ++j) {
+      key.A0p[i][j] = polyUniform(seed.data(), seed.size(),
+                                  kDomainLatticeMatrixVec, nonce++);
+    }
+  }
+  key.a1p.resize(ell);
+  for (std::size_t i = 0; i < ell; ++i) {
+    key.a1p[i] = polyUniform(seed.data(), seed.size(),
+                             kDomainLatticeMatrixVec, nonce++);
+  }
+  return key;
+}
+
+VecCommitment commitVec(const VecCommitKey& key, const std::vector<Poly>& msgs,
+                        const VecRand& r) {
+  const std::size_t ell = key.ell;
+  VecCommitment c;
+  c.t0.resize(kMu);
+  // t0_i = r_i + Σ_j A0'[i][j]·r_{mu+j}  (j = 0..ell: message slots + tail).
+  for (std::size_t i = 0; i < kMu; ++i) {
+    Poly acc = r[i];
+    for (std::size_t j = 0; j <= ell; ++j) {
+      acc = polyAdd(acc, polyMul(key.A0p[i][j], r[kMu + j]));
+    }
+    c.t0[i] = acc;
+  }
+  // t_i = r_{mu+i} + â_i·r_{mu+ell} + m_i.
+  c.t.resize(ell);
+  for (std::size_t i = 0; i < ell; ++i) {
+    Poly acc = polyAdd(r[kMu + i], polyMul(key.a1p[i], r[kMu + ell]));
+    c.t[i] = polyAdd(acc, msgs[i]);
+  }
+  return c;
+}
+
+VecRand sampleVecTernary(std::size_t ell, const uint8_t* seed,
+                         std::size_t seedLen, uint64_t nonce) {
+  VecRand r(vecRandLen(ell));
+  for (std::size_t i = 0; i < r.size(); ++i) {
+    r[i] = polyTernary(seed, seedLen, kDomainLatticeMatrixVec,
+                       (nonce << 8) | static_cast<uint64_t>(i));
+  }
+  return r;
+}
+
+VecRand sampleVecBox(std::size_t ell, const uint8_t* seed, std::size_t seedLen,
+                     uint64_t nonce, uint64_t bound) {
+  VecRand r(vecRandLen(ell));
+  for (std::size_t i = 0; i < r.size(); ++i) {
+    r[i] = polyBox(seed, seedLen, kDomainLatticeMatrixVec,
+                   (nonce << 8) | static_cast<uint64_t>(i), bound);
+  }
+  return r;
+}
+
+VecCommitment vecCommitAdd(const VecCommitment& a, const VecCommitment& b) {
+  VecCommitment c;
+  c.t0.resize(a.t0.size());
+  c.t.resize(a.t.size());
+  for (std::size_t i = 0; i < a.t0.size(); ++i) c.t0[i] = polyAdd(a.t0[i], b.t0[i]);
+  for (std::size_t i = 0; i < a.t.size(); ++i) c.t[i] = polyAdd(a.t[i], b.t[i]);
+  return c;
+}
+
+VecCommitment vecCommitSub(const VecCommitment& a, const VecCommitment& b) {
+  VecCommitment c;
+  c.t0.resize(a.t0.size());
+  c.t.resize(a.t.size());
+  for (std::size_t i = 0; i < a.t0.size(); ++i) c.t0[i] = polySub(a.t0[i], b.t0[i]);
+  for (std::size_t i = 0; i < a.t.size(); ++i) c.t[i] = polySub(a.t[i], b.t[i]);
+  return c;
+}
+
+VecCommitment vecCommitScale(const Poly& s, const VecCommitment& a) {
+  VecCommitment c;
+  c.t0.resize(a.t0.size());
+  c.t.resize(a.t.size());
+  for (std::size_t i = 0; i < a.t0.size(); ++i) c.t0[i] = polyMul(s, a.t0[i]);
+  for (std::size_t i = 0; i < a.t.size(); ++i) c.t[i] = polyMul(s, a.t[i]);
+  return c;
+}
+
+void vecCommitmentAppendBytes(std::vector<uint8_t>& out, const VecCommitment& c) {
+  for (const auto& p : c.t0) polyAppendBytes(out, p);
+  for (const auto& p : c.t) polyAppendBytes(out, p);
+}
+
 }  // namespace Lattice
 }  // namespace CryptoPQ

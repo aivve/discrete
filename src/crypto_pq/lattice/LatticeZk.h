@@ -58,26 +58,31 @@ struct ZeroOpeningProof {
   std::array<Poly, kLambda> z;              // masked response
 };
 
-// Acceptance box for the response given the witness norm bound.
-inline uint64_t zBound(uint64_t witnessNormBound) {
-  return kGamma - 1 - kKappa * witnessNormBound;
+// Acceptance box for the response given the witness norm bound and the mask
+// magnitude (default kGamma; the log-N membership proof's aggregate leg passes
+// a much larger mask because its witness norm grows with kKappa^k).
+inline uint64_t zBound(uint64_t witnessNormBound, uint64_t maskGamma = kGamma) {
+  return maskGamma - 1 - kKappa * witnessNormBound;
 }
 
 // Prove commit(0; r) = c. `witnessNormBound` is the honest ‖r‖∞ bound (kEta
 // for a fresh commitment, n_in+n_out for a balance residual); it is part of
-// the statement and must be passed identically to the verifier. `context`
-// binds the surrounding statement (e.g. the serialized transaction skeleton).
-// `rngSeed` seeds the prover's masks; it MUST be fresh/secret per proof in
-// production (deterministic here for reproducibility, like RFC 6979).
+// the statement and must be passed identically to the verifier, as must
+// `maskGamma` when non-default. `context` binds the surrounding statement
+// (e.g. the serialized transaction skeleton). `rngSeed` seeds the prover's
+// masks; it MUST be fresh/secret per proof in production (deterministic here
+// for reproducibility, like RFC 6979).
 ZeroOpeningProof proveZeroOpening(const CommitKey& key, const Commitment& c,
                                   const Randomness& r, uint64_t witnessNormBound,
                                   const char* domain,
                                   const std::vector<uint8_t>& context,
-                                  const std::array<uint8_t, 32>& rngSeed);
+                                  const std::array<uint8_t, 32>& rngSeed,
+                                  uint64_t maskGamma = kGamma);
 
 bool verifyZeroOpening(const CommitKey& key, const Commitment& c,
                        const ZeroOpeningProof& proof, uint64_t witnessNormBound,
-                       const char* domain, const std::vector<uint8_t>& context);
+                       const char* domain, const std::vector<uint8_t>& context,
+                       uint64_t maskGamma = kGamma);
 
 // --- Balance proof ----------------------------------------------------------
 // residual = Σ ins − Σ outs − publicValue(fee). Plain (uncommitted) amounts can

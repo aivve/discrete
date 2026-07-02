@@ -14,14 +14,17 @@
 #include "CryptoNoteConfig.h"
 
 #include "crypto_pq/lattice/LatticeRing.h"
+#include "crypto_pq/lattice/LatticePack.h"
 #include "crypto_pq/lattice/LatticeCommit.h"
 #include "crypto_pq/lattice/LatticeZk.h"
 #include "crypto_pq/lattice/LatticeOneOutOfMany.h"
+#include "crypto_pq/lattice/LatticeLogOneOutOfMany.h"
 #include "crypto_pq/lattice/ShieldedSerial.h"
 #include "crypto_pq/lattice/CommitmentTree.h"
 
 #include <array>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <vector>
 
@@ -36,37 +39,24 @@ std::array<uint8_t, 32> seedPat(uint8_t v) {
   return s;
 }
 
-// Deterministic Miller-Rabin, valid for all n < 2,152,302,898,747 with the
-// witness set {2, 3, 5, 7, 11}.
-bool isPrime(uint64_t n) {
-  if (n < 2) return false;
-  for (uint64_t p : {2ull, 3ull, 5ull, 7ull, 11ull}) {
-    if (n % p == 0) return n == p;
-  }
-  uint64_t d = n - 1;
+// Deterministic Miller-Rabin FOR n == kQ specifically: reuses the module's
+// 128-bit-safe mod-kQ arithmetic (mulMod/powMod). The witness set
+// {2,3,5,7,11,13,17} is deterministic for all n < 3.4·10^14 > kQ.
+bool kQIsPrime() {
+  uint64_t d = kQ - 1;
   int r = 0;
   while ((d & 1) == 0) {
     d >>= 1;
     ++r;
   }
-  auto mulm = [n](uint64_t a, uint64_t b) { return (a * b) % n; };  // n < 2^32
-  auto powm = [&](uint64_t b, uint64_t e) {
-    uint64_t acc = 1;
-    b %= n;
-    while (e) {
-      if (e & 1) acc = mulm(acc, b);
-      b = mulm(b, b);
-      e >>= 1;
-    }
-    return acc;
-  };
-  for (uint64_t a : {2ull, 3ull, 5ull, 7ull, 11ull}) {
-    uint64_t x = powm(a, d);
-    if (x == 1 || x == n - 1) continue;
+  for (uint64_t a : {2ull, 3ull, 5ull, 7ull, 11ull, 13ull, 17ull}) {
+    if (kQ % a == 0) return false;
+    uint64_t x = powMod(a, d);
+    if (x == 1 || x == kQ - 1) continue;
     bool composite = true;
     for (int i = 0; i < r - 1; ++i) {
-      x = mulm(x, x);
-      if (x == n - 1) {
+      x = mulMod(x, x);
+      if (x == kQ - 1) {
         composite = false;
         break;
       }
@@ -81,7 +71,8 @@ bool isPrime(uint64_t n) {
 // --- Parameters --------------------------------------------------------------
 
 TEST(PqLattice, ParamsSane) {
-  EXPECT_TRUE(isPrime(kQ));
+  EXPECT_TRUE(kQIsPrime());
+  EXPECT_LT(kQ, uint64_t(1) << 48);  // packing/sampling assume a 48-bit q
   // A primitive 2d-th root of unity must exist: q ≡ 1 (mod 2d).
   EXPECT_EQ(kQ % (2 * kD), 1u);
   // CRT-large-Q route: q must exceed the total atomic supply so the mod-q
@@ -90,6 +81,9 @@ TEST(PqLattice, ParamsSane) {
   // The FS acceptance box must stay meaningfully wide for the largest witness
   // bound used in tests/protocols (a 32+64-term balance residual).
   EXPECT_GT(zBound(kEta * 96), kGamma / 2);
+  // The log-N membership proof's aggregate mask must fit the modulus for the
+  // largest supported level count (k = 6, N = 64).
+  EXPECT_LT(gkAggregateBounds(6, kEta).maskGamma, kQ / 4);
 }
 
 // --- Ring arithmetic ----------------------------------------------------------
@@ -379,6 +373,168 @@ TEST(PqLattice, CommitmentTreePathsVerify) {
   // Appending changes the root (append-only evolution).
   tree.append({0xFF});
   EXPECT_NE(tree.root(), root);
+}
+
+// --- Bit-packing ---------------------------------------------------------------
+
+TEST(PqLattice, PackCenteredRoundtrip) {
+  const auto seed = seedPat(30);
+  for (uint64_t bound : {uint64_t(1), kGamma - 1, uint64_t(1) << 36}) {
+    const Poly p = polyBox(seed.data(), seed.size(), "pack-test", bound, bound);
+    BitWriter w;
+    ASSERT_TRUE(packPolyCentered(w, p, bound));
+    const std::vector<uint8_t> bytes = w.take();
+    EXPECT_EQ(bytes.size(), (kD * bitsForBound(bound) + 7) / 8);
+    BitReader r(bytes);
+    Poly q;
+    ASSERT_TRUE(unpackPolyCentered(r, q, bound));
+    EXPECT_EQ(p, q);
+  }
+}
+
+TEST(PqLattice, PackFullRoundtrip) {
+  const auto seed = seedPat(31);
+  const Poly p = polyUniform(seed.data(), seed.size(), "pack-test", 0);
+  BitWriter w;
+  packPolyFull(w, p);
+  const std::vector<uint8_t> bytes = w.take();
+  EXPECT_EQ(bytes.size(), kD * bitsForQ() / 8);
+  BitReader r(bytes);
+  Poly q;
+  ASSERT_TRUE(unpackPolyFull(r, q));
+  EXPECT_EQ(p, q);
+}
+
+// --- Log-size one-out-of-many ---------------------------------------------------
+
+TEST(PqLattice, LogValueInSetRoundtripEveryIndex) {
+  const CommitKey key = expandCommitKey(seedPat(40));
+  const std::vector<uint64_t> denoms = {1, 2, 5, 10, 20, 50, 100, 200};
+  const VecCommitKey vecKey = expandVecCommitKey(seedPat(41), 3);  // log2(8)
+  const auto rs = seedPat(42);
+  const std::vector<uint8_t> ctx = {0x42};
+
+  for (std::size_t idx = 0; idx < denoms.size(); ++idx) {
+    const Randomness r = sampleRandomness(rs.data(), rs.size(), idx + 1);
+    const Commitment c = commitValue(key, denoms[idx], r);
+    const LogOneOutOfManyProof proof =
+        proveValueInSetLog(key, vecKey, c, denoms, idx, r, ctx, seedPat(43));
+    EXPECT_TRUE(verifyValueInSetLog(key, vecKey, c, denoms, proof, ctx))
+        << "index " << idx;
+  }
+}
+
+TEST(PqLattice, LogValueNotInSetRejected) {
+  const CommitKey key = expandCommitKey(seedPat(40));
+  const std::vector<uint64_t> denoms = {1, 2, 5, 10, 20, 50, 100, 200};
+  const VecCommitKey vecKey = expandVecCommitKey(seedPat(41), 3);
+  const auto rs = seedPat(42);
+  const Randomness r = sampleRandomness(rs.data(), rs.size(), 77);
+  // 7 is not a listed denomination: no shifted statement opens to zero.
+  const Commitment c = commitValue(key, 7, r);
+  const LogOneOutOfManyProof proof =
+      proveValueInSetLog(key, vecKey, c, denoms, 2, r, {}, seedPat(43));
+  EXPECT_FALSE(verifyValueInSetLog(key, vecKey, c, denoms, proof, {}));
+}
+
+TEST(PqLattice, LogOneOutOfManyRejectsTamper) {
+  const CommitKey key = expandCommitKey(seedPat(40));
+  const std::vector<uint64_t> denoms = {1, 2, 5, 10};
+  const VecCommitKey vecKey = expandVecCommitKey(seedPat(41), 2);
+  const auto rs = seedPat(42);
+  const Randomness r = sampleRandomness(rs.data(), rs.size(), 5);
+  const Commitment c = commitValue(key, 5, r);
+  const LogOneOutOfManyProof good =
+      proveValueInSetLog(key, vecKey, c, denoms, 2, r, {}, seedPat(43));
+  ASSERT_TRUE(verifyValueInSetLog(key, vecKey, c, denoms, good, {}));
+
+  LogOneOutOfManyProof bad = good;
+  bad.f[0].c[0] = addMod(bad.f[0].c[0], 1);
+  EXPECT_FALSE(verifyValueInSetLog(key, vecKey, c, denoms, bad, {}));
+
+  bad = good;
+  bad.E[1].t1.c[3] = addMod(bad.E[1].t1.c[3], 1);
+  EXPECT_FALSE(verifyValueInSetLog(key, vecKey, c, denoms, bad, {}));
+
+  bad = good;
+  bad.zB[0].c[0] = addMod(bad.zB[0].c[0], 1);
+  EXPECT_FALSE(verifyValueInSetLog(key, vecKey, c, denoms, bad, {}));
+
+  bad = good;
+  bad.aggregate.z[0].c[0] = addMod(bad.aggregate.z[0].c[0], 1);
+  EXPECT_FALSE(verifyValueInSetLog(key, vecKey, c, denoms, bad, {}));
+
+  // The proof must not transplant onto a different commitment.
+  const Randomness r2 = sampleRandomness(rs.data(), rs.size(), 6);
+  const Commitment c2 = commitValue(key, 5, r2);
+  EXPECT_FALSE(verifyValueInSetLog(key, vecKey, c2, denoms, good, {}));
+
+  // Wrong context must fail.
+  EXPECT_FALSE(verifyValueInSetLog(key, vecKey, c, denoms, good, {0x99}));
+}
+
+TEST(PqLattice, LogProofSerializationRoundtrip) {
+  const CommitKey key = expandCommitKey(seedPat(40));
+  const std::vector<uint64_t> denoms = {1, 2, 5, 10, 20, 50, 100, 200};
+  const std::size_t k = 3;
+  const VecCommitKey vecKey = expandVecCommitKey(seedPat(41), k);
+  const auto rs = seedPat(42);
+  const Randomness r = sampleRandomness(rs.data(), rs.size(), 4);
+  const Commitment c = commitValue(key, denoms[3], r);
+  const LogOneOutOfManyProof proof =
+      proveValueInSetLog(key, vecKey, c, denoms, 3, r, {}, seedPat(43));
+
+  const std::vector<uint8_t> bytes = serializeLogProof(proof, k, kEta);
+  LogOneOutOfManyProof parsed;
+  ASSERT_TRUE(parseLogProof(bytes, k, kEta, parsed));
+  EXPECT_TRUE(verifyValueInSetLog(key, vecKey, c, denoms, parsed, {}));
+
+  // Truncated input must fail to parse.
+  std::vector<uint8_t> shorter(bytes.begin(), bytes.end() - 8);
+  EXPECT_FALSE(parseLogProof(shorter, k, kEta, parsed));
+}
+
+TEST(PqLattice, LogProofSmallerThanOrProof) {
+  const CommitKey key = expandCommitKey(seedPat(40));
+  const auto rs = seedPat(42);
+  const std::vector<uint8_t> ctx = {0x01};
+
+  struct Row {
+    std::size_t n;
+    std::size_t orBytes;
+    std::size_t logBytes;
+  };
+  std::vector<Row> rows;
+  for (std::size_t n : {std::size_t(8), std::size_t(16), std::size_t(64)}) {
+    std::vector<uint64_t> denoms(n);
+    for (std::size_t i = 0; i < n; ++i) denoms[i] = (i + 1) * 10;
+    std::size_t k = 0;
+    while ((std::size_t(1) << k) < n) ++k;
+    const VecCommitKey vecKey = expandVecCommitKey(seedPat(41), k);
+    const Randomness r = sampleRandomness(rs.data(), rs.size(), n);
+    const Commitment c = commitValue(key, denoms[1], r);
+
+    const OneOutOfManyProof orProof =
+        proveValueInSet(key, c, denoms, 1, r, ctx, seedPat(43));
+    ASSERT_TRUE(verifyValueInSet(key, c, denoms, orProof, ctx));
+    const LogOneOutOfManyProof logProof =
+        proveValueInSetLog(key, vecKey, c, denoms, 1, r, ctx, seedPat(43));
+    ASSERT_TRUE(verifyValueInSetLog(key, vecKey, c, denoms, logProof, ctx));
+
+    rows.push_back({n, serializeOneOutOfManyProof(orProof, kEta).size(),
+                    serializeLogProof(logProof, k, kEta).size()});
+  }
+  for (const Row& row : rows) {
+    std::printf("[ SIZE     ] N=%3zu  OR=%7zu B  log=%7zu B  (%.2fx)\n", row.n,
+                row.orBytes, row.logBytes,
+                double(row.orBytes) / double(row.logBytes));
+  }
+  // The log proof must beat the OR proof from N=16 up, and by a growing
+  // factor: at N=64 it must be at least 2.5x smaller.
+  const Row& n16 = rows[1];
+  const Row& n64 = rows[2];
+  EXPECT_LT(n16.logBytes, n16.orBytes);
+  EXPECT_LT(n64.logBytes * 5 / 2, n64.orBytes);
 }
 
 int main(int argc, char** argv) {

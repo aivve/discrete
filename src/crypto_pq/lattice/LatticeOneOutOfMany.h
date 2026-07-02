@@ -87,5 +87,10 @@ bool verifyValueInSet(const CommitKey& key, const Commitment& c,
                       const OneOutOfManyProof& proof,
                       const std::vector<uint8_t>& context);
 
+// Bit-packed wire serialization (size baseline for LatticeLogOneOutOfMany;
+// the responses pack at the acceptance-box width).
+std::vector<uint8_t> serializeOneOutOfManyProof(const OneOutOfManyProof& proof,
+                                                uint64_t witnessNormBound);
+
 }  // namespace Lattice
 }  // namespace CryptoPQ

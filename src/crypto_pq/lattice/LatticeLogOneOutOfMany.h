@@ -1,0 +1,127 @@
+// Copyright (c) 2026, The Discrete developers
+//
+// This file is part of Discrete.
+//
+// Discrete is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Discrete is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Discrete.  If not, see <http://www.gnu.org/licenses/>.
+
+#pragma once
+
+// LOG-SIZE one-out-of-many: prove that one of N = 2^k public commitments
+// opens to zero, sending O(log N) data instead of the O(N) OR-composition in
+// LatticeOneOutOfMany. Groth–Kohlweiss (Eurocrypt 2015) index-bit structure,
+// instantiated over the BDLOP commitment with Fiat-Shamir-with-aborts — the
+// published construction line, implemented independently from the papers.
+//
+// Protocol (binary levels μ = 0..k−1, secret index bits δ_μ):
+//   f_μ = x·δ_μ + a_μ                 (masked bits; a_μ ← box(α), rejected)
+//   for each j:  p_j(x) = Π_μ ( j_μ ? f_μ : x−f_μ )
+//                        = [j=ℓ]·x^k + Σ_{i<k} p_{j,i}·x^i
+//   E_i = Σ_j p_{j,i}·C_j + Com(0; ρ_i)          (garbage commitments)
+//   Σ_j p_j(x)·C_j − Σ_i x^i·E_i = Com(0; x^k·r* − Σ_i x^i·ρ_i) =: C*
+// so the whole statement reduces to ONE zero-opening proof on C* (the same
+// LatticeZk primitive that proves balance), with witness bound
+//   B* = kKappa^k·β_w + Σ_{i<k} kKappa^i.
+//
+// Bit well-formedness rides on two vector commitments and the classical GK
+// identity f(x−f) = x·[a(1−2δ)] − a² (degree-2 term vanishes iff δ∈{0,1}):
+//   xB + A opens to f⃗   with z_B = x·r_B + r_A
+//   xC + D opens to f⃗(x−f⃗) with z_C = x·r_C + r_D
+// A and D are NOT transmitted — the verifier reconstructs them from the
+// verification equations and re-checks the Fiat-Shamir hash (the same
+// commitment-recovery trick the scalar proof uses), which removes two vector
+// commitments (~1/3 of the proof) from the wire.
+//
+// Size: 2 vector commitments + k scalar commitments + k masked bits +
+// 2 vector responses + 1 aggregate proof ≈ O(log N), all bit-packed
+// (LatticePack). Crossover vs the OR proof is ~N=16; at N=64 it is ~3x
+// smaller and the gap grows linearly in N.
+//
+// Norm growth: the aggregate witness carries kKappa^k, which is what sizes
+// q (48-bit) and caps k ≈ 6 (N = 64) at the current parameters. Larger
+// Phase 3 windows use the β-ary generalization (β^k = N with small k, e.g.
+// β=16, k=3 for N=4096: kKappa³ ≈ 2^14) — a parameter/loop change on this
+// same skeleton, not a new protocol.
+//
+// *** GROUNDWORK — NOT CONSENSUS. Parameters provisional; see LatticeRing.h. ***
+
+#include <array>
+#include <cstdint>
+#include <vector>
+
+#include "LatticeZk.h"
+
+namespace CryptoPQ {
+namespace Lattice {
+
+// Masked-bit mask magnitude and the vector-response mask magnitude.
+constexpr uint64_t kGkAlpha  = kGamma;  // f masks
+constexpr uint64_t kGkGammaR = kGamma;  // r_A / r_D masks
+
+// Statement-derived bounds for the aggregate zero-opening leg.
+struct GkAggregateBounds {
+  uint64_t witnessBound;  // B* = kKappa^k·β_w + Σ_{i<k} kKappa^i
+  uint64_t maskGamma;     // covering mask for the aggregate proof
+};
+GkAggregateBounds gkAggregateBounds(std::size_t k, uint64_t witnessNormBound);
+
+struct LogOneOutOfManyProof {
+  std::array<uint8_t, 32> challengeSeed{};
+  VecCommitment B;             // bit commitment (sent; A recomputed)
+  VecCommitment C;             // product-term commitment (sent; D recomputed)
+  std::vector<Commitment> E;   // k garbage commitments
+  std::vector<Poly> f;         // k masked bits, box(kGkAlpha−2)
+  std::vector<Poly> zB, zC;    // vecRandLen(k) responses, box(zBound-style)
+  ZeroOpeningProof aggregate;  // zero-opening on C*
+};
+
+// Prove statements[secretIndex] = Com(0; r) with ‖r‖∞ ≤ witnessNormBound.
+// statements.size() must be a power of two (callers pad; see valueInSet).
+// vecKey must have ell == log2(statements.size()).
+LogOneOutOfManyProof proveLogOneOutOfMany(
+    const CommitKey& key, const VecCommitKey& vecKey,
+    const std::vector<Commitment>& statements, std::size_t secretIndex,
+    const Randomness& r, uint64_t witnessNormBound,
+    const std::vector<uint8_t>& context, const std::array<uint8_t, 32>& rngSeed);
+
+bool verifyLogOneOutOfMany(const CommitKey& key, const VecCommitKey& vecKey,
+                           const std::vector<Commitment>& statements,
+                           const LogOneOutOfManyProof& proof,
+                           uint64_t witnessNormBound,
+                           const std::vector<uint8_t>& context);
+
+// --- Denomination membership (log-size) -------------------------------------
+// Same statement as proveValueInSet in LatticeOneOutOfMany: the committed
+// value of C is one of `denominations`. Non-power-of-two sets are padded by
+// repeating the last denomination (a multiset — membership is unchanged).
+LogOneOutOfManyProof proveValueInSetLog(
+    const CommitKey& key, const VecCommitKey& vecKey, const Commitment& c,
+    const std::vector<uint64_t>& denominations, std::size_t secretIndex,
+    const Randomness& r, const std::vector<uint8_t>& context,
+    const std::array<uint8_t, 32>& rngSeed);
+
+bool verifyValueInSetLog(const CommitKey& key, const VecCommitKey& vecKey,
+                         const Commitment& c,
+                         const std::vector<uint64_t>& denominations,
+                         const LogOneOutOfManyProof& proof,
+                         const std::vector<uint8_t>& context);
+
+// --- Wire serialization (bit-packed) -----------------------------------------
+// Layout is fixed by (k, witnessNormBound); parse rejects malformed input.
+std::vector<uint8_t> serializeLogProof(const LogOneOutOfManyProof& proof,
+                                       std::size_t k, uint64_t witnessNormBound);
+bool parseLogProof(const std::vector<uint8_t>& bytes, std::size_t k,
+                   uint64_t witnessNormBound, LogOneOutOfManyProof& out);
+
+}  // namespace Lattice
+}  // namespace CryptoPQ

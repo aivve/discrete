@@ -42,13 +42,19 @@ namespace Lattice {
 //
 // d — ring degree (power of two; X^d + 1 negacyclic).
 // q — NTT-friendly prime, q ≡ 1 (mod 2d) so a primitive 2d-th root of unity
-//     exists. q = 3·2^30 + 1 is a classic FFT prime. It exceeds the total
-//     atomic supply (EMISSION_CURVE_TARGET = 2.1e9 atoms), so the homomorphic
-//     balance identity Σin − Σout − fee ≡ 0 (mod q) implies the same equality
-//     over the integers — no carry/range gymnastics (the "CRT-large-Q" route
-//     of the Phase 2 plan).
+//     exists. q = 29·2^43 + 1 (48 bits). Two constraints size it:
+//     * it exceeds the total atomic supply (EMISSION_CURVE_TARGET = 2.1e9
+//       atoms), so the homomorphic balance identity Σin − Σout − fee ≡ 0
+//       (mod q) implies the same equality over the integers — no carry/range
+//       gymnastics (the "CRT-large-Q" route of the Phase 2 plan);
+//     * the log-N one-out-of-many proof multiplies witness norms by kKappa^k
+//       (k = index levels), and the covering masks must still fit well below
+//       q/2 — a 32-bit q caps k at ~2 levels; this 48-bit q carries k = 6
+//       (N = 64) with margin. See LatticeLogOneOutOfMany.h.
 constexpr std::size_t kD = 256;
-constexpr uint64_t    kQ = 3221225473ULL;  // 3·2^30 + 1, prime, kQ ≡ 1 (mod 2d)
+constexpr uint64_t    kQ = 255086697644033ULL;  // 29·2^43 + 1, prime
+// The odd prime factor of kQ − 1 = 29·2^43 (fixes the generator search).
+constexpr uint64_t    kQm1OddFactor = 29;
 
 // Commitment module ranks (BDLOP shape): randomness r ∈ S_eta^kLambda,
 // binding rows kMu. PROVISIONAL — pending a real MSIS/MLWE estimate.
@@ -58,7 +64,9 @@ constexpr uint64_t    kEta    = 1;  // ternary randomness coefficients {-1,0,1}
 
 // Fiat-Shamir-with-aborts: challenge c has kKappa nonzero (±1) coefficients;
 // the masking vector y has coefficients uniform in [-(kGamma−1), kGamma−1].
-constexpr std::size_t kKappa = 60;
+// kKappa = 24 keeps the challenge space at C(256,24)·2^24 ≈ 2^140 while
+// containing the kKappa^k witness-norm growth of the log-N membership proof.
+constexpr std::size_t kKappa = 24;
 constexpr uint64_t    kGamma = uint64_t(1) << 19;
 
 // --- Domain-separation tags (module-local; '-v1' = wire-normative IF a later
@@ -78,15 +86,15 @@ struct Poly {
 
 // --- Modular scalar helpers ----------------------------------------------
 inline uint64_t addMod(uint64_t a, uint64_t b) {
-  uint64_t s = a + b;                 // < 2^33, no overflow
+  uint64_t s = a + b;                 // < 2^49, no overflow
   return s >= kQ ? s - kQ : s;
 }
 inline uint64_t subMod(uint64_t a, uint64_t b) {
   return a >= b ? a - b : a + kQ - b;
 }
-inline uint64_t mulMod(uint64_t a, uint64_t b) {
-  return (a * b) % kQ;                // a,b < 2^32 ⇒ product < 2^64
-}
+// 48-bit q: the product needs a 128-bit intermediate (implementation uses
+// __int128 / _umul128+_udiv128 per platform).
+uint64_t mulMod(uint64_t a, uint64_t b);
 uint64_t powMod(uint64_t base, uint64_t exp);
 
 // Centered representative in (-q/2, q/2].
@@ -111,7 +119,7 @@ Poly polyConst(uint64_t v);
 // max_i |centered(c_i)|
 uint64_t polyInfNorm(const Poly& a);
 
-// Canonical serialization for transcript hashing: kD little-endian 4-byte
+// Canonical serialization for transcript hashing: kD little-endian 8-byte
 // coefficients appended to `out`.
 void polyAppendBytes(std::vector<uint8_t>& out, const Poly& a);
 

@@ -100,5 +100,50 @@ Commitment commitSub(const Commitment& a, const Commitment& b);
 // Canonical serialization for transcript hashing.
 void commitmentAppendBytes(std::vector<uint8_t>& out, const Commitment& c);
 
+// --- Vector-message commitment ----------------------------------------------
+// BDLOP with a runtime number of message rows (the log-N membership proof
+// commits to all k index bits / masks in ONE commitment):
+//   A0  = [ I_mu | A0' ],  A0' ∈ R_q^{mu×(ell+1)}          (binding rows)
+//   a_i = [ 0_mu | e_i among the next ell | â_i ] (i < ell) (message rows)
+//   t0  = A0·r,   t_i = r_{mu+i} + â_i·r_{mu+ell} + m_i
+// Randomness length is vecRandLen(ell) = kMu + ell + 1 (one tail slot).
+struct VecCommitKey {
+  std::array<uint8_t, 32> seed{};
+  std::size_t ell = 0;
+  // kMu rows × (ell + 1) uniform columns (message part + tail).
+  std::vector<std::vector<Poly>> A0p;
+  // One tail poly per message row.
+  std::vector<Poly> a1p;
+};
+
+VecCommitKey expandVecCommitKey(const std::array<uint8_t, 32>& seed,
+                                std::size_t ell);
+
+inline std::size_t vecRandLen(std::size_t ell) { return kMu + ell + 1; }
+
+struct VecCommitment {
+  std::vector<Poly> t0;  // kMu polys
+  std::vector<Poly> t;   // ell polys
+};
+
+using VecRand = std::vector<Poly>;  // vecRandLen(ell) polys
+
+// Pure linear map — callers enforce norm discipline on r themselves (the ZK
+// protocols apply it to masks as well as to real ternary randomness).
+VecCommitment commitVec(const VecCommitKey& key, const std::vector<Poly>& msgs,
+                        const VecRand& r);
+
+VecRand sampleVecTernary(std::size_t ell, const uint8_t* seed,
+                         std::size_t seedLen, uint64_t nonce);
+VecRand sampleVecBox(std::size_t ell, const uint8_t* seed, std::size_t seedLen,
+                     uint64_t nonce, uint64_t bound);
+
+VecCommitment vecCommitAdd(const VecCommitment& a, const VecCommitment& b);
+VecCommitment vecCommitSub(const VecCommitment& a, const VecCommitment& b);
+// Component-wise product with a ring element (challenge scaling).
+VecCommitment vecCommitScale(const Poly& s, const VecCommitment& a);
+
+void vecCommitmentAppendBytes(std::vector<uint8_t>& out, const VecCommitment& c);
+
 }  // namespace Lattice
 }  // namespace CryptoPQ
