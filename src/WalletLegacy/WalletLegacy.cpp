@@ -56,6 +56,7 @@
 #include "Common/StringTools.h"
 #include "CryptoNoteCore/CryptoNoteTools.h"
 #include "CryptoNoteCore/TransactionApi.h"
+#include "CryptoNoteCore/TransactionExtra.h"
 #include "Mnemonics/electrum-words.h"
 
 extern "C"
@@ -68,6 +69,11 @@ using namespace Crypto;
 namespace {
 
 const uint64_t ACCOUNT_CREATE_TIME_ACCURACY = 24 * 60 * 60;
+
+// How many subaddress indices T this single-identity wallet tries when scanning
+// (see initSync). Payments to H-I-T-C addresses with T >= this window are not
+// recognized; raising it costs one SHA3 + AEAD per extra T per foreign output.
+const uint32_t SUBADDRESS_SCAN_WINDOW = 64;
 
 // Header on the wallet cache blob once it carries PQ sections. Absent on legacy
 // (pre-PQ) caches, which were a bare transfers-sync blob.
@@ -274,17 +280,6 @@ void WalletLegacy::removeObserver(IWalletLegacyObserver* observer) {
   m_observerManager.remove(observer);
 }
 
-namespace {
-// Treat the wallet's 32-byte master secret as the PQ SeedMaster: PQ-native means
-// the seed feeds the cemented PqSeed chain directly (no HKDF), matching WalletGreen
-// and the daemon's deriveMinerPqKeys so the same wallet derives the same identity.
-CryptoPQ::SeedMaster toSeedMaster(const Crypto::SecretKey& s) {
-  CryptoPQ::SeedMaster sm{};
-  std::memcpy(sm.data(), s.data, sm.size());
-  return sm;
-}
-}  // namespace
-
 void WalletLegacy::initAndGenerateNonDeterministic(const std::string& password) {
   {
     std::unique_lock<std::mutex> stateLock(m_cacheMutex);
@@ -470,12 +465,28 @@ void WalletLegacy::initSync() {
   // PQ audit credential.
   const auto& keys = m_account.getAccountKeys();
   if (keys.spendSecretKey != NULL_SECRET_KEY) {
-    PqWalletKeys pqKeys = derivePqWalletKeys(toSeedMaster(keys.spendSecretKey));
+    PqWalletKeys pqKeys = derivePqWalletKeys(keys.spendSecretKey);
     m_pqConsumer.reset(new WalletLedgerConsumer(pqKeys, syncStart, m_logger.getLogger()));
+    m_pqConsumer->scanGenesisBlock(m_currency.genesisBlock().baseTransaction,
+                                   m_currency.genesisBlock().timestamp);
     m_blockchainSync.addConsumer(m_pqConsumer.get());
   } else if (m_pqTrackingKeys) {
     m_pqConsumer.reset(new WalletLedgerConsumer(*m_pqTrackingKeys, syncStart, m_logger.getLogger()));
+    m_pqConsumer->scanGenesisBlock(m_currency.genesisBlock().baseTransaction,
+                                   m_currency.genesisBlock().timestamp);
     m_blockchainSync.addConsumer(m_pqConsumer.get());
+  }
+
+  // Subaddress deciphering: the sender bakes the routing index T into the AEAD
+  // key, so the scanner must enumerate candidate indices — with no window
+  // configured only T=0 is tried and payments to H-I-T-C variants of this
+  // identity would be invisible. This wallet holds one key pair, so the
+  // SingleKeyIndex scheme applies: T attributes, spend authority stays with the
+  // primary key. The window is a scan cost/coverage trade-off (one SHA3 + AEAD
+  // per T per foreign output).
+  if (m_pqConsumer) {
+    m_pqConsumer->state().setDepositConfig(PqDepositScheme::SingleKeyIndex,
+                                           SUBADDRESS_SCAN_WINDOW);
   }
 
   m_state = INITIALIZED;
@@ -717,15 +728,64 @@ std::string WalletLegacy::sign_message(const std::string &message) {
   if (keys.spendSecretKey == NULL_SECRET_KEY) {
     throw std::runtime_error("tracking wallet cannot sign messages");
   }
-  PqWalletKeys pq = derivePqWalletKeys(toSeedMaster(keys.spendSecretKey));
+  PqWalletKeys pq = derivePqWalletKeys(keys.spendSecretKey);
   return CryptoNote::signMessagePq(message, pq.spendSk);
 }
 
 
-std::vector<Payments> WalletLegacy::getTransactionsByPaymentIds(const std::vector<PaymentId>& /*paymentIds*/) const {
-  // PQ owned-output scanning cannot recover payment IDs, so there is no
-  // payment-ID index to query.
-  return {};
+namespace {
+// Map a PQ ledger history row onto the legacy transaction view. Counterparties
+// are not recoverable, so there are no per-transfer rows (transferCount = 0).
+// A payment id captured at scan time is re-encoded as the classic tx_extra
+// nonce so existing consumers (display, RPC) parse it the CryptoNote way.
+void pqRowToLegacyTx(const PqWalletTransaction& h, WalletLegacyTransaction& transaction) {
+  transaction.firstTransferId = WALLET_LEGACY_INVALID_TRANSFER_ID;
+  transaction.transferCount = 0;
+  transaction.totalAmount = h.netAmount;
+  transaction.fee = h.fee;
+  transaction.sentTime = h.timestamp;
+  transaction.unlockHeight = 0;
+  transaction.hash = h.txid;
+  transaction.secretKey = NULL_SECRET_KEY;
+  transaction.isCoinbase = false;
+  transaction.blockHeight = h.height;  // UNCONFIRMED_HEIGHT maps through (both uint32 max)
+  transaction.timestamp = h.timestamp;
+  transaction.extra.clear();
+  if (h.paymentId != Crypto::Hash{}) {
+    BinaryArray extraNonce;
+    setPaymentIdToTransactionExtraNonce(extraNonce, h.paymentId);
+    std::vector<uint8_t> extraVec;
+    addExtraNonceToTransactionExtra(extraVec, extraNonce);
+    transaction.extra.assign(extraVec.begin(), extraVec.end());
+  }
+  transaction.state = WalletLegacyTransactionState::Active;
+}
+}  // anonymous namespace
+
+std::vector<Payments> WalletLegacy::getTransactionsByPaymentIds(const std::vector<PaymentId>& paymentIds) const {
+  std::unique_lock<std::mutex> lock(m_cacheMutex);
+  std::vector<Payments> payments(paymentIds.size());
+  for (std::size_t i = 0; i < paymentIds.size(); ++i) {
+    payments[i].paymentId = paymentIds[i];
+  }
+  if (!m_pqConsumer) {
+    return payments;
+  }
+  // The ledger captures each tx's payment id at scan time; history is small
+  // enough that a linear scan beats maintaining a separate index.
+  for (const PqWalletTransaction& h : m_pqConsumer->state().history()) {
+    if (h.paymentId == Crypto::Hash{}) {
+      continue;
+    }
+    for (std::size_t i = 0; i < paymentIds.size(); ++i) {
+      if (paymentIds[i] == h.paymentId) {
+        WalletLegacyTransaction tx;
+        pqRowToLegacyTx(h, tx);
+        payments[i].transactions.push_back(std::move(tx));
+      }
+    }
+  }
+  return payments;
 }
 
 uint64_t WalletLegacy::actualBalance() {
@@ -785,7 +845,7 @@ bool WalletLegacy::getPqTrackingKeys(PqTrackingKeys& keys) const {
     return false;
   }
 
-  keys = pqTrackingKeys(derivePqWalletKeys(toSeedMaster(accountKeys.spendSecretKey)));
+  keys = pqTrackingKeys(derivePqWalletKeys(accountKeys.spendSecretKey));
   return true;
 }
 
@@ -809,13 +869,16 @@ PqSendResult WalletLegacy::sendPqTransfer(const std::vector<PqSendOutput>& recip
   if (keys.spendSecretKey == NULL_SECRET_KEY) {
     throw std::runtime_error("tracking wallet cannot spend");
   }
-  PqWalletKeys pq = derivePqWalletKeys(toSeedMaster(keys.spendSecretKey));
+  PqWalletKeys pq = derivePqWalletKeys(keys.spendSecretKey);
 
   PqSendRequest req;
   req.recipients = recipients;
   req.explicitFee = fee;
   req.unlockHeight = unlockHeight;
   req.extra = extra;
+  // Single key pair: outputs attributed to a subaddress index T (see initSync)
+  // are still authorized by the primary spend key.
+  req.scheme = PqDepositScheme::SingleKeyIndex;
   PqSendResult result = buildPqSend(pqSpendableInputs(), pq, req);
 
   std::promise<std::error_code> promise;
@@ -869,23 +932,7 @@ bool WalletLegacy::getTransaction(TransactionId transactionId, WalletLegacyTrans
   if (transactionId >= hist.size()) {
     return false;
   }
-  const PqWalletTransaction& h = hist[transactionId];
-
-  // Map a PQ ledger history row onto the legacy transaction view. Counterparties
-  // are not recoverable, so there are no per-transfer rows (transferCount = 0).
-  transaction.firstTransferId = WALLET_LEGACY_INVALID_TRANSFER_ID;
-  transaction.transferCount = 0;
-  transaction.totalAmount = h.netAmount;
-  transaction.fee = h.fee;
-  transaction.sentTime = h.timestamp;
-  transaction.unlockHeight = 0;
-  transaction.hash = h.txid;
-  transaction.secretKey = NULL_SECRET_KEY;
-  transaction.isCoinbase = false;
-  transaction.blockHeight = h.height;  // UNCONFIRMED_HEIGHT maps through (both uint32 max)
-  transaction.timestamp = h.timestamp;
-  transaction.extra.clear();
-  transaction.state = WalletLegacyTransactionState::Active;
+  pqRowToLegacyTx(hist[transactionId], transaction);
   return true;
 }
 
@@ -894,6 +941,20 @@ bool WalletLegacy::getTransfer(TransferId /*transferId*/, WalletLegacyTransfer& 
   throwIfNotInitialised();
 
   return false;  // no per-destination transfer detail on the PQ ledger
+}
+
+std::map<uint32_t, int64_t> WalletLegacy::getTransactionSubaddressAmounts(TransactionId transactionId) {
+  std::unique_lock<std::mutex> lock(m_cacheMutex);
+  throwIfNotInitialised();
+
+  if (!m_pqConsumer) {
+    return {};
+  }
+  const auto& hist = m_pqConsumer->state().history();
+  if (transactionId >= hist.size()) {
+    return {};
+  }
+  return m_pqConsumer->state().transfersByDeposit(hist[transactionId].txid);
 }
 
 // Classical per-output enumeration is gone; PQ outputs live in the WalletLedger
@@ -966,6 +1027,9 @@ TransactionId WalletLegacy::sendTransaction(const std::vector<WalletLegacyTransf
       }
     }
   }
+
+  notifyExternalTransactions();
+  notifyIfBalanceChanged();
 
   std::deque<std::shared_ptr<WalletLegacyEvent>> events;
   events.push_back(std::make_shared<WalletSendTransactionCompletedEvent>(txId, std::error_code()));

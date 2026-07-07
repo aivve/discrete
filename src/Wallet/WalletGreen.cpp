@@ -424,6 +424,15 @@ void WalletGreen::load(const std::string& path, const std::string& password, std
   }
 
   if (version < WalletSerializerV2::MIN_VERSION) {
+    // A simplewallet (single-identity) file starts with its varint
+    // serialization version (1 or 2), below the first container format
+    // version (6) — point the user at the right product instead of the
+    // generic legacy-wallet error.
+    if (version < 6) {
+      walletFileStream.close();
+      m_logger(ERROR, BRIGHT_RED) << "The file is a simplewallet wallet, not a container: " << path;
+      throw std::system_error(make_error_code(error::SIMPLE_WALLET_FILE));
+    }
     convertAndLoadWalletFile(path, std::move(walletFileStream));
   } else {
     walletFileStream.close();
@@ -1209,6 +1218,15 @@ WalletTransaction pqRowToWalletTx(const PqWalletTransaction& h) {
   tx.creationTime = h.timestamp;
   tx.unlockHeight = 0;
   tx.extra.clear();
+  // A payment id captured at scan time is re-encoded as the classic tx_extra
+  // nonce so existing consumers (walletd listings/filters) parse it as before.
+  if (h.paymentId != Crypto::Hash{}) {
+    BinaryArray extraNonce;
+    setPaymentIdToTransactionExtraNonce(extraNonce, h.paymentId);
+    std::vector<uint8_t> extraVec;
+    addExtraNonceToTransactionExtra(extraVec, extraNonce);
+    tx.extra.assign(extraVec.begin(), extraVec.end());
+  }
   tx.isBase = false;
   return tx;
 }
@@ -1499,9 +1517,9 @@ std::string WalletGreen::signMessage(const std::string &message, const std::stri
   throwIfTrackingMode();
   throwIfStopped();
 
-  // Discrete signs with the wallet's post-quantum (ML-DSA) spend key, derived from the
-  // raw master seed exactly as the address publishes it (the SeedMaster overload — NOT
-  // the legacy HKDF SecretKey overload), so the signature verifies against that address.
+  // Discrete signs with the wallet's post-quantum (ML-DSA) spend key, derived
+  // from the raw master seed exactly as the address publishes it, so the
+  // signature verifies against that address.
   CryptoPQ::SeedMaster seed = primarySeedMaster();
   if (seed == CryptoPQ::SeedMaster{}) {
     throw std::system_error(make_error_code(CryptoNote::error::BAD_ADDRESS),
@@ -1696,6 +1714,8 @@ void WalletGreen::initPqConsumer(const CryptoPQ::SeedMaster& seedMaster,
   }
   PqWalletKeys pqKeys = derivePqWalletKeys(seedMaster);
   m_pqConsumer.reset(new WalletLedgerConsumer(pqKeys, syncStart, m_logger.getLogger()));
+  m_pqConsumer->scanGenesisBlock(m_currency.genesisBlock().baseTransaction,
+                                 m_currency.genesisBlock().timestamp);
   m_blockchainSynchronizer.addConsumer(m_pqConsumer.get());
   m_pqConsumer->addObserver(this);  // m_blockchain (block list) is fed from here
   syncPqDepositConfigToState();
@@ -1707,6 +1727,8 @@ void WalletGreen::initPqConsumer(const PqTrackingKeys& pqTrackingKeys,
     return;
   }
   m_pqConsumer.reset(new WalletLedgerConsumer(pqTrackingKeys, syncStart, m_logger.getLogger()));
+  m_pqConsumer->scanGenesisBlock(m_currency.genesisBlock().baseTransaction,
+                                 m_currency.genesisBlock().timestamp);
   m_blockchainSynchronizer.addConsumer(m_pqConsumer.get());
   m_pqConsumer->addObserver(this);  // m_blockchain (block list) is fed from here
   syncPqDepositConfigToState();

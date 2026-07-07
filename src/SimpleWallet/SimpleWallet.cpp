@@ -274,7 +274,7 @@ std::string tryToOpenWalletOrLoadKeysOrThrow(LoggerRef& logger, std::unique_ptr<
 
     walletFile.close();
     if (initError) {
-      throw std::runtime_error("can't load wallet file '" + walletFileName + "', check password");
+      throw std::runtime_error("can't load wallet file '" + walletFileName + "': " + initError.message());
     } else { //new wallet ok
       return walletFileName;
     }
@@ -311,7 +311,27 @@ void printListTransfersHeader(LoggerRef& logger) {
   logger(INFO) << std::string(header.size(), '-');
 }
 
-void printListTransfersItem(LoggerRef& logger, const WalletLegacyTransaction& txInfo, IWalletLegacy& wallet, const Currency& currency) {
+// Attribution lines for amounts routed to a subaddress index T > 0 of this
+// wallet's identity (H-I-T-C deposits). T routes attribution only; the funds
+// belong to the wallet's single key pair either way.
+void printSubaddressAmounts(LoggerRef& logger, const std::string& rowColor,
+                            IWalletLegacy& wallet, CryptoNote::TransactionId transactionId,
+                            const Currency& currency) {
+  auto* legacy = dynamic_cast<CryptoNote::WalletLegacy*>(&wallet);
+  if (legacy == nullptr) {
+    return;
+  }
+  for (const auto& bucket : legacy->getTransactionSubaddressAmounts(transactionId)) {
+    if (bucket.first == 0 || bucket.first == CryptoNote::PQ_PRIMARY_DEPOSIT || bucket.second <= 0) {
+      continue;  // primary-address amounts are already the row's total
+    }
+    logger(INFO, rowColor) << "received to subaddress " << bucket.first << ": "
+                           << currency.formatAmount(bucket.second);
+  }
+}
+
+void printListTransfersItem(LoggerRef& logger, const WalletLegacyTransaction& txInfo, IWalletLegacy& wallet, const Currency& currency,
+                            CryptoNote::TransactionId transactionId) {
   std::vector<uint8_t> extraVec = Common::asBinaryArray(txInfo.extra);
 
   Crypto::Hash paymentId;
@@ -334,6 +354,10 @@ void printListTransfersItem(LoggerRef& logger, const WalletLegacyTransaction& tx
 
   if (!paymentIdStr.empty()) {
     logger(INFO, rowColor) << "payment ID: " << paymentIdStr;
+  }
+
+  if (txInfo.totalAmount > 0) {
+    printSubaddressAmounts(logger, rowColor, wallet, transactionId, currency);
   }
 
   if (txInfo.totalAmount < 0) {
@@ -450,7 +474,7 @@ simple_wallet::simple_wallet(System::Dispatcher& dispatcher, const CryptoNote::C
   m_consoleHandler.setHandler("outputs", std::bind(&simple_wallet::show_unlocked_outputs_count, this, std::placeholders::_1), "Show the number of unlocked outputs available for a transaction");
   m_consoleHandler.setHandler("bc_height", std::bind(&simple_wallet::show_blockchain_height, this, std::placeholders::_1), "Show blockchain height");
   m_consoleHandler.setHandler("transfer", std::bind(&simple_wallet::pq_transfer, this, std::placeholders::_1),
-    "transfer <address> <amount> - Send funds to an address (or account number)");
+    "transfer <address> <amount> [-p <payment_id>] - Send funds to an address (or account number)");
   m_consoleHandler.setHandler("set_log", std::bind(&simple_wallet::set_log, this, std::placeholders::_1), "set_log <level> - Change current log level, <level> is a number 0-4");
   m_consoleHandler.setHandler("address", std::bind(&simple_wallet::pq_address, this, std::placeholders::_1), "Show this wallet's address, derived from the seed.");
   m_consoleHandler.setHandler("save_address", std::bind(&simple_wallet::save_address_to_file, this, std::placeholders::_1), "Save current wallet public address to file");
@@ -1588,6 +1612,7 @@ void simple_wallet::externalTransactionCreated(CryptoNote::TransactionId transac
     logger(INFO, GREEN) <<
       logPrefix.str() << " transaction " << Common::podToHex(txInfo.hash) <<
       ", received " << m_currency.formatAmount(txInfo.totalAmount);
+    printSubaddressAmounts(logger, GREEN, *m_wallet, transactionId, m_currency);
   } else {
     logger(INFO, MAGENTA) <<
       logPrefix.str() << " transaction " << Common::podToHex(txInfo.hash) <<
@@ -1746,7 +1771,7 @@ bool simple_wallet::list_transfers(const std::vector<std::string>& args) {
       haveTransfers = true;
     }
 
-    printListTransfersItem(logger, txInfo, *m_wallet, m_currency);
+    printListTransfersItem(logger, txInfo, *m_wallet, m_currency, transactionNumber);
   }
 
   if (!haveTransfers) {
@@ -1974,8 +1999,8 @@ bool simple_wallet::pq_balance(const std::vector<std::string> &args) {
 }
 //----------------------------------------------------------------------------------------------------
 bool simple_wallet::pq_transfer(const std::vector<std::string> &args) {
-  if (args.size() != 2) {
-    fail_msg_writer() << "usage: transfer <address> <amount>";
+  if (args.size() != 2 && args.size() != 4) {
+    fail_msg_writer() << "usage: transfer <address> <amount> [-p <payment_id>]";
     return true;
   }
   if (m_trackingWallet) {
@@ -2002,11 +2027,26 @@ bool simple_wallet::pq_transfer(const std::vector<std::string> &args) {
     return true;
   }
 
+  // Optional classic CryptoNote payment id (-p), carried in tx_extra — for
+  // exchanges and other integrations that attribute deposits the CryptoNote way.
+  std::vector<uint8_t> extra;
+  if (args.size() == 4) {
+    if (args[2] != "-p") {
+      fail_msg_writer() << "usage: transfer <address> <amount> [-p <payment_id>]";
+      return true;
+    }
+    if (!CryptoNote::createTxExtraWithPaymentId(args[3], extra)) {
+      fail_msg_writer() << "payment ID has invalid format: \"" << args[3]
+                        << "\", expected 64-character hex string";
+      return true;
+    }
+  }
+
   // The deterministic build (input selection, denomination, two-pass fee, signing)
   // and relay live in the common sender, shared with greenwallet and walletd.
   try {
     CryptoNote::PqSendOutput out{destView, destSpend, amount, destSubaddrT};
-    CryptoNote::PqSendResult r = wl->sendPqTransfer({out});
+    CryptoNote::PqSendResult r = wl->sendPqTransfer({out}, 0, 0, extra);
     success_msg_writer() << "Sent " << m_currency.formatAmount(r.sent) << " (fee "
                          << m_currency.formatAmount(r.fee) << ", " << r.selected.size()
                          << " input(s)).";

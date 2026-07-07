@@ -120,9 +120,10 @@ namespace CryptoNote {
 
     m_genesisBlock.majorVersion = BLOCK_MAJOR_VERSION_1;
     m_genesisBlock.minorVersion = BLOCK_MINOR_VERSION_0;
-    // Genesis timestamp: 2026-06-16 14:21:00 UTC (9:21 AM CDT) — the publication
-    // time of the Reuters headline embedded in the genesis coinbase.
-    m_genesisBlock.timestamp = 1781619660;
+    // Genesis timestamp: 2026-06-22 16:00:00 UTC — the day Executive Order 14412
+    // ("Securing the Nation Against Advanced Cryptographic Attacks", the headline
+    // embedded in the genesis coinbase) was signed at the White House.
+    m_genesisBlock.timestamp = 1782144000;
     m_genesisBlock.nonce = 70;
     if (m_testnet) {
       ++m_genesisBlock.nonce;
@@ -169,16 +170,25 @@ namespace CryptoNote {
     }
   }
 
+  // Per-block emission. Discrete has NO fixed supply cap: the block reward is the
+  // larger of a decaying exponential term and a PERPETUAL 2%-per-year tail
+  // (Friedman's k-percent rule). See the EMISSION_CURVE_TARGET note in
+  // CryptoNoteConfig.h and docs/EMISSION.md for the full policy rationale.
   uint64_t Currency::calculateReward(uint64_t alreadyGeneratedCoins) const {
     assert(m_emissionSpeedFactor > 0 && m_emissionSpeedFactor <= 8 * sizeof(uint64_t));
-    // Initial exponential emission curve with fallback to flat rate tail emission
+    // Exponential term: decays toward zero as circulating supply approaches
+    // m_moneySupply (EMISSION_CURVE_TARGET). Front-loads issuance over the early
+    // years. TAIL_EMISSION_REWARD is only its floor once the supply reaches
+    // m_moneySupply, but the 2% tail below overtakes it long before that.
     uint64_t baseRewardInitial = alreadyGeneratedCoins < m_moneySupply ? (m_moneySupply - alreadyGeneratedCoins) >> m_emissionSpeedFactor : CryptoNote::parameters::TAIL_EMISSION_REWARD;
-    // Friedman's k-percent rule, inflation 2% of total coins in circulation p.a.
+    // Perpetual tail: 2% of the circulating supply per annum, spread evenly over
+    // the blocks in a year. This term never stops, so total supply grows without
+    // bound at a long-run ~2%/yr rate.
     const uint64_t blocksInOneYear = expectedNumberOfBlocksPerDay() * 365;
     assert(blocksInOneYear > 0);
     uint64_t twoPercentOfEmission = alreadyGeneratedCoins / 100 * 2;
     uint64_t baseRewardTail = twoPercentOfEmission / blocksInOneYear;
-    // Transition from exponential to tail emission (whichever reward is larger)
+    // Effective reward is whichever term is larger (exponential early, tail later).
     return std::max(baseRewardInitial, baseRewardTail);
   }
 
@@ -488,6 +498,7 @@ namespace CryptoNote {
 
     freeRegPerBlock(parameters::FREE_REG_PER_BLOCK);
     freeRegPowTarget(parameters::FREE_REG_POW_TARGET);
+    freeRegPoolLimit(parameters::FREE_REG_POOL_LIMIT);
 
     testnet(false);
   }
