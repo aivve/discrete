@@ -60,7 +60,8 @@ Hash256 masterHash(const std::vector<uint8_t>& context, const CommitKey& key,
                    const std::vector<Commitment>& statements,
                    const VecCommitment& b, const VecCommitment& c,
                    const std::vector<Commitment>& e, const VecCommitment& a,
-                   const VecCommitment& d) {
+                   const VecCommitment& d,
+                   const DenomAggregateHint* denomHint) {
   std::vector<uint8_t> buf;
   buf.insert(buf.end(), kDomainFsGk, kDomainFsGk + std::strlen(kDomainFsGk));
   buf.insert(buf.end(), key.seed.begin(), key.seed.end());
@@ -70,7 +71,20 @@ Hash256 masterHash(const std::vector<uint8_t>& context, const CommitKey& key,
   const uint32_t ctxLen = static_cast<uint32_t>(context.size());
   for (int i = 0; i < 4; ++i) buf.push_back(static_cast<uint8_t>((ctxLen >> (8 * i)) & 0xFF));
   buf.insert(buf.end(), context.begin(), context.end());
-  for (const auto& s : statements) commitmentAppendBytes(buf, s);
+  // Statement binding. The Fiat-Shamir transcript must fix the statement set so
+  // the prover cannot adapt it to the challenge. For the denomination case the
+  // whole set is DETERMINED by (c, denominations) — statements[j] = c − d_j·G —
+  // so binding c once plus the public denomination values is equivalent to
+  // binding all 2^k derived commitments, and avoids re-serializing c.t0 64×
+  // (~524 KB → ~9 KB). The generic path still binds every statement.
+  if (denomHint) {
+    commitmentAppendBytes(buf, *denomHint->c);
+    for (uint64_t dv : *denomHint->denominations) {
+      for (int i = 0; i < 8; ++i) buf.push_back(static_cast<uint8_t>((dv >> (8 * i)) & 0xFF));
+    }
+  } else {
+    for (const auto& s : statements) commitmentAppendBytes(buf, s);
+  }
   vecCommitmentAppendBytes(buf, b);
   vecCommitmentAppendBytes(buf, c);
   for (const auto& ei : e) commitmentAppendBytes(buf, ei);
@@ -79,31 +93,87 @@ Hash256 masterHash(const std::vector<uint8_t>& context, const CommitKey& key,
   return sha3_256(buf.data(), buf.size());
 }
 
-// p_j(x) evaluated from the transmitted masked bits: Π_μ (j_μ ? f_μ : x−f_μ).
-Poly evalPj(std::size_t j, std::size_t k, const std::vector<Poly>& f,
-            const Poly& x) {
-  Poly p = polyConst(1);
+// All p_j(x) = Π_μ (bit_μ(j) ? f_μ : x−f_μ), j = 0..2^k−1, computed with a
+// product tree: 2^{k+1}−2 ring multiplications instead of the 2^k·(k−1) of
+// independent per-index evaluation (126 vs 320 at k=6). Bit-identical to the
+// naive Π, so it changes cost only, never the result.
+std::vector<Poly> computeAllPj(const std::vector<Poly>& f, std::size_t k,
+                               const Poly& x) {
+  std::vector<Poly> prod(1, polyConst(1));
   for (std::size_t mu = 0; mu < k; ++mu) {
-    const Poly term = ((j >> mu) & 1) ? f[mu] : polySub(x, f[mu]);
-    p = polyMul(p, term);
+    const Poly xmf = polySub(x, f[mu]);   // bit_μ = 0 term
+    const std::size_t half = prod.size();  // 2^μ
+    std::vector<Poly> next(half * 2);
+    for (std::size_t i = 0; i < half; ++i) {
+      next[i]        = polyMul(prod[i], xmf);    // bit_μ = 0
+      next[i + half] = polyMul(prod[i], f[mu]);  // bit_μ = 1 (new high bit)
+    }
+    prod = std::move(next);
   }
-  return p;
+  return prod;
 }
 
-// C* = Σ_j p_j(x)·C_j − Σ_i x^i·E_i — the derived aggregate statement.
-Commitment aggregateStatement(const std::vector<Commitment>& statements,
-                              const std::vector<Commitment>& e,
-                              const std::vector<Poly>& f, std::size_t k,
-                              const Poly& x) {
-  Commitment acc;  // zero
-  for (std::size_t j = 0; j < statements.size(); ++j) {
-    acc = commitAdd(acc, commitScale(evalPj(j, k, f, x), statements[j]));
-  }
+// Subtract the garbage-commitment leg Σ_i x^i·E_i from `acc` (shared tail).
+void subtractGarbageLeg(Commitment& acc, const std::vector<Commitment>& e,
+                        std::size_t k, const Poly& x) {
   Poly xPow = polyConst(1);
   for (std::size_t i = 0; i < k; ++i) {
     acc = commitSub(acc, commitScale(xPow, e[i]));
     xPow = polyMul(xPow, x);
   }
+}
+
+// C* = Σ_j p_j(x)·C_j − Σ_i x^i·E_i — the derived aggregate statement, for
+// ARBITRARY statements (Phase 3 coin membership). Uses the product tree for the
+// p_j but still pays one commitment-scaling per statement.
+Commitment aggregateStatement(const std::vector<Commitment>& statements,
+                              const std::vector<Commitment>& e,
+                              const std::vector<Poly>& f, std::size_t k,
+                              const Poly& x) {
+  const std::vector<Poly> pj = computeAllPj(f, k, x);
+  Commitment acc;  // zero
+  for (std::size_t j = 0; j < statements.size(); ++j) {
+    acc = commitAdd(acc, commitScale(pj[j], statements[j]));
+  }
+  subtractGarbageLeg(acc, e, k, x);
+  return acc;
+}
+
+// DENOMINATION fast path: when every statement is C_j = c − publicValue(d_j)
+// (the membership-in-D case, the consensus hot path), all C_j share the same
+// c and differ only by the public scalar d_j in the message coordinate. The GK
+// identity Σ_j p_j(x) = x^k then collapses the per-statement leg:
+//
+//   Σ_j p_j(x)·C_j = ( x^k·c.t0 ,  x^k·c.t1 − Σ_j d_j·p_j(x) )
+//
+// so the 2^k commitment-scalings (2^k·(kMu+1) ring mults) become kMu+1
+// scalings of the shared c plus 2^k *scalar* poly scalings (no NTT). This is
+// the lattice analog of precomputing the ECC denomination ring: the fixed
+// structure of the statement set is exploited so the verifier stops redoing
+// per-denomination heavy work. Bit-identical to aggregateStatement over the
+// same shifted statements.
+Commitment aggregateStatementDenom(const Commitment& c,
+                                   const std::vector<uint64_t>& denoms,
+                                   const std::vector<Commitment>& e,
+                                   const std::vector<Poly>& f, std::size_t k,
+                                   const Poly& x) {
+  const std::vector<Poly> pj = computeAllPj(f, k, x);
+  Poly xk = polyConst(1);
+  for (std::size_t i = 0; i < k; ++i) xk = polyMul(xk, x);
+
+  Commitment acc;
+  for (std::size_t i = 0; i < kMu; ++i) acc.t0[i] = polyMul(xk, c.t0[i]);
+  Poly t1 = polyMul(xk, c.t1);
+  const std::size_t n = std::size_t(1) << k;
+  for (std::size_t j = 0; j < n; ++j) {
+    // Padded slots (j ≥ denoms.size()) repeat the last denomination — the same
+    // multiset padding shiftedStatements() applies.
+    const uint64_t dj = j < denoms.size() ? denoms[j] : denoms.back();
+    t1 = polySub(t1, polyScale(pj[j], dj));
+  }
+  acc.t1 = t1;
+
+  subtractGarbageLeg(acc, e, k, x);
   return acc;
 }
 
@@ -132,11 +202,25 @@ GkAggregateBounds gkAggregateBounds(std::size_t k, uint64_t witnessNormBound) {
   return b;
 }
 
+namespace {
+// The aggregate C*, using the denomination shortcut when present.
+Commitment aggregateFor(const std::vector<Commitment>& statements,
+                        const std::vector<Commitment>& e,
+                        const std::vector<Poly>& f, std::size_t k, const Poly& x,
+                        const DenomAggregateHint* hint) {
+  if (hint) {
+    return aggregateStatementDenom(*hint->c, *hint->denominations, e, f, k, x);
+  }
+  return aggregateStatement(statements, e, f, k, x);
+}
+}  // namespace
+
 LogOneOutOfManyProof proveLogOneOutOfMany(
     const CommitKey& key, const VecCommitKey& vecKey,
     const std::vector<Commitment>& statements, std::size_t secretIndex,
     const Randomness& r, uint64_t witnessNormBound,
-    const std::vector<uint8_t>& context, const std::array<uint8_t, 32>& rngSeed) {
+    const std::vector<uint8_t>& context, const std::array<uint8_t, 32>& rngSeed,
+    const DenomAggregateHint* denomHint) {
   const std::size_t n = statements.size();
   const std::size_t k = levelsOf(n);
   assert(k >= 1 && k <= 8 && (std::size_t(1) << k) == n && vecKey.ell == k);
@@ -204,7 +288,7 @@ LogOneOutOfManyProof proveLogOneOutOfMany(
 
     // --- Challenge ----------------------------------------------------------
     const Hash256 master =
-        masterHash(context, key, vecKey, statements, proof.B, proof.C, proof.E, A, D);
+        masterHash(context, key, vecKey, statements, proof.B, proof.C, proof.E, A, D, denomHint);
     std::memcpy(proof.challengeSeed.data(), master.data(), 32);
     const Poly x = polyChallenge(master.data(), master.size(), kDomainFsGk);
 
@@ -243,7 +327,7 @@ LogOneOutOfManyProof proveLogOneOutOfMany(
       }
       wStar[t] = acc;
     }
-    const Commitment cStar = aggregateStatement(statements, proof.E, proof.f, k, x);
+    const Commitment cStar = aggregateFor(statements, proof.E, proof.f, k, x, denomHint);
 
     // Fresh seed for the inner proof's masks, bound to this attempt.
     std::vector<uint8_t> aseed(rngSeed.begin(), rngSeed.end());
@@ -265,7 +349,8 @@ bool verifyLogOneOutOfMany(const CommitKey& key, const VecCommitKey& vecKey,
                            const std::vector<Commitment>& statements,
                            const LogOneOutOfManyProof& proof,
                            uint64_t witnessNormBound,
-                           const std::vector<uint8_t>& context) {
+                           const std::vector<uint8_t>& context,
+                           const DenomAggregateHint* denomHint) {
   const std::size_t n = statements.size();
   const std::size_t k = levelsOf(n);
   // k ≤ 8 also keeps the u64 bound arithmetic in gkAggregateBounds exact.
@@ -313,13 +398,13 @@ bool verifyLogOneOutOfMany(const CommitKey& key, const VecCommitKey& vecKey,
 
   // Re-derive the Fiat-Shamir hash over the full first message.
   const Hash256 master =
-      masterHash(context, key, vecKey, statements, proof.B, proof.C, proof.E, A, D);
+      masterHash(context, key, vecKey, statements, proof.B, proof.C, proof.E, A, D, denomHint);
   if (std::memcmp(master.data(), proof.challengeSeed.data(), 32) != 0) {
     return false;
   }
 
   // Aggregate statement and its zero-opening proof.
-  const Commitment cStar = aggregateStatement(statements, proof.E, proof.f, k, x);
+  const Commitment cStar = aggregateFor(statements, proof.E, proof.f, k, x, denomHint);
   return verifyZeroOpening(key, cStar, proof.aggregate, agg.witnessBound,
                            kDomainFsGkAggregate,
                            aggregateContext(context, proof.challengeSeed),
@@ -351,8 +436,9 @@ LogOneOutOfManyProof proveValueInSetLog(
     const std::vector<uint64_t>& denominations, std::size_t secretIndex,
     const Randomness& r, const std::vector<uint8_t>& context,
     const std::array<uint8_t, 32>& rngSeed) {
+  const DenomAggregateHint hint{&c, &denominations};
   return proveLogOneOutOfMany(key, vecKey, shiftedStatements(c, denominations),
-                              secretIndex, r, kEta, context, rngSeed);
+                              secretIndex, r, kEta, context, rngSeed, &hint);
 }
 
 bool verifyValueInSetLog(const CommitKey& key, const VecCommitKey& vecKey,
@@ -360,8 +446,9 @@ bool verifyValueInSetLog(const CommitKey& key, const VecCommitKey& vecKey,
                          const std::vector<uint64_t>& denominations,
                          const LogOneOutOfManyProof& proof,
                          const std::vector<uint8_t>& context) {
+  const DenomAggregateHint hint{&c, &denominations};
   return verifyLogOneOutOfMany(key, vecKey, shiftedStatements(c, denominations),
-                               proof, kEta, context);
+                               proof, kEta, context, &hint);
 }
 
 std::vector<uint8_t> serializeLogProof(const LogOneOutOfManyProof& proof,

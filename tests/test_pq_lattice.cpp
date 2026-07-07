@@ -24,6 +24,7 @@
 
 #include <array>
 #include <cstdint>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -535,6 +536,60 @@ TEST(PqLattice, LogProofSmallerThanOrProof) {
   const Row& n64 = rows[2];
   EXPECT_LT(n16.logBytes, n16.orBytes);
   EXPECT_LT(n64.logBytes * 5 / 2, n64.orBytes);
+}
+
+// Denomination membership verify has a fast path (DenomAggregateHint): the
+// Σ_j p_j = x^k aggregate collapse plus a compact (c, denoms) Fiat-Shamir
+// binding instead of re-hashing all 2^k derived statements. Each transcript is
+// self-consistent (a proof is bound to the path that made it); this test builds
+// one proof per configuration, checks each accepts under its own path and that
+// the fast proof is bound (does not verify generically), rejects tampering, and
+// times both to quantify the validation speedup — the consensus hot path.
+TEST(PqLattice, DenomAggregateFastPathMatchesAndIsFaster) {
+  const std::size_t n = 64, k = 6;
+  const CommitKey key = expandCommitKey(seedPat(40));
+  const VecCommitKey vecKey = expandVecCommitKey(seedPat(41), k);
+  std::vector<uint64_t> denoms(n);
+  for (std::size_t i = 0; i < n; ++i) denoms[i] = (i + 1) * 10;
+  const auto rs = seedPat(42);
+  const Randomness r = sampleRandomness(rs.data(), rs.size(), n);
+  const Commitment c = commitValue(key, denoms[23], r);
+  const std::vector<uint8_t> ctx = {0x07};
+  std::vector<Commitment> statements;
+  for (uint64_t d : denoms) statements.push_back(commitSub(c, publicValueCommitment(d)));
+  const DenomAggregateHint hint{&c, &denoms};
+
+  // Baseline = old behavior (bind every statement + per-statement aggregate).
+  const LogOneOutOfManyProof genProof =
+      proveLogOneOutOfMany(key, vecKey, statements, 23, r, kEta, ctx, seedPat(43), nullptr);
+  // Optimized = compact (c, denoms) binding + collapsed aggregate.
+  const LogOneOutOfManyProof fastProof =
+      proveLogOneOutOfMany(key, vecKey, statements, 23, r, kEta, ctx, seedPat(43), &hint);
+
+  EXPECT_TRUE(verifyLogOneOutOfMany(key, vecKey, statements, genProof, kEta, ctx, nullptr));
+  EXPECT_TRUE(verifyLogOneOutOfMany(key, vecKey, statements, fastProof, kEta, ctx, &hint));
+  // A proof is bound to its transcript: the fast proof must NOT pass generic
+  // verification (different Fiat-Shamir challenge), and vice versa.
+  EXPECT_FALSE(verifyLogOneOutOfMany(key, vecKey, statements, fastProof, kEta, ctx, nullptr));
+  EXPECT_FALSE(verifyLogOneOutOfMany(key, vecKey, statements, genProof, kEta, ctx, &hint));
+  // Tamper rejected on the fast path.
+  LogOneOutOfManyProof bad = fastProof;
+  bad.f[0].c[0] = addMod(bad.f[0].c[0], 1);
+  EXPECT_FALSE(verifyLogOneOutOfMany(key, vecKey, statements, bad, kEta, ctx, &hint));
+
+  const int iters = 40;
+  auto t0 = std::chrono::steady_clock::now();
+  for (int i = 0; i < iters; ++i)
+    (void)verifyLogOneOutOfMany(key, vecKey, statements, genProof, kEta, ctx, nullptr);
+  auto t1 = std::chrono::steady_clock::now();
+  for (int i = 0; i < iters; ++i)
+    (void)verifyLogOneOutOfMany(key, vecKey, statements, fastProof, kEta, ctx, &hint);
+  auto t2 = std::chrono::steady_clock::now();
+  const double genUs = std::chrono::duration<double, std::micro>(t1 - t0).count() / iters;
+  const double fastUs = std::chrono::duration<double, std::micro>(t2 - t1).count() / iters;
+  std::printf("[ VERIFY   ] N=64  baseline=%.0f us  optimized=%.0f us  (%.2fx)\n",
+              genUs, fastUs, genUs / fastUs);
+  EXPECT_LT(fastUs, genUs);  // the optimized path must be strictly faster
 }
 
 int main(int argc, char** argv) {

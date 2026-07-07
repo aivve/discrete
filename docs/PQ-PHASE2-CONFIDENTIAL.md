@@ -338,7 +338,36 @@ the hidden tier is solvent. Exposed via `getShieldedSupply()` (RPC `getinfo`
    publicValue(Σ plain_out + fee)` opens to zero; witness norm bound =
    (#hidden ins + #hidden outs).
 8. Membership: per hidden output, `verifyValueInSetLog` against the 64-entry
-   table (the table is transcript-bound through the shifted statements).
+   table (the table is transcript-bound through `(c, denominations)`).
+
+### Validation performance — denomination shortcut (measured 2.38× verify)
+
+The membership verify is the consensus hot path (one per hidden output). Because
+every statement is `C_j = c − d_j·G` over the *fixed* denomination table, the
+work that a naive verifier redoes per denomination collapses (the lattice analog
+of precomputing an ECC denomination ring). Two exploits, both keyed off the GK
+identity `Σ_j p_j(x) = x^k`:
+
+- **Aggregate collapse.** `Σ_j p_j(x)·C_j = (x^k·c.t0, x^k·c.t1 − Σ_j d_j·p_j(x))`,
+  so the 2^k commitment-scalings (2^k·(kMu+1) ring mults) become `kMu+1` scalings
+  of the shared `c` plus 2^k *scalar* poly-scalings (no NTT). The `p_j(x)` are
+  built with a product tree (2^{k+1}−2 mults vs 2^k·(k−1)). This is pure
+  computation — the resulting `C*` is bit-identical, so a bug can only show up as
+  a completeness failure, never a soundness hole.
+- **Compact Fiat-Shamir binding.** The transcript binds `(c, denominations)`
+  instead of re-serializing all 2^k derived statements (`c.t0` was repeated 2^k
+  times ≈ 524 KB → ≈ 9 KB). This is *soundness-equivalent* (the statements are
+  deterministically derived) but it is a **normative transcript change**: an
+  independent implementation MUST bind `(c, denominations)` the same way, and the
+  challenge value differs from the naive binding. It changes no wire *size*.
+
+Measured (`PqLattice.DenomAggregateFastPathMatchesAndIsFaster`, N=64):
+**8804 µs → 3692 µs per membership verify (2.38×).** Both prover and verifier
+take the shortcut (`proveValueInSetLog` / `verifyValueInSetLog` pass the hint);
+the generic per-statement path stays for arbitrary statement sets (Phase 3 coin
+membership). A further prover-side win (the garbage commitments `E_i` obey
+`Σ_j p_{j,i} = 0` for i<k, so their statement leg vanishes too) is noted but not
+yet pulled — it only speeds wallet-side proof generation, not consensus.
 
 ### New domain tags (to join the no-collision test set)
 

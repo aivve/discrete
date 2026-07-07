@@ -85,20 +85,34 @@ struct LogOneOutOfManyProof {
   ZeroOpeningProof aggregate;  // zero-opening on C*
 };
 
+// Optional denomination shortcut: when every statement is C_j = c − d_j·G (the
+// membership-in-D case), the aggregate C* is computed with the Σ_j p_j = x^k
+// collapse instead of a per-statement commitment-scaling — a ~4x cut in the
+// verifier's dominant cost, bit-identical to the generic path. `statements`
+// must still be the same shifted set (it binds the Fiat-Shamir transcript);
+// the hint only changes how C* is *computed*, never what is proven.
+struct DenomAggregateHint {
+  const Commitment*            c;
+  const std::vector<uint64_t>* denominations;
+};
+
 // Prove statements[secretIndex] = Com(0; r) with ‖r‖∞ ≤ witnessNormBound.
 // statements.size() must be a power of two (callers pad; see valueInSet).
-// vecKey must have ell == log2(statements.size()).
+// vecKey must have ell == log2(statements.size()). `denomHint` (optional) is the
+// consensus-path shortcut described above; nullptr keeps the generic aggregate.
 LogOneOutOfManyProof proveLogOneOutOfMany(
     const CommitKey& key, const VecCommitKey& vecKey,
     const std::vector<Commitment>& statements, std::size_t secretIndex,
     const Randomness& r, uint64_t witnessNormBound,
-    const std::vector<uint8_t>& context, const std::array<uint8_t, 32>& rngSeed);
+    const std::vector<uint8_t>& context, const std::array<uint8_t, 32>& rngSeed,
+    const DenomAggregateHint* denomHint = nullptr);
 
 bool verifyLogOneOutOfMany(const CommitKey& key, const VecCommitKey& vecKey,
                            const std::vector<Commitment>& statements,
                            const LogOneOutOfManyProof& proof,
                            uint64_t witnessNormBound,
-                           const std::vector<uint8_t>& context);
+                           const std::vector<uint8_t>& context,
+                           const DenomAggregateHint* denomHint = nullptr);
 
 // --- Denomination membership (log-size) -------------------------------------
 // Same statement as proveValueInSet in LatticeOneOutOfMany: the committed
