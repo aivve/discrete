@@ -228,7 +228,7 @@ LE64(unlockHeight)            ||   // same per-output lock semantics as 0x10
 kemCt (1088)                  ||   // ML-KEM-768, unchanged
 encPayload (57)               ||   // ChaCha20-Poly1305: 41 ct + 16 tag
 spendCommit (32)              ||   // binds ownership AND value commitment
-valueCommit (7680)                 // BDLOP commitment: 5 polys × 256 × 48 bits
+valueCommit (6144)                 // BDLOP commitment: (kMu+1)=4 polys × 256 × 48 bits
 ```
 
 - `encPayload` plaintext (41 B): `rho (32) || LE64(T) || denomIdx (1)`.
@@ -323,7 +323,7 @@ the hidden tier is solvent. Exposed via `getShieldedSupply()` (RPC `getinfo`
 1. Height gate: v2 accepted only at height ≥ `PQ_HIDDEN_AMOUNTS_MIN_HEIGHT`.
 2. Semantic (context-free): counts within `MAX_PQ_INPUTS_PER_TX` /
    `MAX_PQ_OUTPUTS_PER_TX`, hidden outputs ≤ `MAX_PQ_HIDDEN_OUTPUTS_PER_TX`,
-   serialized size ≤ `MAX_PQ_TX_SIZE_V2`, exact blob lengths (incl. 7680-byte
+   serialized size ≤ `MAX_PQ_TX_SIZE_V2`, exact blob lengths (incl. 6144-byte
    commitment and exact proof sizes), `amount == 0` on every 0x11 and ≠ 0 on
    every 0x10, ≥ 1 hidden output, `unlockHeight == 0` (per-tx), signature
    count == input count. Size checks precede all proof verification (DoS).
@@ -355,12 +355,29 @@ the hidden tier is solvent. Exposed via `getShieldedSupply()` (RPC `getinfo`
 | `discrete-pq-ct-fs-balance-v1` | balance FS transcript |
 | `discrete-pq-ct-fs-ooom-v1` | one-out-of-many FS transcript |
 
-### Sizes (current, NO knobs pulled — see groundwork doc for the knob list)
+### Sizes (measured on real mined transactions, μ=3 pulled)
 
-Per hidden output: 1088 (kemCt) + 57 (payload) + 32 (spendCommit) + 7680
-(commitment) + ~106.6 KB (N=64 log-proof) ≈ **115 KB**. Balance proof ≈ 6–16 KB.
-A 1-in/2-out all-hidden tx ≈ **240 KB**. This is functional but heavy; the
-β-ary membership generalization (β=8, k=2), per-tx amortization of the bit
-commitments, bimodal masking, and t0 compression are the sizing work before any
-activation decision. Consensus caps meanwhile: `MAX_PQ_HIDDEN_OUTPUTS_PER_TX`
-and `MAX_PQ_TX_SIZE_V2` (see `CryptoNoteConfig.h`).
+The binding rank was dropped `kMu = 4 → 3` (the "μ=3" knob), which is the
+dominant term in every transmitted commitment. Measured through the live Core
+(`PqChainTests::runShieldedSupply`):
+
+| Component | μ=4 (was) | μ=3 (now) |
+|---|---|---|
+| N=64 membership log-proof (per hidden output) | 106,560 B | **92,992 B** |
+| value commitment (per hidden output) | 7,680 B | **6,144 B** |
+| balance proof (per tx, `kLambda`-sized) | 5,152 B | 5,152 B |
+| **1-in / 1-hidden-out + plain-change shield tx** | **127,091 B** | **111,987 B** |
+
+So a hidden output is ~100 KB and a single-hidden-output tx ~112 KB (−12%). A
+full unshield (hidden in → all-plain out, no membership proof) stays ~11 KB. A
+1-in/2-hidden-out transfer is ~2× the hidden-output cost ≈ 205 KB.
+
+`kMu` touches only the Module-SIS binding *margin*, not the protocol, so this
+cannot introduce a soundness hole — it can only be found too weak by the pending
+lattice estimate (gating item #1), which MUST validate `kMu = 3` before any
+freeze. Further knobs still on the table (all in the groundwork doc): β-ary
+membership (β=4, k=3 ≈ another −10%, but a proof-system change with its own
+soundness surface), per-tx amortization of the bit commitments across a tx's
+hidden outputs, the f-mask (its ±1 signal is far below the current 2^19 mask),
+bimodal masking, and Dilithium t0 low-bit compression. Consensus caps meanwhile:
+`MAX_PQ_HIDDEN_OUTPUTS_PER_TX` and `MAX_PQ_TX_SIZE_V2` (see `CryptoNoteConfig.h`).

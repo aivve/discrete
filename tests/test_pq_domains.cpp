@@ -160,7 +160,8 @@ TEST(PqDomains, Phase2DraftDomainStrings) {
 TEST(PqDomains, Phase2DraftSizeConstants) {
     // v2 wire blob sizes (DRAFT). The wire header and the crypto layer pin
     // them independently; PqValidation.cpp static_asserts they agree.
-    EXPECT_EQ(CryptoNote::PQ_CT_COMMIT_SIZE,     7680u);
+    // Value commitment = (kMu + 1) polys x 256 x 48 bits; kMu = 3 -> 6144 B.
+    EXPECT_EQ(CryptoNote::PQ_CT_COMMIT_SIZE,     6144u);
     EXPECT_EQ(CryptoNote::PQ_ENC_PAYLOAD_CT_SIZE,  57u);
     // Hidden payload = rho (32) || LE64(T) (8) || denomIdx (1) + 16-byte tag.
     EXPECT_EQ(32u + 8u + 1u + 16u, CryptoNote::PQ_ENC_PAYLOAD_CT_SIZE);

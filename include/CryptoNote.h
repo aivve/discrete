@@ -73,8 +73,10 @@ struct PqOutput {
 // ---------------------------------------------------------------------------
 // Hidden-output payload: ChaCha20-Poly1305(rho(32) || LE64(T) || denomIdx(1)).
 constexpr size_t PQ_ENC_PAYLOAD_CT_SIZE = 57;   // 41 ct + 16 tag
-// Serialized BDLOP value commitment: 5 polys x 256 coeffs x 48 bits.
-constexpr size_t PQ_CT_COMMIT_SIZE      = 7680;
+// Serialized BDLOP value commitment: (kMu + 1) polys x 256 coeffs x 48 bits.
+// kMu = 3 -> 4 polys x 256 x 6 B = 6144. Kept in lockstep with the lattice
+// module by static_assert in PqValidation.cpp against CryptoPQ::PQ_CT_COMMIT_SIZE.
+constexpr size_t PQ_CT_COMMIT_SIZE      = 6144;
 
 struct PqHiddenOutput {
   std::vector<uint8_t> kemCt;        // PQ_KEM_CIPHERTEXT_SIZE bytes

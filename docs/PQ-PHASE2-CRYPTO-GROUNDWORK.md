@@ -65,25 +65,36 @@ Both proofs are instances of ONE primitive — "this commitment opens to zero":
 
 ### Measured proof sizes (PqLattice.LogProofSmallerThanOrProof)
 
-| N (set size) | OR proof | log-N proof | ratio |
+| N (set size) | OR proof | log-N proof (mu=3) | ratio |
 |---|---|---|---|
-| 8  | 41.2 KB | 65.0 KB | 0.63x (OR wins) |
-| 16 | 82.4 KB | 78.7 KB | 1.05x |
-| 64 | 329.7 KB | **106.6 KB** | **3.1x** |
+| 8  | 41.2 KB | 56.0 KB | 0.74x (OR wins) |
+| 16 | 82.4 KB | 68.2 KB | 1.21x |
+| 64 | 329.7 KB | **93.0 KB** | **3.55x** |
 
 The gap grows linearly in N: the log proof's N-dependent cost is only the k
 garbage commitments (+1 vector-commitment row and +1 masked bit per doubling),
-so the Phase 3 pool-window regime is where it pays decisively. Size knobs not
-yet pulled: the β-ary generalization (β^k = N with small k — fewer garbage
-commitments AND a smaller aggregate mask, since witness growth is kappa^k;
-β=16, k=3 covers N=4096 within the current q), mu=3 (~12% off every
-commitment, pending the MSIS estimate), and per-output amortization of the
-bit commitments across a transaction's K denomination slots (the plan's
-aggregate bundle proof).
+so the Phase 3 pool-window regime is where it pays decisively.
+
+**Knob pulled (2026-07-07): mu = 4 → 3.** The binding rank is the dominant term
+in every transmitted commitment (the k garbage commitments E, the two vector
+commitments B/C, and the on-wire value commitment). Dropping it took the N=64
+proof from 106.6 KB → 93.0 KB (−12.7%) and the value commitment 7680 → 6144 B,
+and it improved the log/OR ratio at N=64 from 3.1x to 3.55x. It touches ONLY the
+Module-SIS binding margin, so it cannot introduce a soundness hole — only be
+found too weak by the security estimate, which MUST validate mu=3 before freeze.
+
+Knobs still not pulled: the β-ary generalization (β^k = N with small k — fewer
+garbage commitments AND a smaller aggregate mask, since witness growth is
+kappa^k; β=16, k=3 covers N=4096 within the current q; note β>2 grows the vector
+commitments by (β−1), so at N=64 β=4/k=3 is the size-optimal digit base, ≈ −10%
+more — but it is a proof-system change with its own soundness surface, not a
+parameter tweak), the f-mask (its masked signal ‖x·δ‖∞ ≤ 1 sits far below the
+current 2^19 box), and per-output amortization of the bit commitments across a
+transaction's K denomination slots (the plan's aggregate bundle proof).
 
 ### Provisional parameters (LatticeRing.h)
 
-d=256, q=29·2^43+1 (48-bit), lambda=8, mu=4, eta=1 (ternary), kappa=24
+d=256, q=29·2^43+1 (48-bit), lambda=8, mu=3, eta=1 (ternary), kappa=24
 (challenge space C(256,24)·2^24 ≈ 2^140), gamma=2^19; the log-N aggregate leg
 derives its own mask from kappa^k (gkAggregateBounds), capped at k ≤ 6 (N=64)
 under the current q — larger windows go β-ary rather than raising q further.

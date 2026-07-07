@@ -58,8 +58,19 @@ constexpr uint64_t    kQm1OddFactor = 29;
 
 // Commitment module ranks (BDLOP shape): randomness r ∈ S_eta^kLambda,
 // binding rows kMu. PROVISIONAL — pending a real MSIS/MLWE estimate.
+//
+// SIZE KNOB (2026-07-07): kMu is the dominant term in every transmitted
+// commitment (the k garbage commitments E, the two vector commitments B/C, and
+// the on-wire value commitment all carry kMu binding rows). Dropping it 4→3
+// removes ~13% from the membership proof and 1536 B from each value commitment
+// — the "μ=3" knob from docs/PQ-PHASE2-CRYPTO-GROUNDWORK.md. Unlike a proof-
+// system change (β-ary), this touches ONLY the Module-SIS binding margin, not
+// the protocol, so it cannot introduce a soundness hole — it can only be found
+// too weak by the (still-pending) lattice estimate, at which point it moves
+// back up. The security-estimation gate MUST validate this exact value before
+// any freeze; until then it is as provisional as every other parameter here.
 constexpr std::size_t kLambda = 8;
-constexpr std::size_t kMu     = 4;
+constexpr std::size_t kMu     = 3;
 constexpr uint64_t    kEta    = 1;  // ternary randomness coefficients {-1,0,1}
 
 // Fiat-Shamir-with-aborts: challenge c has kKappa nonzero (±1) coefficients;
