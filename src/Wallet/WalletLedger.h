@@ -65,6 +65,13 @@ struct PqWalletOutput {
   // wallet's own primary address. For AggregatedMultikey it is the deposit
   // spend-key index; for SingleKeyIndex it is the subaddress index T.
   uint32_t      depositIndex = PQ_PRIMARY_DEPOSIT;
+
+  // v2 (hidden amounts): the output is a PqHiddenOutput. `amount` holds the
+  // decrypted denomination value; `blindSeed` re-derives the commitment
+  // opening at spend time (both recoverable from the chain by re-scan).
+  bool              hidden = false;
+  uint8_t           denomIdx = 0;
+  CryptoPQ::Hash256 blindSeed{};
 };
 
 // One transaction that touched this wallet, derived as the scanner processes it.
@@ -174,6 +181,14 @@ private:
   // Grow m_depositSpendPubs to cover [0, count) deposit keys (AggregatedMultikey
   // only). Incremental: derives only the keys not yet cached.
   void ensureDepositKeys(uint32_t count);
+
+  // Recognize one v2 hidden output (tx.outputs[i], a PqHiddenOutput) using the
+  // same scheme-based attribution as the plain path. Records an owned output
+  // (with its decrypted denomination + stored blind seed) on success; updates
+  // `credited` and `affected`. Returns true if the output was ours.
+  bool scanHiddenOutput(const TransactionPrefix& tx, const Crypto::Hash& txid,
+                        uint32_t height, const CryptoPQ::Hash256& inputsHash,
+                        uint32_t outputIndex, uint64_t& credited, bool& affected);
 
   CryptoPQ::PqScanKeys   m_scanKeys;
   CryptoPQ::DsaPublicKey m_spendPub;

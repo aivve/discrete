@@ -11,10 +11,13 @@
 
 #include "CryptoNote.h"
 #include "CryptoNoteConfig.h"
+#include "Denominations.h"
 #include "PqTxType.h"
+#include "CryptoNoteCore/CryptoNoteTools.h"
 #include "CryptoNoteCore/PqValidation.h"
 #include "CryptoNoteCore/TransactionExtra.h"
 
+#include "crypto_pq/PqCt.h"
 #include "crypto_pq/PqOutputBuilder.h"
 #include "crypto_pq/PqSeed.h"
 #include "crypto_pq/PqDerive.h"
@@ -429,6 +432,353 @@ TEST(PqValidation, FreeRegRejectsBadPow) {
     EXPECT_FALSE(checkFreeRegPow(vp, ref, badNonce, parameters::FREE_REG_POW_TARGET));
     // Same nonce trivially passes with UINT64_MAX target (any hash qualifies).
     EXPECT_TRUE(checkFreeRegPow(vp, ref, badNonce, UINT64_MAX));
+}
+
+// ============================================================================
+// v2 (hidden amounts, DRAFT) — mixed shield/transfer transaction:
+// hidden in (1000) + plain in (500)  ->  hidden 900 + hidden 500 + plain 90,
+// explicit fee 10. Exercises resolved-commitment balance, per-output
+// denomination membership, the extended spend binding, and the v2 digest.
+// ============================================================================
+
+namespace {
+
+struct BuiltTxV2 {
+    Transaction tx;
+    std::vector<PqResolvedInput> resolved;
+    CryptoPQ::DsaSecretKey spendSk;
+};
+
+std::vector<uint64_t> denomTable() {
+    return std::vector<uint64_t>(DENOMINATIONS.begin(), DENOMINATIONS.end());
+}
+
+void resignV2(BuiltTxV2& b) {
+    CryptoPQ::Hash256 d = pqSigningDigestV2(b.tx);
+    CryptoPQ::DsaSignature sig = CryptoPQ::dsa_sign(b.spendSk, d.data(), d.size());
+    b.tx.pqSignatures.assign(b.tx.inputs.size(), sig);
+}
+
+BuiltTxV2 makeSignedTxV2() {
+    BuiltTxV2 b;
+
+    CryptoPQ::SeedMaster ms = pat<32>(2, 7);   // spender
+    CryptoPQ::SeedMaster mr = pat<32>(3, 9);   // recipient
+    auto spenderView = CryptoPQ::deriveViewKeys(ms);
+    auto spenderSpend = CryptoPQ::deriveSpendKeys(ms);
+    auto recipView = CryptoPQ::deriveViewKeys(mr);
+    auto recipSpend = CryptoPQ::deriveSpendKeys(mr);
+    b.spendSk = spenderSpend.second;
+
+    const auto denoms = denomTable();
+
+    // --- Referenced output #0: a hidden output the spender owns (1000 au,
+    // denomination index 27), created by some previous transaction.
+    Crypto::Hash prevA = hashPat(4, 1);
+    CryptoPQ::Hash256 ihPrev;                 // the PREVIOUS tx's inputsHash
+    std::memset(ihPrev.data(), 0x5A, 32);
+    auto encIn = CryptoPQ::kem_encaps(spenderView.first);
+    CryptoPQ::Rho rhoInH = pat<32>(5, 11);
+    CryptoPQ::PqBuiltHiddenOutput refHidden = CryptoPQ::buildPqHiddenOutput(
+        encIn.first, encIn.second, spenderSpend.first, ihPrev,
+        /*outputIndex=*/0, /*denomIdx=*/27, denoms[27], rhoInH, 0);
+    EXPECT_EQ(denoms[27], 1000u);
+
+    PqInput inH;
+    inH.prevTxid = prevA;
+    inH.prevOutIndex = 0;
+    inH.authPub = toVec(spenderSpend.first);
+    inH.rhoReveal = toVec(refHidden.rho);
+    b.tx.inputs.push_back(inH);
+
+    PqResolvedInput rH;
+    rH.exists = true; rH.isPqOutput = true; rH.isHidden = true;
+    rH.valueCommit = refHidden.valueCommit;
+    std::memcpy(rH.spendCommit.data, refHidden.spendCommit.data(), 32);
+    b.resolved.push_back(rH);
+
+    // --- Referenced output #1: a plain output the spender owns (500 au).
+    Crypto::Hash prevB = hashPat(6, 2);
+    CryptoPQ::Rho rhoInP = pat<32>(7, 13);
+    PqInput inP;
+    inP.prevTxid = prevB;
+    inP.prevOutIndex = 1;
+    inP.authPub = toVec(spenderSpend.first);
+    inP.rhoReveal = toVec(rhoInP);
+    b.tx.inputs.push_back(inP);
+
+    PqResolvedInput rP;
+    rP.exists = true; rP.isPqOutput = true;
+    rP.amount = 500;
+    {
+        CryptoPQ::Hash256 sc = CryptoPQ::spendCommit(spenderSpend.first, rhoInP);
+        std::memcpy(rP.spendCommit.data, sc.data(), 32);
+    }
+    b.resolved.push_back(rP);
+
+    // --- This transaction's inputsHash (canonical input order).
+    std::vector<CryptoPQ::InputRef> refs(2);
+    std::memcpy(refs[0].prevTxid.data(), prevA.data, 32);
+    refs[0].prevOutIndex = 0;
+    std::memcpy(refs[1].prevTxid.data(), prevB.data, 32);
+    refs[1].prevOutIndex = 1;
+    CryptoPQ::Hash256 ih = CryptoPQ::inputsHash(refs);
+
+    // --- Outputs: hidden 900 (idx 26), hidden 500 (idx 22), plain 90.
+    EXPECT_EQ(denoms[26], 900u);
+    EXPECT_EQ(denoms[22], 500u);
+    CryptoPQ::PqBuiltHiddenOutput out0 = CryptoPQ::buildPqHiddenOutput(
+        recipView.first, recipSpend.first, ih, 0, 26, denoms[26], 0);
+    CryptoPQ::PqBuiltHiddenOutput out1 = CryptoPQ::buildPqHiddenOutput(
+        recipView.first, recipSpend.first, ih, 1, 22, denoms[22], 0);
+    CryptoPQ::PqBuiltOutput out2 =
+        CryptoPQ::buildPqOutput(recipView.first, recipSpend.first, ih, 2, 90);
+
+    for (const auto* ho : {&out0, &out1}) {
+        PqHiddenOutput po;
+        po.kemCt = toVec(ho->kemCt);
+        po.encPayload = ho->encPayload;
+        std::memcpy(po.spendCommit.data, ho->spendCommit.data(), 32);
+        po.valueCommit = ho->valueCommit;
+        TransactionOutput out;
+        out.amount = 0;
+        out.target = po;
+        b.tx.outputs.push_back(out);
+    }
+    {
+        PqOutput po;
+        po.kemCt = toVec(out2.kemCt);
+        po.encPayload = out2.encPayload;
+        std::memcpy(po.spendCommit.data, out2.spendCommit.data(), 32);
+        TransactionOutput out;
+        out.amount = 90;
+        out.target = po;
+        b.tx.outputs.push_back(out);
+    }
+
+    b.tx.version = TRANSACTION_VERSION_2;
+    b.tx.txType = TX_PQ;
+    b.tx.unlockHeight = 0;
+    b.tx.fee = 10;
+
+    // --- Sign (v2 digest binds commitment roots + explicit fee).
+    resignV2(b);
+
+    // --- Proofs, bound to the digest.
+    const CryptoPQ::Hash256 digest = pqSigningDigestV2(b.tx);
+    CryptoPQ::CtBalanceStatement st;
+    st.hiddenInCommits = {refHidden.valueCommit};
+    st.hiddenOutCommits = {out0.valueCommit, out1.valueCommit};
+    st.plainInSum = 500;
+    st.plainOutSum = 90;
+    st.fee = 10;
+    const std::vector<CryptoPQ::Lattice::Randomness> rIns = {
+        CryptoPQ::ctRandomness(refHidden.blindSeed)};
+    const std::vector<CryptoPQ::Lattice::Randomness> rOuts = {
+        CryptoPQ::ctRandomness(out0.blindSeed),
+        CryptoPQ::ctRandomness(out1.blindSeed)};
+    b.tx.pqBalanceProof = CryptoPQ::proveCtBalance(
+        st, rIns, rOuts, CryptoPQ::ctBalanceContext(digest), pat<32>(9, 1));
+    b.tx.pqMembershipProofs = {
+        CryptoPQ::proveCtMembership(out0.valueCommit, denoms, 26, rOuts[0],
+                                    CryptoPQ::ctMembershipContext(digest, 0),
+                                    pat<32>(9, 2)),
+        CryptoPQ::proveCtMembership(out1.valueCommit, denoms, 22, rOuts[1],
+                                    CryptoPQ::ctMembershipContext(digest, 1),
+                                    pat<32>(9, 3)),
+    };
+    return b;
+}
+
+// The fixture builds two membership proofs + a balance proof; build once and
+// hand out copies for mutation.
+const BuiltTxV2& sharedV2() {
+    static const BuiltTxV2 b = makeSignedTxV2();
+    return b;
+}
+
+}  // namespace
+
+TEST(PqValidationV2, AcceptsValidMixedTx) {
+    BuiltTxV2 b = sharedV2();
+    std::string err;
+    EXPECT_TRUE(checkPqTransactionSemantic(b.tx, &err)) << err;
+    std::vector<Crypto::Hash> nfs;
+    EXPECT_TRUE(checkPqTransactionInputs(b.tx, b.resolved, parameters::MINIMUM_FEE, &nfs, &err)) << err;
+    EXPECT_EQ(nfs.size(), 2u);
+}
+
+TEST(PqValidationV2, SemanticRejectsShapeViolations) {
+    std::string err;
+
+    // Hidden output with a non-zero plain amount.
+    {
+        BuiltTxV2 b = sharedV2();
+        b.tx.outputs[0].amount = 5;
+        EXPECT_FALSE(checkPqTransactionSemantic(b.tx, &err));
+    }
+    // Membership-proof count must equal hidden-output count.
+    {
+        BuiltTxV2 b = sharedV2();
+        b.tx.pqMembershipProofs.pop_back();
+        EXPECT_FALSE(checkPqTransactionSemantic(b.tx, &err));
+    }
+    // Missing / oversized witness blobs (caps run before any verification).
+    {
+        BuiltTxV2 b = sharedV2();
+        b.tx.pqBalanceProof.clear();
+        EXPECT_FALSE(checkPqTransactionSemantic(b.tx, &err));
+    }
+    {
+        BuiltTxV2 b = sharedV2();
+        b.tx.pqMembershipProofs[0].resize(
+            parameters::MAX_PQ_CT_MEMBERSHIP_PROOF_SIZE + 1, 0);
+        EXPECT_FALSE(checkPqTransactionSemantic(b.tx, &err));
+    }
+    // Zero hidden outputs is a valid FULL-UNSHIELD shape at the semantic level
+    // (an unshield may instead keep a hidden change output; both are fine). The
+    // "must touch the hidden tier" rule needs resolved input hiddenness, so it
+    // is enforced in checkPqTransactionInputs, not the context-free semantic
+    // check. Dropping the hidden outputs (and their membership proofs) leaves a
+    // well-formed unshield shape that the semantic check accepts.
+    {
+        BuiltTxV2 b = sharedV2();
+        b.tx.outputs.erase(b.tx.outputs.begin(), b.tx.outputs.begin() + 2);
+        b.tx.pqMembershipProofs.clear();
+        EXPECT_TRUE(checkPqTransactionSemantic(b.tx, &err)) << err;
+    }
+}
+
+// An all-plain v2 transaction (no hidden inputs OR outputs) is a misused v1 and
+// must be rejected at input validation — the "touches the hidden tier" rule.
+TEST(PqValidationV2, RejectsAllPlainV2AtInputCheck) {
+    BuiltTxV2 b = sharedV2();
+    // Drop the hidden outputs + their proofs, and mark the resolved hidden input
+    // as an ordinary plain input so nothing touches the hidden tier.
+    b.tx.outputs.erase(b.tx.outputs.begin(), b.tx.outputs.begin() + 2);
+    b.tx.pqMembershipProofs.clear();
+    // resolved[0] was the hidden input; re-point it at the tx's now-only (plain)
+    // output's owner is irrelevant — just make it a plain reference so the
+    // hidden-tier set is empty. Its spend_commit won't match, but the
+    // touches-no-hidden guard is checked before signatures/balance, so we assert
+    // the tx is rejected regardless.
+    b.resolved[0].isHidden = false;
+    b.resolved[0].valueCommit.clear();
+    std::string err;
+    EXPECT_FALSE(checkPqTransactionInputs(b.tx, b.resolved, kMinFee, nullptr, &err));
+}
+
+TEST(PqValidationV2, RejectsTamperedBalanceProof) {
+    BuiltTxV2 b = sharedV2();
+    b.tx.pqBalanceProof[40] ^= 1;
+    std::string err;
+    EXPECT_FALSE(checkPqTransactionInputs(b.tx, b.resolved, kMinFee, nullptr, &err));
+}
+
+TEST(PqValidationV2, RejectsTamperedOrSwappedMembershipProofs) {
+    std::string err;
+    {
+        BuiltTxV2 b = sharedV2();
+        b.tx.pqMembershipProofs[1][100] ^= 1;
+        EXPECT_FALSE(checkPqTransactionInputs(b.tx, b.resolved, kMinFee, nullptr, &err));
+    }
+    {
+        // Each proof is bound to its own output (digest || outputIndex) and
+        // commitment; swapping two valid proofs must fail.
+        BuiltTxV2 b = sharedV2();
+        std::swap(b.tx.pqMembershipProofs[0], b.tx.pqMembershipProofs[1]);
+        EXPECT_FALSE(checkPqTransactionInputs(b.tx, b.resolved, kMinFee, nullptr, &err));
+    }
+}
+
+TEST(PqValidationV2, RejectsFeeTamper) {
+    std::string err;
+    {
+        // A relayer flips the fee: the signature (v2 digest binds fee) fails.
+        BuiltTxV2 b = sharedV2();
+        b.tx.fee = 9;
+        EXPECT_FALSE(checkPqTransactionInputs(b.tx, b.resolved, kMinFee, nullptr, &err));
+    }
+    {
+        // The spender re-signs a wrong fee: the balance proof statement no
+        // longer opens to zero.
+        BuiltTxV2 b = sharedV2();
+        b.tx.fee = 9;
+        resignV2(b);
+        EXPECT_FALSE(checkPqTransactionInputs(b.tx, b.resolved, kMinFee, nullptr, &err));
+        EXPECT_NE(err.find("balance"), std::string::npos);
+    }
+}
+
+TEST(PqValidationV2, RejectsFeeBelowFloor) {
+    BuiltTxV2 b = sharedV2();
+    std::string err;
+    // fee = 10 atoms; a floor of 100 must reject, the flat MINIMUM_FEE passes.
+    EXPECT_FALSE(checkPqTransactionInputs(b.tx, b.resolved, 100, nullptr, &err));
+    EXPECT_TRUE(checkPqTransactionInputs(b.tx, b.resolved, parameters::MINIMUM_FEE, nullptr, &err)) << err;
+}
+
+TEST(PqValidationV2, RejectsHiddenSpendCommitMismatch) {
+    BuiltTxV2 b = sharedV2();
+    b.resolved[0].spendCommit.data[3] ^= 0xFF;
+    std::string err;
+    EXPECT_FALSE(checkPqTransactionInputs(b.tx, b.resolved, kMinFee, nullptr, &err));
+}
+
+TEST(PqValidationV2, RejectsResolvedCommitmentSubstitution) {
+    // The node must feed the STORED commitment into the balance statement; a
+    // different commitment (even a well-formed one) breaks the spend binding.
+    BuiltTxV2 b = sharedV2();
+    b.resolved[0].valueCommit = boost::get<PqHiddenOutput>(b.tx.outputs[0].target).valueCommit;
+    std::string err;
+    EXPECT_FALSE(checkPqTransactionInputs(b.tx, b.resolved, kMinFee, nullptr, &err));
+    EXPECT_NE(err.find("spend_commit"), std::string::npos);
+}
+
+TEST(PqValidationV2, RejectsOutputCommitmentSwapWithoutResign) {
+    // A relayer swaps a hidden output's commitment: the signing digest binds
+    // every commitment root, so the ML-DSA signatures go stale.
+    BuiltTxV2 b = sharedV2();
+    auto& o0 = boost::get<PqHiddenOutput>(b.tx.outputs[0].target);
+    auto& o1 = boost::get<PqHiddenOutput>(b.tx.outputs[1].target);
+    std::swap(o0.valueCommit, o1.valueCommit);
+    std::string err;
+    EXPECT_FALSE(checkPqTransactionInputs(b.tx, b.resolved, kMinFee, nullptr, &err));
+}
+
+TEST(PqValidationV2, V1CannotSpendHiddenOutput) {
+    BuiltTx b = buildSignedTx(1000000, 900000);
+    b.resolved[0].isHidden = true;
+    std::string err;
+    EXPECT_FALSE(checkPqTransactionInputs(b.tx, b.resolved, kMinFee, nullptr, &err));
+    EXPECT_NE(err.find("v2"), std::string::npos);
+}
+
+TEST(PqValidationV2, WireRoundtripPreservesValidity) {
+    BuiltTxV2 b = sharedV2();
+    BinaryArray blob = toBinaryArray(b.tx);
+    // v2 with 2-in/2-hidden-out must comfortably fit the v2 cap.
+    EXPECT_LE(blob.size(), parameters::MAX_PQ_TX_SIZE_V2);
+
+    Transaction back;
+    ASSERT_TRUE(fromBinaryArray(back, blob));
+    EXPECT_EQ(getObjectHash(back), getObjectHash(b.tx));
+    EXPECT_EQ(back.fee, b.tx.fee);
+    EXPECT_EQ(back.pqMembershipProofs.size(), 2u);
+
+    std::string err;
+    EXPECT_TRUE(checkPqTransactionSemantic(back, &err)) << err;
+    EXPECT_TRUE(checkPqTransactionInputs(back, b.resolved, kMinFee, nullptr, &err)) << err;
+}
+
+TEST(PqValidationV2, V1WireRejectsHiddenOutputs) {
+    // The v1 wire is frozen: a v1 tx carrying a 0x11 output must not serialize
+    // (the serializer throws; the bool helper reports failure), and the same
+    // guard rejects such bytes on parse.
+    BuiltTxV2 b = sharedV2();
+    b.tx.version = TRANSACTION_VERSION_1;
+    BinaryArray blob;
+    EXPECT_FALSE(toBinaryArray(b.tx, blob));
 }
 
 int main(int argc, char** argv) {

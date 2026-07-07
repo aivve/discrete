@@ -182,6 +182,7 @@ namespace CryptoNote {
 
      uint64_t getNextBlockDifficulty() override;
      uint64_t getTotalGeneratedAmount() override;
+     uint64_t getShieldedSupply() override;
      bool getPqTransactionFee(const Transaction& tx, uint64_t& fee) override;
      uint8_t getBlockMajorVersionForHeight(uint32_t height) const;
 

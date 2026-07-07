@@ -1135,6 +1135,10 @@ uint64_t Core::getTotalGeneratedAmount() {
   return m_blockchain.getCoinsInCirculation();
 }
 
+uint64_t Core::getShieldedSupply() {
+  return m_blockchain.getShieldedSupply();
+}
+
 bool Core::getPqTransactionFee(const Transaction& tx, uint64_t& fee) {
   return m_blockchain.getPqTransactionFee(tx, fee);
 }

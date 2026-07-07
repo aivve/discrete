@@ -53,6 +53,7 @@ struct BinaryVariantTagGetter: boost::static_visitor<uint8_t> {
   // KeyOutput stub — should never be serialised on Discrete.
   uint8_t operator()(const CryptoNote::KeyOutput&) { throw std::runtime_error("KeyOutput not allowed in Discrete"); }
   uint8_t operator()(const CryptoNote::PqOutput&) { return  0x10; }
+  uint8_t operator()(const CryptoNote::PqHiddenOutput&) { return  0x11; }
   uint8_t operator()(const CryptoNote::Transaction&) { return  0xcc; }
   uint8_t operator()(const CryptoNote::Block&) { return  0xbb; }
 };
@@ -96,6 +97,12 @@ void getVariantValue(CryptoNote::ISerializer& serializer, uint8_t tag, CryptoNot
     throw std::runtime_error("KeyOutput (ECC stealth) not allowed in Discrete transactions");
   case 0x10: {
     CryptoNote::PqOutput v;
+    serializer(v, "data");
+    out = v;
+    break;
+  }
+  case 0x11: {
+    CryptoNote::PqHiddenOutput v;
     serializer(v, "data");
     out = v;
     break;
@@ -171,8 +178,10 @@ namespace CryptoNote {
 void serialize(TransactionPrefix& txP, ISerializer& serializer) {
   serializer(txP.version, "version");
 
-  // Discrete only accepts the PQ transaction version; legacy ECC v1 is rejected.
-  if (txP.version != TRANSACTION_VERSION_1) {
+  // Discrete only accepts the PQ transaction versions: v1 (plain amounts) and
+  // v2 (hidden amounts, DRAFT). Legacy ECC v1 wire shapes are rejected by the
+  // input/output tag switches below.
+  if (txP.version != TRANSACTION_VERSION_1 && txP.version != TRANSACTION_VERSION_2) {
     throw std::runtime_error("Wrong transaction version — Discrete only accepts PQ transactions");
   }
 
@@ -181,6 +190,22 @@ void serialize(TransactionPrefix& txP, ISerializer& serializer) {
   serializer(txP.inputs, "vin");
   serializer(txP.outputs, "vout");
   serializeAsBinary(txP.extra, "extra", serializer);
+
+  if (txP.version == TRANSACTION_VERSION_2) {
+    // v2 carries the fee as an explicit wire field (hidden outputs make it
+    // underivable); part of the prefix, hence of the txid.
+    serializer(txP.fee, "fee");
+  } else {
+    // The v1 wire is FROZEN: no fee field, and hidden outputs must not appear.
+    for (const auto& out : txP.outputs) {
+      if (out.target.type() == typeid(PqHiddenOutput)) {
+        throw std::runtime_error("Hidden output (0x11) requires transaction version 2");
+      }
+    }
+    if (serializer.type() == ISerializer::INPUT) {
+      txP.fee = 0;
+    }
+  }
 }
 
 void serialize(Transaction& tx, ISerializer& serializer) {
@@ -197,6 +222,34 @@ void serialize(Transaction& tx, ISerializer& serializer) {
     tx.pqSignatures.resize(pqCount);
     for (auto& sig : tx.pqSignatures)
       serializer.binary(sig.data(), PQ_SIGNATURE_SIZE, "pq_sig");
+  }
+
+  if (tx.version == TRANSACTION_VERSION_2) {
+    // v2 witness section: the balance proof and one membership proof per
+    // hidden output (count derived from the prefix, not transmitted). The
+    // per-blob caps bound allocation before any proof is parsed or verified;
+    // exact well-formedness is the validation layer's job.
+    serializeAsBinary(tx.pqBalanceProof, "pq_balance_proof", serializer);
+    if (tx.pqBalanceProof.size() > parameters::MAX_PQ_CT_BALANCE_PROOF_SIZE) {
+      throw std::runtime_error("pq_balance_proof exceeds the consensus cap");
+    }
+    size_t hiddenCount = 0;
+    for (const auto& out : tx.outputs)
+      if (out.target.type() == typeid(PqHiddenOutput)) ++hiddenCount;
+    if (serializer.type() == ISerializer::INPUT) {
+      tx.pqMembershipProofs.resize(hiddenCount);
+    } else if (tx.pqMembershipProofs.size() != hiddenCount) {
+      throw std::runtime_error("membership proof count must equal hidden output count");
+    }
+    for (auto& proof : tx.pqMembershipProofs) {
+      serializeAsBinary(proof, "pq_membership_proof", serializer);
+      if (proof.size() > parameters::MAX_PQ_CT_MEMBERSHIP_PROOF_SIZE) {
+        throw std::runtime_error("pq_membership_proof exceeds the consensus cap");
+      }
+    }
+  } else if (serializer.type() == ISerializer::INPUT) {
+    tx.pqBalanceProof.clear();
+    tx.pqMembershipProofs.clear();
   }
 }
 
@@ -258,20 +311,30 @@ void serialize(TransactionOutput& output, ISerializer& serializer) {
 
 void serialize(TransactionOutputTarget& output, ISerializer& serializer) {
   if (serializer.type() == ISerializer::OUTPUT) {
-    // Always write tag 0x10 (PqOutput). KeyOutput (0x2) is never written.
-    uint8_t tag = 0x10;
-    serializer.binary(&tag, sizeof(tag), "type");
-    CryptoNote::PqOutput& pqOut = boost::get<CryptoNote::PqOutput>(output);
-    serializer(pqOut, "data");
+    // Write 0x10 (PqOutput) or 0x11 (PqHiddenOutput). KeyOutput (0x2) is never written.
+    if (output.type() == typeid(CryptoNote::PqHiddenOutput)) {
+      uint8_t tag = 0x11;
+      serializer.binary(&tag, sizeof(tag), "type");
+      serializer(boost::get<CryptoNote::PqHiddenOutput>(output), "data");
+    } else {
+      uint8_t tag = 0x10;
+      serializer.binary(&tag, sizeof(tag), "type");
+      serializer(boost::get<CryptoNote::PqOutput>(output), "data");
+    }
   } else {
     uint8_t tag;
     serializer.binary(&tag, sizeof(tag), "type");
-    if (tag != 0x10) {
-      throw std::runtime_error("KeyOutput (ECC) not allowed in Discrete — only PQ outputs (tag 0x10) accepted");
+    if (tag == 0x10) {
+      CryptoNote::PqOutput v;
+      serializer(v, "data");
+      output = v;
+    } else if (tag == 0x11) {
+      CryptoNote::PqHiddenOutput v;
+      serializer(v, "data");
+      output = v;
+    } else {
+      throw std::runtime_error("Only PQ outputs (tags 0x10/0x11) are accepted in Discrete");
     }
-    CryptoNote::PqOutput v;
-    serializer(v, "data");
-    output = v;
   }
 }
 
@@ -283,6 +346,13 @@ void serialize(PqOutput& output, ISerializer& serializer) {
   serializePqBlob(output.kemCt,      PQ_KEM_CIPHERTEXT_SIZE, "kem_ct",      serializer);
   serializePqBlob(output.encPayload, PQ_ENC_PAYLOAD_SIZE,    "enc_payload", serializer);
   serializer(output.spendCommit, "spend_commit");
+}
+
+void serialize(PqHiddenOutput& output, ISerializer& serializer) {
+  serializePqBlob(output.kemCt,       PQ_KEM_CIPHERTEXT_SIZE,  "kem_ct",       serializer);
+  serializePqBlob(output.encPayload,  PQ_ENC_PAYLOAD_CT_SIZE,  "enc_payload",  serializer);
+  serializer(output.spendCommit, "spend_commit");
+  serializePqBlob(output.valueCommit, PQ_CT_COMMIT_SIZE,       "value_commit", serializer);
 }
 
 void serialize(ParentBlockSerializer& pbs, ISerializer& serializer) {

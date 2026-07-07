@@ -109,6 +109,22 @@ bool verifyBalance(const CommitKey& key, const std::vector<Commitment>& ins,
                    const ZeroOpeningProof& proof,
                    const std::vector<uint8_t>& context);
 
+// --- Wire serialization (bit-packed) ----------------------------------------
+// Layout is fixed by (witnessNormBound, maskGamma): 32-byte challenge hash +
+// kLambda responses packed centered at the acceptance box. Parse rejects
+// truncated or oversized input, out-of-box coefficients, and non-canonical
+// padding bits (checked by re-serialization equality), so each proof value has
+// exactly ONE byte representation — required before the bytes are carried in a
+// consensus object.
+std::size_t zeroOpeningProofSize(uint64_t witnessNormBound,
+                                 uint64_t maskGamma = kGamma);
+std::vector<uint8_t> serializeZeroOpeningProof(const ZeroOpeningProof& proof,
+                                               uint64_t witnessNormBound,
+                                               uint64_t maskGamma = kGamma);
+bool parseZeroOpeningProof(const std::vector<uint8_t>& bytes,
+                           uint64_t witnessNormBound, ZeroOpeningProof& out,
+                           uint64_t maskGamma = kGamma);
+
 // Internal building blocks shared with the one-out-of-many OR-composition.
 namespace detail {
 // commit(0; v) with no norm restriction on v — the linear map B(v).

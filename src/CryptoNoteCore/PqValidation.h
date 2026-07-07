@@ -38,21 +38,36 @@ namespace CryptoNote {
 
 // A referenced output resolved from the chain, parallel to a PqInput.
 struct PqResolvedInput {
-  Crypto::Hash spendCommit;       // referenced PqOutput.spendCommit
-  uint64_t     amount = 0;        // referenced output amount (plain)
+  Crypto::Hash spendCommit;       // referenced output's spendCommit
+  uint64_t     amount = 0;        // referenced output amount (plain; 0 if hidden)
   bool         exists = false;    // referenced output was found
-  bool         isPqOutput = false;// referenced output target is a PqOutput
+  bool         isPqOutput = false;// referenced target is a PQ output (0x10 or 0x11)
   bool         isCoinbase = false;// referenced output is from a coinbase tx
+  // v2 (hidden amounts): the referenced output is a PqHiddenOutput; its stored
+  // lattice value commitment feeds the spender's balance statement and the
+  // extended spend-commit binding.
+  bool                 isHidden = false;
+  std::vector<uint8_t> valueCommit;  // PQ_CT_COMMIT_SIZE bytes when isHidden
 };
 
-// Context-free shape / semantic checks for one v2 TX_PQ transaction:
-//  - subtype == TX_PQ
+// Context-free shape / semantic checks for one TX_PQ transaction. Dispatches
+// on tx.version:
+//
+// v1 (plain amounts):
 //  - non-empty; all inputs PqInput; all outputs PqOutput (mixed-family reject)
 //  - inputs <= MAX_PQ_INPUTS_PER_TX, outputs <= MAX_PQ_OUTPUTS_PER_TX
 //  - serialized size <= MAX_PQ_TX_SIZE
 //  - every PQ blob field has the exact consensus length
 //  - every output amount != 0
-//  - unlockHeight == 0; legacy signatures vector empty
+//  - unlockHeight == 0; signature count == input count
+//
+// v2 (hidden amounts, DRAFT — docs/PQ-PHASE2-CONFIDENTIAL.md):
+//  - outputs may mix PqOutput (amount != 0) and PqHiddenOutput (amount == 0);
+//    at least one hidden output, hidden count <= MAX_PQ_HIDDEN_OUTPUTS_PER_TX
+//  - witness shape: one membership proof per hidden output and a non-empty
+//    balance proof, each within its consensus size cap (checked BEFORE any
+//    proof is parsed or verified)
+//  - serialized size <= MAX_PQ_TX_SIZE_V2
 bool checkPqTransactionSemantic(const Transaction& tx, std::string* error);
 
 // Context-free checks for one v2 TX_FREE_REG transaction (zero-fee account
@@ -89,9 +104,9 @@ uint64_t grindFreeRegPow(const std::array<uint8_t, 1184>& viewPub,
 // Context-free input/balance/signature checks given resolved referenced outputs
 // (resolved[i] corresponds to tx.inputs[i]). On success, *outNullifiers (if not
 // null) is filled with each input's nullifier so the caller can test them
-// against the on-disk pq_nullifiers set.
+// against the on-disk pq_nullifiers set. Dispatches on tx.version.
 //
-// Checks, in order (fail fast on the cheap ones):
+// v1 checks, in order (fail fast on the cheap ones):
 //  - resolved.size() == inputs.size(); every referenced output exists and is a
 //    PqOutput (coinbase PqOutputs are spendable; their maturity is enforced by
 //    the chain-context caller, not here)
@@ -100,6 +115,17 @@ uint64_t grindFreeRegPow(const std::array<uint8_t, 1184>& viewPub,
 //  - balance: sum(referenced amounts) == sum(output amounts) + fee, fee >= 0
 //  - fee >= pqTxFeeFloor(minFee, extra size): flat minimum + tx_extra surcharge
 //  - ML-DSA verify each input over the recomputed txSigningDigest
+//
+// v2 (hidden amounts) replaces the plain balance equation with proofs:
+//  - spend binding: plain ref -> Phase-1 formula; hidden ref -> the extended
+//    ctSpendCommit over the STORED value commitment's root
+//  - the EXPLICIT tx.fee must meet the fee floor
+//  - ML-DSA verify each input over the v2 signing digest (binds commitment
+//    roots and the fee)
+//  - balance: the zero-opening proof verifies against resolved hidden-input
+//    commitments + plain sums + fee (nothing prover-chosen enters the residual)
+//  - membership: each hidden output's commitment proves membership in the
+//    64-entry denomination table (proof context binds digest || outputIndex)
 bool checkPqTransactionInputs(const Transaction& tx,
                              const std::vector<PqResolvedInput>& resolved,
                              uint64_t minFee,
@@ -114,9 +140,14 @@ Crypto::Hash pqNullifier(const PqInput& in);
 // spent-keys set alongside classical key images.
 Crypto::KeyImage pqInputNullifierAsKeyImage(const PqInput& in);
 
-// The spec §8.1 signing digest for a v2 TX_PQ given its computed fee
+// The spec §8.1 signing digest for a v1 TX_PQ given its computed fee
 // (fee = sum(referenced amounts) - sum(output amounts)). The spender signs this
 // with its ML-DSA spend secret; the validator recomputes and verifies it.
 CryptoPQ::Hash256 pqSigningDigest(const Transaction& tx, uint64_t fee);
+
+// The v2 (hidden amounts) signing digest: binds typed outputs, each hidden
+// output's value-commitment root, and the explicit tx.fee under the
+// kDomainCtTxSign domain. Shared by wallet signing and validation.
+CryptoPQ::Hash256 pqSigningDigestV2(const Transaction& tx);
 
 }  // namespace CryptoNote

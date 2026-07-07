@@ -558,6 +558,10 @@ uint64_t ICoreStub::getTotalGeneratedAmount() {
   return generatedCoins;
 }
 
+uint64_t ICoreStub::getShieldedSupply() {
+  return 0;  // stub: no hidden-amount pool tracking in the test core
+}
+
 bool ICoreStub::check_tx_fee(const CryptoNote::Transaction& tx, const Crypto::Hash& txHash, size_t blobSize, CryptoNote::tx_verification_context& tvc, uint32_t height) {
   return true;
 }

@@ -50,8 +50,11 @@ constexpr char kDomainNullifier[]   = "discrete-pq-nullifier-v1";
 constexpr char kDomainTxSign[]      = "discrete-pq-tx-sign-v1";
 constexpr char kDomainCoinbaseRho[] = "discrete-coinbase-rho-v1";
 
-// RESERVED for Phase 2 (KDSK-CT) — MUST NOT be used by any v1-plain code.
-// A unit test asserts none of the tags above collides with this string.
+// Phase 2 (hidden amounts): reserved since Phase 1; ACTIVATED by the draft
+// implementation in PqCt.h as the commitment-blinding derivation,
+//   blindSeed = SHA3-256(kReservedCtMask || ss || outContext),
+// still MUST NOT be used by any v1-plain code path. A unit test asserts none
+// of the tags above collides with this string.
 constexpr char kReservedCtMask[]    = "discrete-pq-ct-mask-v1";
 
 // RESERVED for Phase 3 (shielded / untraceable spends) — MUST NOT be used by any

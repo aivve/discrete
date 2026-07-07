@@ -13,9 +13,12 @@
 #include "Wallet/PqWallet.h"
 #include "CryptoNoteCore/Account.h"
 #include "CryptoNoteCore/CryptoNoteTools.h"
+#include "CryptoNoteCore/PqValidation.h"
+#include "Denominations.h"
 #include "crypto_pq/PqOutputBuilder.h"
 #include "crypto_pq/PqDerive.h"
 #include "crypto_pq/PqSeed.h"
+#include "CryptoNoteConfig.h"
 #include "CryptoNote.h"
 
 #include <cstring>
@@ -686,6 +689,185 @@ TEST(WalletLedger, LoadGarbageYieldsEmpty) {
     st.load(ss);
     EXPECT_EQ(st.balance(), 0u);
     EXPECT_EQ(st.ownedCount(), 0u);
+}
+
+// ============================================================================
+// v2 (hidden amounts) — ledger scan + spend round-trip.
+// ============================================================================
+
+TEST(WalletLedger, CreditsAndSpendsHiddenOutput) {
+    PqWalletKeys from = derivePqWalletKeys(spendSecret(2, 5));
+    PqWalletKeys me   = derivePqWalletKeys(spendSecret(9, 1));
+    PqWalletKeys to   = derivePqWalletKeys(spendSecret(7, 3));
+
+    const auto& D = DENOMINATIONS;
+    const uint8_t idxIn = 28;  // 2000 au (= 1000 pay + 900 change + 100 fee)
+
+    // `from` gives itself a plain input, then sends `me` a single hidden output
+    // (one denomination) plus a hidden change output back to itself.
+    std::vector<CryptoPQ::InputRef> refs(1);
+    for (auto& b : refs[0].prevTxid) b = 0x40;
+    refs[0].prevOutIndex = 1;
+    CryptoPQ::Hash256 fih = CryptoPQ::inputsHash(refs);
+    CryptoPQ::PqBuiltOutput src =
+        CryptoPQ::buildPqOutput(from.viewPub, from.spendPub, fih, 0, D[idxIn]);
+
+    PqSpendInput in;
+    for (std::size_t i = 0; i < 32; ++i) in.prevTxid.data[i] = static_cast<uint8_t>(0x40 + i);
+    in.prevOutIndex = 0;
+    in.amount = D[idxIn];
+    in.rho = src.rho;
+
+    // 2000 au in -> hidden 1000 to me + hidden 900 change to from + fee 100.
+    PqHiddenSendOutput hOut0{me.viewPub, me.spendPub, 27, 0, 0};      // 1000 to me
+    PqHiddenSendOutput hOut1{from.viewPub, from.spendPub, 26, 0, 0};  // 900 change
+    Transaction tx = buildPqTransactionV2({in}, {hOut0, hOut1}, {}, /*fee=*/100,
+                                          from.spendPub, from.spendSk);
+    Crypto::Hash txid = getObjectHash(tx);
+
+    // The recipient's ledger credits exactly the 1000-au hidden output.
+    WalletLedger st(me);
+    ASSERT_TRUE(st.processTransaction(tx, txid, 100));
+    EXPECT_EQ(st.balance(), 1000u);
+    EXPECT_EQ(st.unspentCount(), 1u);
+
+    // The spendable input carries the hidden marker + recovered opening.
+    st.setLastScannedHeight(100);
+    std::vector<PqSpendInput> ins = st.spendableInputs();
+    ASSERT_EQ(ins.size(), 1u);
+    EXPECT_TRUE(ins[0].hidden);
+    EXPECT_EQ(ins[0].amount, 1000u);
+    EXPECT_EQ(ins[0].denomIdx, 27u);
+
+    // `me` spends the received 1000 au: hidden 900 to `to` + fee 100, as a v2 tx
+    // the consensus layer accepts (balance + membership proofs verify).
+    PqHiddenSendOutput spendOut{to.viewPub, to.spendPub, 26, 0, 0};  // 900
+    Transaction spend = buildPqTransactionV2(ins, {spendOut}, {}, /*fee=*/100,
+                                             me.spendPub, me.spendSk);
+
+    // Resolve the referenced hidden input from the funding tx for validation.
+    PqResolvedInput r;
+    r.exists = true; r.isPqOutput = true; r.isHidden = true;
+    const auto& fundedHidden = boost::get<PqHiddenOutput>(tx.outputs[0].target);
+    r.valueCommit = fundedHidden.valueCommit;
+    std::memcpy(r.spendCommit.data, fundedHidden.spendCommit.data, 32);
+
+    std::string err;
+    EXPECT_TRUE(checkPqTransactionSemantic(spend, &err)) << err;
+    std::vector<Crypto::Hash> nfs;
+    EXPECT_TRUE(checkPqTransactionInputs(spend, {r}, parameters::MINIMUM_FEE, &nfs, &err)) << err;
+    EXPECT_EQ(nfs.size(), 1u);
+
+    // The ledger detects its own output being spent.
+    Crypto::Hash spendId = getObjectHash(spend);
+    EXPECT_TRUE(st.processTransaction(spend, spendId, 105));
+    EXPECT_EQ(st.balance(), 0u);
+}
+
+// Pure UNSHIELD: spend a hidden output to ordinary plain (0x10) outputs, which a
+// v1 wallet can then spend. The v2 tx has ZERO hidden outputs (no membership
+// proofs) — only the balance proof — and must be accepted by consensus.
+TEST(WalletLedger, UnshieldHiddenToPlain) {
+    PqWalletKeys from = derivePqWalletKeys(spendSecret(2, 5));
+    PqWalletKeys me   = derivePqWalletKeys(spendSecret(9, 1));
+    PqWalletKeys to   = derivePqWalletKeys(spendSecret(7, 3));
+
+    const auto& D = DENOMINATIONS;
+    // Fund `me` with a single 1000-au hidden output via a shield tx from `from`.
+    std::vector<CryptoPQ::InputRef> refs(1);
+    for (auto& b : refs[0].prevTxid) b = 0x60;
+    refs[0].prevOutIndex = 1;
+    CryptoPQ::Hash256 fih = CryptoPQ::inputsHash(refs);
+    CryptoPQ::PqBuiltOutput src =
+        CryptoPQ::buildPqOutput(from.viewPub, from.spendPub, fih, 0, D[28]);  // 2000
+    PqSpendInput in;
+    for (std::size_t i = 0; i < 32; ++i) in.prevTxid.data[i] = static_cast<uint8_t>(0x60 + i);
+    in.prevOutIndex = 0;
+    in.amount = D[28];
+    in.rho = src.rho;
+
+    PqHiddenSendOutput hOut0{me.viewPub, me.spendPub, 27, 0, 0};      // 1000 to me
+    PqHiddenSendOutput hOut1{from.viewPub, from.spendPub, 26, 0, 0};  // 900 change
+    Transaction shield = buildPqTransactionV2({in}, {hOut0, hOut1}, {}, 100,
+                                              from.spendPub, from.spendSk);
+    WalletLedger st(me);
+    ASSERT_TRUE(st.processTransaction(shield, getObjectHash(shield), 100));
+    st.setLastScannedHeight(100);
+    std::vector<PqSpendInput> ins = st.spendableInputs();
+    ASSERT_EQ(ins.size(), 1u);
+    ASSERT_TRUE(ins[0].hidden);
+
+    // `me` unshields: hidden 1000 in -> plain 900 to `to` + fee 100, NO hidden out.
+    PqSendOutput plainOut{to.viewPub, to.spendPub, 900};
+    Transaction unshield = buildPqTransactionV2(ins, /*hidden=*/{}, {plainOut},
+                                                /*fee=*/100, me.spendPub, me.spendSk);
+
+    // The unshield produces a plain 0x10 output and no membership proofs.
+    ASSERT_EQ(unshield.version, TRANSACTION_VERSION_2);
+    EXPECT_EQ(unshield.outputs.size(), 1u);
+    EXPECT_EQ(unshield.outputs[0].target.type(), typeid(PqOutput));
+    EXPECT_EQ(unshield.outputs[0].amount, 900u);
+    EXPECT_TRUE(unshield.pqMembershipProofs.empty());
+    EXPECT_FALSE(unshield.pqBalanceProof.empty());
+
+    // Resolve the hidden input and validate against consensus.
+    PqResolvedInput r;
+    r.exists = true; r.isPqOutput = true; r.isHidden = true;
+    const auto& fundedHidden = boost::get<PqHiddenOutput>(shield.outputs[0].target);
+    r.valueCommit = fundedHidden.valueCommit;
+    std::memcpy(r.spendCommit.data, fundedHidden.spendCommit.data, 32);
+
+    std::string err;
+    EXPECT_TRUE(checkPqTransactionSemantic(unshield, &err)) << err;
+    std::vector<Crypto::Hash> nfs;
+    EXPECT_TRUE(checkPqTransactionInputs(unshield, {r}, parameters::MINIMUM_FEE, &nfs, &err)) << err;
+    EXPECT_EQ(nfs.size(), 1u);
+
+    // `to` (a plain wallet) sees the unshielded plain output as an ordinary receive.
+    WalletLedger toLedger(to);
+    EXPECT_TRUE(toLedger.processTransaction(unshield, getObjectHash(unshield), 105));
+    EXPECT_EQ(toLedger.balance(), 900u);
+    EXPECT_FALSE(toLedger.spendableInputs().empty());
+    EXPECT_FALSE(toLedger.outputs()[0].hidden);  // it's a plain output
+}
+
+TEST(WalletLedger, HiddenOutputSurvivesSaveLoad) {
+    PqWalletKeys from = derivePqWalletKeys(spendSecret(2, 5));
+    PqWalletKeys me   = derivePqWalletKeys(spendSecret(9, 1));
+
+    std::vector<CryptoPQ::InputRef> refs(1);
+    for (auto& b : refs[0].prevTxid) b = 0x50;
+    refs[0].prevOutIndex = 1;
+    CryptoPQ::Hash256 fih = CryptoPQ::inputsHash(refs);
+    CryptoPQ::PqBuiltOutput src =
+        CryptoPQ::buildPqOutput(from.viewPub, from.spendPub, fih, 0, DENOMINATIONS[28]);
+    PqSpendInput in;
+    for (std::size_t i = 0; i < 32; ++i) in.prevTxid.data[i] = static_cast<uint8_t>(0x50 + i);
+    in.prevOutIndex = 0;
+    in.amount = DENOMINATIONS[28];  // 2000 au (= 1000 pay + 900 change + 100 fee)
+    in.rho = src.rho;
+
+    PqHiddenSendOutput hOut0{me.viewPub, me.spendPub, 27, 0, 0};
+    PqHiddenSendOutput hOut1{from.viewPub, from.spendPub, 26, 0, 0};
+    Transaction tx = buildPqTransactionV2({in}, {hOut0, hOut1}, {}, 100,
+                                          from.spendPub, from.spendSk);
+
+    WalletLedger st(me);
+    ASSERT_TRUE(st.processTransaction(tx, getObjectHash(tx), 100));
+
+    std::stringstream ss;
+    st.save(ss);
+    WalletLedger loaded(me);
+    loaded.load(ss);
+    loaded.setLastScannedHeight(100);
+
+    EXPECT_EQ(loaded.balance(), 1000u);
+    auto ins = loaded.spendableInputs();
+    ASSERT_EQ(ins.size(), 1u);
+    EXPECT_TRUE(ins[0].hidden);
+    EXPECT_EQ(ins[0].denomIdx, 27u);
+    EXPECT_EQ(std::memcmp(ins[0].blindSeed.data(),
+                          st.spendableInputs()[0].blindSeed.data(), 32), 0);
 }
 
 int main(int argc, char** argv) {

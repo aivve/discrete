@@ -17,8 +17,10 @@
 
 #include "LatticeZk.h"
 
+#include <cassert>
 #include <cstring>
 
+#include "LatticePack.h"
 #include "../PqHash.h"
 
 namespace CryptoPQ {
@@ -165,6 +167,60 @@ bool verifyBalance(const CommitKey& key, const std::vector<Commitment>& ins,
   const uint64_t witnessBound = kEta * (nIns + nOuts);
   return verifyZeroOpening(key, residual, proof, witnessBound,
                            kDomainFsBalance, context);
+}
+
+namespace {
+
+// zBound underflows (statement unprovable) when the mask cannot cover the
+// witness; serialization callers must treat that as "no valid layout".
+bool zBoundValid(uint64_t witnessNormBound, uint64_t maskGamma) {
+  return maskGamma > 1 + kKappa * witnessNormBound;
+}
+
+}  // namespace
+
+std::size_t zeroOpeningProofSize(uint64_t witnessNormBound, uint64_t maskGamma) {
+  if (!zBoundValid(witnessNormBound, maskGamma)) {
+    return 0;
+  }
+  const std::size_t bits =
+      kLambda * kD * bitsForBound(zBound(witnessNormBound, maskGamma));
+  return 32 + (bits + 7) / 8;
+}
+
+std::vector<uint8_t> serializeZeroOpeningProof(const ZeroOpeningProof& proof,
+                                               uint64_t witnessNormBound,
+                                               uint64_t maskGamma) {
+  assert(zBoundValid(witnessNormBound, maskGamma));
+  const uint64_t bound = zBound(witnessNormBound, maskGamma);
+  BitWriter w;
+  for (uint8_t b : proof.challengeHash) w.write(b, 8);
+  bool ok = true;
+  for (const auto& p : proof.z) ok &= packPolyCentered(w, p, bound);
+  assert(ok);
+  (void)ok;
+  return w.take();
+}
+
+bool parseZeroOpeningProof(const std::vector<uint8_t>& bytes,
+                           uint64_t witnessNormBound, ZeroOpeningProof& out,
+                           uint64_t maskGamma) {
+  if (!zBoundValid(witnessNormBound, maskGamma)) {
+    return false;
+  }
+  if (bytes.size() != zeroOpeningProofSize(witnessNormBound, maskGamma)) {
+    return false;
+  }
+  BitReader r(bytes);
+  for (auto& b : out.challengeHash) b = static_cast<uint8_t>(r.read(8));
+  const uint64_t bound = zBound(witnessNormBound, maskGamma);
+  for (auto& p : out.z) {
+    if (!unpackPolyCentered(r, p, bound)) {
+      return false;
+    }
+  }
+  // Canonical padding: the unused bits of the final byte must be zero.
+  return serializeZeroOpeningProof(out, witnessNormBound, maskGamma) == bytes;
 }
 
 }  // namespace Lattice

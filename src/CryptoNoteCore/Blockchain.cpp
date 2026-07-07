@@ -776,6 +776,40 @@ uint64_t Blockchain::getCoinsInCirculation(uint32_t height) {
   return meta.alreadyGeneratedCoins;
 }
 
+uint64_t Blockchain::getShieldedSupply() {
+  std::lock_guard<decltype(m_blockchain_lock)> lk(m_blockchain_lock);
+  uint32_t h = m_db.getChainHeight();
+  if (h == 0) return 0;
+  DbBlockMeta meta{};
+  m_db.getBlockMeta(h - 1, meta);
+  return meta.shieldedSupply;
+}
+
+uint64_t Blockchain::getShieldedSupply(uint32_t height) {
+  std::lock_guard<decltype(m_blockchain_lock)> lk(m_blockchain_lock);
+  DbBlockMeta meta{};
+  m_db.getBlockMeta(height, meta);
+  return meta.shieldedSupply;
+}
+
+bool Blockchain::getShieldedSupplyAtBlock(const Crypto::Hash& hash, uint64_t& supply) {
+  std::lock_guard<decltype(m_blockchain_lock)> lk(m_blockchain_lock);
+  uint32_t height = 0;
+  if (m_db.getHashHeight(hash, height)) {
+    DbBlockMeta meta{};
+    m_db.getBlockMeta(height, meta);
+    supply = meta.shieldedSupply;
+    return true;
+  }
+  // Alt-chain block not yet on the main chain: read the in-memory entry.
+  auto it = m_alternative_chains.find(hash);
+  if (it != m_alternative_chains.end()) {
+    supply = it->second.shielded_supply;
+    return true;
+  }
+  return false;
+}
+
 uint8_t Blockchain::getBlockMajorVersionForHeight(uint32_t height) const {
   if (height > m_upgradeDetectorV8.upgradeHeight()) {
     return m_upgradeDetectorV8.targetVersion();
@@ -2090,6 +2124,20 @@ bool Blockchain::checkTransactionInputs(const Transaction& tx, const Crypto::Has
       return false;
     }
   }
+  // v2 = hidden amounts (DRAFT): TX_PQ only; coinbase and free-reg stay v1.
+  if (tx.version == TRANSACTION_VERSION_2) {
+    if (tx.txType != TX_PQ) {
+      logger(ERROR, BRIGHT_RED) << "v2 transaction with non-TX_PQ subtype "
+                                 << (int)tx.txType << " rejected: " << getObjectHash(tx);
+      return false;
+    }
+    if (getCurrentBlockchainHeight() < parameters::PQ_HIDDEN_AMOUNTS_MIN_HEIGHT) {
+      logger(ERROR, BRIGHT_RED) << "v2 (hidden amount) transaction before activation height, rejected: "
+                                 << getObjectHash(tx);
+      return false;
+    }
+    return checkPqInputs(tx, pmax_used_block_height);
+  }
   // All other versions (including ECC v1) are rejected.
   logger(ERROR, BRIGHT_RED) << "Non-PQ transaction version " << (int)tx.version
                              << " rejected in Discrete";
@@ -2117,8 +2165,9 @@ bool Blockchain::checkPqInputs(const Transaction& tx, uint32_t* pmax_used_block_
         TransactionEntry te = transactionByIndex(TransactionIndex{block, slot});
         if (in.prevOutIndex < te.tx.outputs.size()) {
           const TransactionOutput& o = te.tx.outputs[in.prevOutIndex];
-          if (o.target.type() == typeid(PqOutput)) {
-            // Maturity: a PqOutput (coinbase reward, a genesis Treasury Reserve batch,
+          if (o.target.type() == typeid(PqOutput) ||
+              o.target.type() == typeid(PqHiddenOutput)) {
+            // Maturity: a PQ output (coinbase reward, a genesis Treasury Reserve batch,
             // or any output with a non-zero unlockHeight) can only be spent once
             // its PER-OUTPUT lock has elapsed. Gating is on the referenced
             // output's unlockHeight, not the producing tx's, so one tx can lock
@@ -2129,8 +2178,18 @@ bool Blockchain::checkPqInputs(const Transaction& tx, uint32_t* pmax_used_block_
               r.exists = true;
               r.isPqOutput = true;
               r.isCoinbase = (slot == 0);  // coinbase is always tx slot 0
-              r.amount = o.amount;
-              r.spendCommit = boost::get<PqOutput>(o.target).spendCommit;
+              if (o.target.type() == typeid(PqHiddenOutput)) {
+                // Hidden (v2) reference: no plain amount; the stored value
+                // commitment feeds the spender's balance statement.
+                const PqHiddenOutput& ho = boost::get<PqHiddenOutput>(o.target);
+                r.isHidden = true;
+                r.amount = 0;
+                r.spendCommit = ho.spendCommit;
+                r.valueCommit = ho.valueCommit;
+              } else {
+                r.amount = o.amount;
+                r.spendCommit = boost::get<PqOutput>(o.target).spendCommit;
+              }
               if (block > maxRefHeight) maxRefHeight = block;
             }
           }
@@ -2185,7 +2244,31 @@ uint64_t Blockchain::pqReferencedInputAmount(const Transaction& tx) {
   return sum;
 }
 
+bool Blockchain::pqPoolDelta(const Transaction& tx, uint64_t fee,
+                             uint64_t& inflow, uint64_t& outflow) {
+  const uint64_t plainIn = pqReferencedInputAmount(tx);  // 0x10 refs only
+  const uint64_t plainOut = getOutputAmount(tx);         // hidden outs are 0
+  const uint64_t outPlusFee = plainOut + fee;
+  if (outPlusFee < plainOut) {
+    return false;  // uint64 overflow (amounts far beyond any real supply)
+  }
+  if (plainIn >= outPlusFee) {
+    inflow = plainIn - outPlusFee;   // shield: transparent value entering
+    outflow = 0;
+  } else {
+    inflow = 0;
+    outflow = outPlusFee - plainIn;  // unshield / fee: value leaving the pool
+  }
+  return true;
+}
+
 bool Blockchain::getPqTransactionFee(const Transaction& tx, uint64_t& fee) {
+  // v2 (hidden amounts): amounts are committed, so the fee is an explicit,
+  // consensus-verified wire field (checked against the balance proof).
+  if (tx.version == TRANSACTION_VERSION_2) {
+    fee = tx.fee;
+    return true;
+  }
   std::lock_guard<decltype(m_blockchain_lock)> lk(m_blockchain_lock);
   const uint64_t inAmount = pqReferencedInputAmount(tx);
   const uint64_t outAmount = getOutputAmount(tx);
@@ -2438,11 +2521,13 @@ bool Blockchain::pushBlock(const Block& blockData, const std::vector<Transaction
   const size_t coinbase_blob_size = getObjectBinarySize(blockData.baseTransaction);
 
   uint64_t already_generated_coins = 0;
+  uint64_t shielded_supply = 0;  // running hidden-amount (v2) pool liability
   Difficulty prevCumulativeDifficulty = 0;
   if (newHeight > 0) {
     DbBlockMeta prevMeta{};
     m_db.getBlockMeta(newHeight - 1, prevMeta);
     already_generated_coins   = prevMeta.alreadyGeneratedCoins;
+    shielded_supply           = prevMeta.shieldedSupply;
     prevCumulativeDifficulty  = prevMeta.cumulativeDifficulty;
   }
 
@@ -2578,6 +2663,46 @@ bool Blockchain::pushBlock(const Block& blockData, const std::vector<Transaction
         return false;
       }
 
+      // ── Hidden-amount (v2) pool liability accounting (consensus) ─────────────
+      // delta = plainIn - plainOut - fee. >0 shields visible value INTO the pool;
+      // <0 unshields it out (and the fee always leaves via the transparent side).
+      // Reject the block if an unshield would draw more than the pool holds — that
+      // would mean visible value is being conjured from hidden outputs that never
+      // received it (a systemic inflation the per-tx balance proof cannot catch on
+      // its own). v1 txs never touch the pool (delta is provably 0), so only v2 is
+      // accounted. This runs even under a checkpoint: the pool integer must stay
+      // consistent regardless of how block validity was established.
+      if (curTx.version == TRANSACTION_VERSION_2) {
+        uint64_t inflow = 0, outflow = 0;
+        if (!pqPoolDelta(curTx, fee, inflow, outflow)) {
+          logger(ERROR, BRIGHT_RED) << "Block " << blockHash << " tx " << tx_id
+            << " plain input/output sums overflow uint64";
+          bvc.m_verification_failed = true;
+          abortCurrentBlockTxn();
+          return false;
+        }
+        if (outflow > 0) {
+          if (outflow > shielded_supply) {
+            logger(ERROR, BRIGHT_RED) << "Block " << blockHash << " tx " << tx_id
+              << " would underflow the shielded pool (outflow=" << outflow
+              << ", pool=" << shielded_supply << ")";
+            bvc.m_verification_failed = true;
+            abortCurrentBlockTxn();
+            return false;
+          }
+          shielded_supply -= outflow;
+        } else if (inflow > 0) {
+          if (inflow > UINT64_MAX - shielded_supply) {
+            logger(ERROR, BRIGHT_RED) << "Block " << blockHash << " tx " << tx_id
+              << " would overflow the shielded pool";
+            bvc.m_verification_failed = true;
+            abortCurrentBlockTxn();
+            return false;
+          }
+          shielded_supply += inflow;
+        }
+      }
+
       ++transactionIndex.transaction;
       if (!pushTransaction(block, tx_id, transactionIndex)) {
         abortCurrentBlockTxn();
@@ -2605,6 +2730,7 @@ bool Blockchain::pushBlock(const Block& blockData, const std::vector<Transaction
 
     block.block_cumulative_size   = cumulative_block_size;
     block.already_generated_coins = already_generated_coins + emissionChange;
+    block.shielded_supply         = shielded_supply;
     block.cumulative_difficulty   = currentDifficulty + prevCumulativeDifficulty;
 
     pushBlock(block, blockHash);  // writes block-level LMDB data
@@ -2681,6 +2807,7 @@ bool Blockchain::pushBlock(BlockEntry& block, const Crypto::Hash& blockHash) {
   meta.timestamp            = block.bl.timestamp;
   meta.cumulativeDifficulty = block.cumulative_difficulty;
   meta.alreadyGeneratedCoins = block.already_generated_coins;
+  meta.shieldedSupply       = block.shielded_supply;
   meta.blockCumulativeSize  = static_cast<uint32_t>(block.block_cumulative_size);
   meta.height               = height;
   meta.txCount              = static_cast<uint16_t>(block.transactions.size());

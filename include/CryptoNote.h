@@ -66,6 +66,24 @@ struct PqOutput {
 };
 
 // ---------------------------------------------------------------------------
+// Phase 2 hidden-amount output (TRANSACTION_VERSION_2, DRAFT — not frozen).
+// The on-chain amount is 0; the value lives in a lattice commitment to ONE
+// canonical denomination (include/Denominations.h). See
+// docs/PQ-PHASE2-CONFIDENTIAL.md §"Draft wire design" and src/crypto_pq/PqCt.h.
+// ---------------------------------------------------------------------------
+// Hidden-output payload: ChaCha20-Poly1305(rho(32) || LE64(T) || denomIdx(1)).
+constexpr size_t PQ_ENC_PAYLOAD_CT_SIZE = 57;   // 41 ct + 16 tag
+// Serialized BDLOP value commitment: 5 polys x 256 coeffs x 48 bits.
+constexpr size_t PQ_CT_COMMIT_SIZE      = 7680;
+
+struct PqHiddenOutput {
+  std::vector<uint8_t> kemCt;        // PQ_KEM_CIPHERTEXT_SIZE bytes
+  std::vector<uint8_t> encPayload;   // PQ_ENC_PAYLOAD_CT_SIZE bytes
+  Crypto::Hash         spendCommit;  // SHA3-256(spend_pub || rho || valueCommitRoot)
+  std::vector<uint8_t> valueCommit;  // PQ_CT_COMMIT_SIZE bytes
+};
+
+// ---------------------------------------------------------------------------
 // Coinbase output (miner reward to a PQ address).
 // For v6+ coinbase: BaseInput + one or more CoinbaseOutput (= PqOutput with
 // the miner's kemCt/encPayload/spendCommit constructed from their PQ address).
@@ -81,7 +99,9 @@ using CoinbaseOutput = PqOutput;
 // Blockchain::checkTransactionInputs rejects any tx whose outputs aren't PqOutput.
 // ---------------------------------------------------------------------------
 typedef boost::variant<BaseInput, PqInput> TransactionInput;
-typedef boost::variant<KeyOutput, PqOutput> TransactionOutputTarget;
+// Output tags on the wire: 0x10 = PqOutput (plain), 0x11 = PqHiddenOutput
+// (v2 hidden amount). KeyOutput (0x2) is rejected by the serializer.
+typedef boost::variant<KeyOutput, PqOutput, PqHiddenOutput> TransactionOutputTarget;
 
 struct TransactionOutput {
   uint64_t amount;
@@ -103,6 +123,10 @@ struct TransactionPrefix {
   TransactionInputs inputs;
   std::vector<TransactionOutput> outputs;
   std::vector<uint8_t> extra;
+  // v2 (hidden amounts) only: the EXPLICIT public fee. With hidden outputs the
+  // fee is no longer derivable from amounts, so it is a wire field, bound into
+  // the txid (prefix) and the v2 signing digest. Not serialized for v1.
+  uint64_t fee = 0;
 };
 
 struct Transaction : public TransactionPrefix {
@@ -110,6 +134,12 @@ struct Transaction : public TransactionPrefix {
   // Analogous to CN's ring-sig vector; size enforced at compile time.
   // Empty for coinbase (BaseInput only) and TX_FREE_REG (no inputs).
   std::vector<std::array<uint8_t, PQ_SIGNATURE_SIZE>> pqSignatures;
+
+  // v2 (hidden amounts) witness section — empty for v1. Proofs are witness
+  // data: the signing digest binds the STATEMENTS (value-commitment roots in
+  // the prefix); each proof binds that digest as its Fiat-Shamir context.
+  std::vector<uint8_t> pqBalanceProof;                   // zero-opening proof
+  std::vector<std::vector<uint8_t>> pqMembershipProofs;  // one per 0x11 output
 };
 
 constexpr size_t PQ_VIEW_PUB_SIZE = 1184;  // ML-KEM-768 encapsulation key

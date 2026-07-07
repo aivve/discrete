@@ -17,6 +17,7 @@
 
 #include "crypto_pq/PqDerive.h"   // kDomain*, kReservedCtMask
 #include "crypto_pq/PqSeed.h"     // kDomainViewRoot, kDomainSpendRoot
+#include "crypto_pq/PqCt.h"       // Phase 2 draft: kDomainCt*, PQ_CT_* sizes
 #include "CryptoNote.h"           // PQ_*_SIZE
 #include "CryptoNoteConfig.h"     // TRANSACTION_VERSION_1
 #include "PqTxType.h"             // TX_COINBASE, TX_PQ, TX_FREE_REG
@@ -26,8 +27,8 @@
 using namespace CryptoPQ;
 using namespace CryptoNote;
 
-static_assert(parameters::MAX_TRANSACTION_SIZE_LIMIT == parameters::MAX_PQ_TX_SIZE,
-              "node admission tx size cap must equal TX_PQ consensus cap");
+static_assert(parameters::MAX_TRANSACTION_SIZE_LIMIT == parameters::MAX_PQ_TX_SIZE_V2,
+              "node admission tx size cap must equal the largest TX_PQ consensus cap (v2)");
 
 // ===========================================================================
 // Compile-time guards (fire immediately on any change)
@@ -103,8 +104,9 @@ TEST(PqDomains, SeedDomainStrings) {
 }
 
 TEST(PqDomains, ReservedCtMaskNotReused) {
-    // kReservedCtMask is reserved for Phase 2 and must never collide with any
-    // Phase 1 tag.  This test is belt-and-braces over the existing check in
+    // kReservedCtMask was reserved through Phase 1 and is ACTIVATED by the
+    // Phase 2 draft (PqCt: blindSeed derivation). It must never collide with
+    // any Phase 1 tag.  This test is belt-and-braces over the existing check in
     // test_pq_derive.cpp::ReservedCtMaskNamespaceUnused.
     EXPECT_STREQ(kReservedCtMask, "discrete-pq-ct-mask-v1");
     EXPECT_EQ(std::strlen(kReservedCtMask), 22u);
@@ -117,6 +119,54 @@ TEST(PqDomains, ReservedCtMaskNotReused) {
     for (const char* tag : phase1) {
         EXPECT_STRNE(tag, kReservedCtMask) << "collision with reserved tag: " << tag;
     }
+}
+
+TEST(PqDomains, Phase2DraftDomainStrings) {
+    // Phase 2 (hidden amounts) draft tags — DRAFT-normative on this branch;
+    // they join the frozen table when the v2 wire is frozen. Every tag must be
+    // pairwise-distinct and distinct from every Phase 1 / reserved tag.
+    EXPECT_STREQ(kDomainCtCommitRoot,  "discrete-pq-ct-commit-root-v1");
+    EXPECT_STREQ(kDomainCtSpendCommit, "discrete-pq-ct-spend-commit-v1");
+    EXPECT_STREQ(kDomainCtTxSign,      "discrete-pq-ct-tx-sign-v1");
+    EXPECT_STREQ(kCtCommitKeySeedTag,  "discrete-pq-ct-commit-key-seed-v1");
+    EXPECT_STREQ(Lattice::kDomainLatticeMatrix,  "discrete-pq-ct-matrix-v1");
+    EXPECT_STREQ(Lattice::kDomainFsOpening,      "discrete-pq-ct-fs-open-v1");
+    EXPECT_STREQ(Lattice::kDomainFsBalance,      "discrete-pq-ct-fs-balance-v1");
+    EXPECT_STREQ(Lattice::kDomainFsOneOutOfMany, "discrete-pq-ct-fs-ooom-v1");
+
+    const char* all[] = {
+        // Phase 1 + reserved
+        kDomainInputsHash, kDomainOutContext, kDomainAeadKey,
+        kDomainSpendCommit, kDomainNullifier, kDomainTxSign,
+        kDomainCoinbaseRho, kDomainViewRoot, kDomainSpendRoot,
+        kDomainDepositSpendRoot, kReservedShieldedSerial,
+        // Phase 2 draft
+        kReservedCtMask, kDomainCtCommitRoot, kDomainCtSpendCommit,
+        kDomainCtTxSign, kCtCommitKeySeedTag,
+        Lattice::kDomainLatticeMatrix, Lattice::kDomainFsOpening,
+        Lattice::kDomainFsBalance, Lattice::kDomainFsOneOutOfMany,
+        // Vector commit-key expansion domain (module-local constant in
+        // LatticeCommit.cpp; pinned here as a literal).
+        "discrete-pq-ct-matrix-vec-v1",
+    };
+    const size_t n = sizeof(all) / sizeof(all[0]);
+    for (size_t i = 0; i < n; ++i) {
+        for (size_t j = i + 1; j < n; ++j) {
+            EXPECT_STRNE(all[i], all[j]) << "domain tag collision: " << all[i];
+        }
+    }
+}
+
+TEST(PqDomains, Phase2DraftSizeConstants) {
+    // v2 wire blob sizes (DRAFT). The wire header and the crypto layer pin
+    // them independently; PqValidation.cpp static_asserts they agree.
+    EXPECT_EQ(CryptoNote::PQ_CT_COMMIT_SIZE,     7680u);
+    EXPECT_EQ(CryptoNote::PQ_ENC_PAYLOAD_CT_SIZE,  57u);
+    // Hidden payload = rho (32) || LE64(T) (8) || denomIdx (1) + 16-byte tag.
+    EXPECT_EQ(32u + 8u + 1u + 16u, CryptoNote::PQ_ENC_PAYLOAD_CT_SIZE);
+    EXPECT_EQ(static_cast<unsigned>(TRANSACTION_VERSION_2), 2u);
+    EXPECT_EQ(parameters::MAX_PQ_TX_SIZE_V2, 2048u * 1024u);
+    EXPECT_EQ(parameters::MAX_PQ_HIDDEN_OUTPUTS_PER_TX, 16u);
 }
 
 TEST(PqDomains, ReservedShieldedSerialNotReused) {
@@ -151,7 +201,8 @@ TEST(PqDomains, SizeConstants) {
 
 TEST(PqDomains, TransactionSizeCap) {
     EXPECT_EQ(parameters::MAX_PQ_TX_SIZE, 256u * 1024u);
-    EXPECT_EQ(parameters::MAX_TRANSACTION_SIZE_LIMIT, parameters::MAX_PQ_TX_SIZE);
+    // Node admission follows the LARGEST consensus tier (v2 hidden amounts).
+    EXPECT_EQ(parameters::MAX_TRANSACTION_SIZE_LIMIT, parameters::MAX_PQ_TX_SIZE_V2);
 }
 
 TEST(PqDomains, TransactionVersion) {

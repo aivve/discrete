@@ -1,12 +1,16 @@
 # PQ Phase 2 Confidential Amounts
 
-Status: design intent only. Discrete ships today as a PQ-from-genesis plain-amount
-chain: every non-coinbase transaction is `TX_PQ` or `TX_FREE_REG` under
+Status: DRAFT IMPLEMENTATION on branch `pq-phase2-crypto` (see §"Draft wire
+design" below). Discrete ships today as a PQ-from-genesis plain-amount chain:
+every non-coinbase transaction is `TX_PQ` or `TX_FREE_REG` under
 `TRANSACTION_VERSION_1`.
 
-This note records the preferred direction for a future confidential-amount fork.
 No wire field, parameter, proof system, or activation rule in this document is
 consensus until it is implemented, audited, and frozen in `docs/PQ-WIRE-FROZEN.md`.
+The draft implementation makes the design concrete and testable; its parameters
+remain provisional pending the gating items in
+`docs/PQ-PHASE2-CRYPTO-GROUNDWORK.md` (MSIS/MLWE estimation, QROM FS review,
+cross-validation, constant-time pass).
 
 ## Direction
 
@@ -171,3 +175,192 @@ scope until a construction is selected:
 - **Prover-cost reality anchor:** 10–22 s proving at ring ≤ 32 is what kept
   BTX's 2^15 anonymity set from ever shipping. Size the pool window and
   prover budget against measured numbers, not paper targets.
+
+---
+
+## Draft wire design (branch `pq-phase2-crypto`, 2026-07-07)
+
+DRAFT — nothing here is frozen. This section is the implementation contract for
+the hidden-amount transaction tier; it becomes normative only when copied into
+`docs/PQ-WIRE-FROZEN.md` at activation.
+
+### Model
+
+One hidden output commits to exactly ONE canonical denomination from the
+64-entry table in `include/Denominations.h` (count cemented there for this
+purpose). The plain tier already decomposes every payment into denomination
+outputs; the hidden tier keeps that decomposition and hides WHICH denomination
+each output is. Membership is proven with the log-N Groth–Kohlweiss
+one-out-of-many proof over N = 64 = 2^6 (`LatticeLogOneOutOfMany`, k = 6, no
+padding). Balance is one zero-opening proof on the homomorphic residual
+(CRT-large-Q: q > total supply, so mod-q balance implies integer balance; no
+range proof, no carries).
+
+Accepted structural leak (quantization): output COUNT still correlates with
+amount complexity, exactly as in the plain tier today. Wallet-side padding
+policy (e.g. fixed output count using 1-au denominations) is mitigation, not
+consensus.
+
+### Transaction version 2 (`TRANSACTION_VERSION_2 = 2`)
+
+- `txType` must be `TX_PQ`. Coinbase and `TX_FREE_REG` stay v1.
+- v1 stays valid forever (deposits and any amount-transparent use keep it).
+- Outputs may MIX plain `PqOutput` (0x10) and hidden `PqHiddenOutput` (0x11);
+  at least one hidden output is required (otherwise use v1). This one rule set
+  covers shield (plain in → hidden out), hidden transfer, and unshield
+  (hidden in → plain out).
+- Inputs are unchanged `PqInput`s (explicit outpoint + ML-DSA); they may
+  reference plain or hidden outputs.
+- The prefix carries an EXPLICIT `fee` field (varint, after `extra`) — with
+  hidden outputs the fee is no longer derivable, and it stays public.
+- Witness section (after `pqSignatures`, all length-prefixed with hard caps
+  enforced at parse):
+  - `pqBalanceProof` — serialized zero-opening proof on the balance residual.
+  - `pqMembershipProofs` — one serialized log-N proof per hidden output, in
+    output order (count = number of 0x11 outputs; derived, not transmitted).
+
+### `PqHiddenOutput` (variant tag 0x11)
+
+```
+LE64(amount = 0)              ||   // consensus: MUST be 0 on hidden outputs
+LE64(unlockHeight)            ||   // same per-output lock semantics as 0x10
+0x11                          ||
+kemCt (1088)                  ||   // ML-KEM-768, unchanged
+encPayload (57)               ||   // ChaCha20-Poly1305: 41 ct + 16 tag
+spendCommit (32)              ||   // binds ownership AND value commitment
+valueCommit (7680)                 // BDLOP commitment: 5 polys × 256 × 48 bits
+```
+
+- `encPayload` plaintext (41 B): `rho (32) || LE64(T) || denomIdx (1)`.
+  AEAD key = `deriveAeadKey(ss, outContext)` (unchanged); nonce 12 zero bytes;
+  AAD = `outContext (32) || valueCommitRoot (32)` — replacing the plain tier's
+  `LE64(amount)` binding, so a tampered commitment breaks decryption.
+- Commitment randomness is DERIVED, never transmitted:
+  `rSeed = SHA3-256(kDomainCtMask || ss || outContext)` (the reserved
+  `discrete-pq-ct-mask-v1` tag, activated), `r = sampleRandomness(rSeed, 0)`.
+  Sender and recipient both derive it; the recipient re-computes
+  `commitValue(DENOMINATIONS[denomIdx]; r)` and rejects on mismatch. The spender
+  re-derives it at spend time from KEM decapsulation (nothing extra persisted).
+- `valueCommitRoot = SHA3-256(kDomainCtCommitRoot || serializedCommitment)`.
+- `spendCommit = SHA3-256(kDomainCtSpendCommit || spendPub || rho || valueCommitRoot)`
+  — extends the Phase-1 idiom so ownership and value cannot drift apart; a new
+  domain tag keeps it disjoint from the 0x10 formula.
+- Nullifier: UNCHANGED (`kDomainNullifier` over `spendPub || rho || outpoint`),
+  same unified spent-key set.
+
+### Commitment key (nothing-up-my-sleeve)
+
+`ctKeySeed = SHA3-256("discrete-pq-ct-commit-key-seed-v1")`. The scalar
+`CommitKey` and the `VecCommitKey(ell = 6)` both expand from this one seed —
+their uniform parts are domain-separated (`discrete-pq-ct-matrix-v1` vs
+`discrete-pq-ct-matrix-vec-v1`).
+
+### Signing digest v2 (`kDomainCtTxSign = "discrete-pq-ct-tx-sign-v1"`)
+
+```
+SHA3-256(
+  kDomainCtTxSign || version(1) || txType(1) || LE64(unlockHeight) ||
+  LE32(#inputs)  || per input: prevTxid(32) || LE32(prevOutIndex) ||
+                               authPub(1952) || rhoReveal(32) ||
+  LE32(#outputs) || per output:
+      type(1) || LE64(amount) || LE64(unlockHeight) ||
+      LE32(len(encPayload)) || kemCt(1088) || encPayload ||
+      spendCommit(32) || [type==0x11: valueCommitRoot(32)] ||
+  LE32(extra_len) || extra || LE64(fee)
+)
+```
+
+The digest binds commitments through their roots (statements). The PROOFS are
+witness data: not signed, but each proof's Fiat–Shamir transcript binds this
+digest as context (balance: `digest`; membership for output i:
+`digest || LE32(i)`), so proofs cannot be replayed across transactions or
+outputs. A third party cannot re-prove altered statements without the openings.
+
+### Shield / transfer / unshield (one tx shape)
+
+The v2 output mix covers every direction across the transparent boundary — no
+separate transaction types:
+
+- **Shield** — plain inputs, ≥1 hidden output (optionally plain change).
+- **Hidden transfer** — hidden inputs, hidden outputs.
+- **Unshield** — hidden inputs, plain outputs. May keep a **hidden change**
+  output (partial unshield) or be fully transparent (no hidden output). The
+  recipient's plain `PqOutput` (0x10) is an ordinary output any v1 wallet can
+  spend.
+
+The only structural rule is that a v2 tx must touch the hidden tier: at least
+one hidden input **or** one hidden output. An all-plain v2 tx is rejected at
+input validation ("use version 1"). The fee is always paid from the transparent
+side, so it always leaves the hidden pool.
+
+### Shielded-supply accounting (consensus-tracked, reorg-safe)
+
+Even though amounts are hidden, the net value crossing the boundary per
+transaction is fully public by conservation:
+
+```
+Δshielded = plainIn − plainOut − fee
+```
+
+`plainIn` sums only referenced plain (0x10) input amounts (hidden refs are 0);
+`plainOut` sums all output amounts (hidden outputs carry amount 0). So a shield
+raises the pool by the value entering, an unshield lowers it by the value
+leaving (plain out + fee), and a hidden transfer lowers it only by the fee.
+
+Consensus maintains a running `shieldedSupply` as a per-block cumulative in
+`DbBlockMeta` (exactly like `alreadyGeneratedCoins`, so a reorg reverts it by
+reading the previous block's meta). Each v2 tx's Δ is applied in block order with
+a hard **pool-liability invariant**: an unshield can never draw more transparent
+value out of the pool than the pool holds (`outflow ≤ shieldedSupply`), or the
+block is rejected. This is a defense-in-depth consensus net that catches
+systemic inflation even if the per-tx balance proof's soundness is ever
+weakened: the pool integer is an independent, publicly-auditable witness that
+the hidden tier is solvent. Exposed via `getShieldedSupply()` (RPC `getinfo`
+`shielded_supply`, builtin explorer "Shielded").
+
+### Consensus rules (v2 TX_PQ), in check order
+
+1. Height gate: v2 accepted only at height ≥ `PQ_HIDDEN_AMOUNTS_MIN_HEIGHT`.
+2. Semantic (context-free): counts within `MAX_PQ_INPUTS_PER_TX` /
+   `MAX_PQ_OUTPUTS_PER_TX`, hidden outputs ≤ `MAX_PQ_HIDDEN_OUTPUTS_PER_TX`,
+   serialized size ≤ `MAX_PQ_TX_SIZE_V2`, exact blob lengths (incl. 7680-byte
+   commitment and exact proof sizes), `amount == 0` on every 0x11 and ≠ 0 on
+   every 0x10, ≥ 1 hidden output, `unlockHeight == 0` (per-tx), signature
+   count == input count. Size checks precede all proof verification (DoS).
+3. Input binding: per input, referenced output resolved from chain; plain ref →
+   Phase-1 `spendCommit` check; hidden ref → `kDomainCtSpendCommit` check with
+   the root recomputed from the STORED commitment.
+4. Intra-tx nullifier uniqueness; on-chain nullifier lookups (caller).
+5. Fee: explicit `fee ≥ pqTxFeeFloor(MINIMUM_FEE, extra size)`; plain-side sums
+   overflow-checked.
+6. ML-DSA signature per input over the v2 digest.
+7. Balance: `Σ C_in(hidden) + publicValue(Σ plain_in) − Σ C_out(hidden) −
+   publicValue(Σ plain_out + fee)` opens to zero; witness norm bound =
+   (#hidden ins + #hidden outs).
+8. Membership: per hidden output, `verifyValueInSetLog` against the 64-entry
+   table (the table is transcript-bound through the shifted statements).
+
+### New domain tags (to join the no-collision test set)
+
+| Tag | Use |
+|---|---|
+| `discrete-pq-ct-mask-v1` | rSeed (commitment randomness) from `ss ‖ outContext` (activated from reserved) |
+| `discrete-pq-ct-commit-root-v1` | `valueCommitRoot` over the serialized commitment |
+| `discrete-pq-ct-spend-commit-v1` | hidden-output `spendCommit` |
+| `discrete-pq-ct-tx-sign-v1` | v2 signing digest |
+| `discrete-pq-ct-commit-key-seed-v1` | preimage of the pinned commitment-key seed |
+| `discrete-pq-ct-matrix-v1` | scalar commit-key expansion (lattice module) |
+| `discrete-pq-ct-matrix-vec-v1` | vector commit-key expansion (lattice module) |
+| `discrete-pq-ct-fs-open-v1` | zero-opening FS transcript |
+| `discrete-pq-ct-fs-balance-v1` | balance FS transcript |
+| `discrete-pq-ct-fs-ooom-v1` | one-out-of-many FS transcript |
+
+### Sizes (current, NO knobs pulled — see groundwork doc for the knob list)
+
+Per hidden output: 1088 (kemCt) + 57 (payload) + 32 (spendCommit) + 7680
+(commitment) + ~106.6 KB (N=64 log-proof) ≈ **115 KB**. Balance proof ≈ 6–16 KB.
+A 1-in/2-out all-hidden tx ≈ **240 KB**. This is functional but heavy; the
+β-ary membership generalization (β=8, k=2), per-tx amortization of the bit
+commitments, bimodal masking, and t0 compression are the sizing work before any
+activation decision. Consensus caps meanwhile: `MAX_PQ_HIDDEN_OUTPUTS_PER_TX`
+and `MAX_PQ_TX_SIZE_V2` (see `CryptoNoteConfig.h`).

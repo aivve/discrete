@@ -23,8 +23,10 @@
 #include <ostream>
 
 #include "CryptoNoteConfig.h"
+#include "Denominations.h"
 #include "CryptoNoteCore/TransactionExtra.h"
 #include "PqTxType.h"
+#include "crypto_pq/PqCt.h"
 #include "crypto_pq/PqScan.h"
 #include "crypto_pq/PqDerive.h"
 #include "crypto_pq/PqSeed.h"
@@ -39,6 +41,12 @@ Crypto::Hash toHash(const CryptoPQ::Hash256& h) {
   return out;
 }
 
+const std::vector<uint64_t>& ctDenominations() {
+  static const std::vector<uint64_t> denoms(DENOMINATIONS.begin(),
+                                            DENOMINATIONS.end());
+  return denoms;
+}
+
 template <typename T>
 void writePod(std::ostream& os, const T& v) {
   os.write(reinterpret_cast<const char*>(&v), sizeof(T));
@@ -51,10 +59,11 @@ void readPod(std::istream& is, T& v) {
 // v2 added PqWalletOutput::unlockHeight. v3 added PqWalletOutput::depositIndex.
 // v4 appended the PqWalletTransaction history. v5 appended PqWalletOutput::spentTxid
 // (the tx that spent each output, so a dropped/rejected spend can be undone).
-// v6 appended PqWalletTransaction::paymentId. Older blobs load with the missing
+// v6 appended PqWalletTransaction::paymentId. v7 appended the v2 hidden-output
+// fields (hidden flag / denomIdx / blindSeed). Older blobs load with the missing
 // fields defaulted (history empty / depositIndex primary / spentTxid zero /
-// paymentId zero) and repopulate on the next rescan.
-constexpr uint8_t kPqStateFormatVersion = 6;
+// paymentId zero / not-hidden) and repopulate on the next rescan.
+constexpr uint8_t kPqStateFormatVersion = 7;
 
 }  // namespace
 
@@ -86,6 +95,89 @@ void WalletLedger::setDepositConfig(PqDepositScheme scheme, uint32_t depositCoun
   m_depositScheme = scheme;
   m_depositCount = depositCount;
   ensureDepositKeys(depositCount);
+}
+
+bool WalletLedger::scanHiddenOutput(const TransactionPrefix& tx, const Crypto::Hash& txid,
+                                    uint32_t height, const CryptoPQ::Hash256& inputsHash,
+                                    uint32_t outputIndex, uint64_t& credited, bool& affected) {
+  const TransactionOutput& out = tx.outputs[outputIndex];
+  const PqHiddenOutput& po = boost::get<PqHiddenOutput>(out.target);
+  if (po.kemCt.size() != PQ_KEM_CIPHERTEXT_SIZE ||
+      po.encPayload.size() != CryptoPQ::PQ_ENC_PAYLOAD_CT_SIZE ||
+      po.valueCommit.size() != CryptoPQ::PQ_CT_COMMIT_SIZE) {
+    return false;
+  }
+
+  CryptoPQ::PqCtScanOutput so;
+  so.outputIndex = outputIndex;
+  std::memcpy(so.kemCt.data(), po.kemCt.data(), so.kemCt.size());
+  so.encPayload = po.encPayload;
+  std::memcpy(so.spendCommit.data(), po.spendCommit.data, 32);
+  so.valueCommit = po.valueCommit;
+
+  const auto& denoms = ctDenominations();
+  std::optional<CryptoPQ::PqOwnedHiddenOutput> owned;
+  CryptoPQ::DsaPublicKey ownerSpendPub = m_spendPub;
+  uint32_t depositIndex = PQ_PRIMARY_DEPOSIT;
+
+  if (m_depositScheme == PqDepositScheme::SingleKeyIndex) {
+    uint32_t maxT = std::max(m_depositCount, 1u);
+    owned = CryptoPQ::scanPqHiddenOutputTWindow(m_scanKeys, inputsHash, so, denoms, maxT);
+    if (owned) {
+      depositIndex = static_cast<uint32_t>(owned->subaddrIndexT);
+    }
+  } else {
+    owned = CryptoPQ::scanPqHiddenOutput(m_scanKeys, inputsHash, so, denoms, 0);
+    if (!owned && m_depositCount > 0) {
+      ensureDepositKeys(m_depositCount);
+      auto agg = m_depositSpendPubs.empty()
+          ? std::optional<CryptoPQ::PqCtAggregateOwned>{}
+          : CryptoPQ::scanPqHiddenOutputAggregate(m_scanKeys.viewSk, m_depositSpendPubs,
+                                                  inputsHash, so, denoms);
+      if (agg) {
+        owned = agg->record;
+        depositIndex = static_cast<uint32_t>(agg->spendPubIndex);
+        ownerSpendPub = m_depositSpendPubs[agg->spendPubIndex];
+      }
+    }
+  }
+
+  if (!owned) {
+    return false;  // not ours (or tampered) — silent, by design
+  }
+
+  CryptoPQ::Hash256 ownTxid;
+  std::memcpy(ownTxid.data(), txid.data, 32);
+  Crypto::Hash nf = toHash(CryptoPQ::nullifier(ownerSpendPub, owned->rho, ownTxid, outputIndex));
+  auto existing = m_byNullifier.find(nf);
+  if (existing != m_byNullifier.end()) {
+    PqWalletOutput& o = m_outputs[existing->second];
+    if (o.height == UNCONFIRMED_HEIGHT && height != UNCONFIRMED_HEIGHT) {
+      o.height = height;
+      o.unlockHeight = out.unlockHeight;
+      affected = true;
+    }
+    return true;
+  }
+
+  PqWalletOutput rec;
+  rec.txid = txid;
+  rec.outputIndex = outputIndex;
+  rec.amount = owned->amount;
+  rec.rho = owned->rho;
+  rec.nullifier = nf;
+  rec.height = height;
+  rec.unlockHeight = out.unlockHeight;
+  rec.spent = false;
+  rec.depositIndex = depositIndex;
+  rec.hidden = true;
+  rec.denomIdx = owned->denomIdx;
+  rec.blindSeed = owned->blindSeed;
+  m_byNullifier.emplace(nf, m_outputs.size());
+  m_outputs.push_back(rec);
+  credited += rec.amount;
+  affected = true;
+  return true;
 }
 
 bool WalletLedger::processTransaction(const TransactionPrefix& tx, const Crypto::Hash& txid,
@@ -158,6 +250,17 @@ bool WalletLedger::processTransaction(const TransactionPrefix& tx, const Crypto:
   CryptoPQ::Hash256 ih = pqTransactionInputsHash(tx);
   for (uint32_t i = 0; i < tx.outputs.size(); ++i) {
     const TransactionOutput& out = tx.outputs[i];
+    // v2 hidden output (0x11): recognized by ML-KEM decaps + AEAD like a plain
+    // output, but the value comes from the decrypted denomination index and the
+    // commitment opening is stored for spend-time balance proofs.
+    if (out.target.type() == typeid(PqHiddenOutput)) {
+      if (scanHiddenOutput(tx, txid, height, ih, i, credited, affected)) {
+        // (credited/affected updated in the helper; no plain-amount fee term —
+        // hidden outputs contribute nothing to allOutputsSum, which is used only
+        // by the plain-fee heuristic.)
+      }
+      continue;
+    }
     if (out.target.type() != typeid(PqOutput)) {
       continue;
     }
@@ -422,6 +525,9 @@ std::vector<PqSpendInput> WalletLedger::spendableInputs() const {
     si.amount = o.amount;
     si.rho = o.rho;
     si.depositIndex = o.depositIndex;
+    si.hidden = o.hidden;
+    si.denomIdx = o.denomIdx;
+    si.blindSeed = o.blindSeed;
     out.push_back(si);
   }
   return out;
@@ -548,6 +654,11 @@ void WalletLedger::save(std::ostream& os) const {
     writePod(os, o.spentHeight);
     writePod(os, o.depositIndex);
     os.write(reinterpret_cast<const char*>(o.spentTxid.data), 32);  // v5
+    // v7: hidden-output fields.
+    uint8_t hidden = o.hidden ? 1 : 0;
+    writePod(os, hidden);
+    writePod(os, o.denomIdx);
+    os.write(reinterpret_cast<const char*>(o.blindSeed.data()), 32);
   }
   // v4: transaction history.
   uint64_t hcount = m_history.size();
@@ -574,10 +685,11 @@ void WalletLedger::load(std::istream& is) {
   uint8_t version = 0;
   readPod(is, version);
   // Accept v2 (no depositIndex), v3 (no history), v4 (no spentTxid), v5 (no history
-  // paymentId), and the current v6. Missing fields default (depositIndex =
-  // PQ_PRIMARY_DEPOSIT, empty history, spentTxid / paymentId = zero) and repopulate
-  // on rescan. Anything older/unknown -> start empty.
-  if (!is || (version != 2 && version != 3 && version != 4 && version != 5 && version != kPqStateFormatVersion)) {
+  // paymentId), v6 (no hidden fields), and the current v7. Missing fields default
+  // (depositIndex = PQ_PRIMARY_DEPOSIT, empty history, spentTxid / paymentId = zero,
+  // not-hidden) and repopulate on rescan. Anything older/unknown -> start empty.
+  if (!is || (version != 2 && version != 3 && version != 4 && version != 5 &&
+              version != 6 && version != kPqStateFormatVersion)) {
     m_outputs.clear();
     m_byNullifier.clear();
     m_history.clear();
@@ -610,6 +722,15 @@ void WalletLedger::load(std::istream& is) {
       is.read(reinterpret_cast<char*>(o.spentTxid.data), 32);
     } else {
       o.spentTxid = Crypto::Hash{};  // pre-v5 did not record the spending tx
+    }
+    if (version >= 7) {
+      uint8_t hidden = 0;
+      readPod(is, hidden);
+      o.hidden = hidden != 0;
+      readPod(is, o.denomIdx);
+      is.read(reinterpret_cast<char*>(o.blindSeed.data()), 32);
+    } else {
+      o.hidden = false;  // pre-v7 wallets held only plain outputs
     }
     if (!is) break;
     m_byNullifier.emplace(o.nullifier, m_outputs.size());

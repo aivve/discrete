@@ -53,6 +53,15 @@ struct PqSpendInput {
   uint64_t      amount = 0;
   CryptoPQ::Rho rho{};
   uint32_t      depositIndex = PQ_PRIMARY_DEPOSIT;
+
+  // v2 (hidden amounts): set when the referenced output is a PqHiddenOutput.
+  // `amount` then holds the decrypted denomination value and `blindSeed`
+  // re-derives the commitment opening (both from the scan record); the v2
+  // builder recomputes the on-chain commitment from them for the balance
+  // proof. Hidden inputs are rejected by the v1 builder.
+  bool              hidden = false;
+  uint8_t           denomIdx = 0;
+  CryptoPQ::Hash256 blindSeed{};
 };
 
 // Per-input spend authority: the ML-DSA (pub, secret) that authorizes one input.
@@ -114,6 +123,43 @@ Transaction buildPqTransaction(const std::vector<PqSpendInput>& inputs,
                                const std::vector<PqInputAuth>& inputAuth,
                                uint64_t unlockHeight = 0,
                                const std::vector<uint8_t>& extra = {});
+
+// --- v2 (hidden amounts, DRAFT) ----------------------------------------------
+
+// One hidden recipient output: exactly ONE canonical denomination
+// (include/Denominations.h). The wallet decomposes the payment amount into
+// denominations BEFORE building — one PqHiddenSendOutput per denomination —
+// exactly as the plain tier already decomposes amounts into outputs.
+struct PqHiddenSendOutput {
+  CryptoPQ::KemPublicKey recipientViewPub{};
+  CryptoPQ::DsaPublicKey recipientSpendPub{};
+  uint8_t                denomIdx = 0;       // index into DENOMINATIONS
+  uint64_t               subaddrIndexT = 0;
+  uint64_t               unlockHeight = 0;
+};
+
+// Build and sign a v2 TX_PQ (hidden amounts). Hidden outputs are placed FIRST
+// (indexes 0..hiddenOutputs.size()-1), plain outputs after — membership proofs
+// are ordered by output index. The EXPLICIT fee must satisfy
+//   sum(input amounts) == sum(hidden denominations) + sum(plain amounts) + fee
+// exactly (throws otherwise — the balance proof could never verify). Builds
+// the balance proof and one denomination-membership proof per hidden output,
+// bound to the v2 signing digest.
+Transaction buildPqTransactionV2(const std::vector<PqSpendInput>& inputs,
+                                 const std::vector<PqHiddenSendOutput>& hiddenOutputs,
+                                 const std::vector<PqSendOutput>& plainOutputs,
+                                 uint64_t fee,
+                                 const std::vector<PqInputAuth>& inputAuth,
+                                 const std::vector<uint8_t>& extra = {});
+
+// Single-key convenience overload (SingleKeyIndex wallets and tests).
+Transaction buildPqTransactionV2(const std::vector<PqSpendInput>& inputs,
+                                 const std::vector<PqHiddenSendOutput>& hiddenOutputs,
+                                 const std::vector<PqSendOutput>& plainOutputs,
+                                 uint64_t fee,
+                                 const CryptoPQ::DsaPublicKey& spendPub,
+                                 const CryptoPQ::DsaSecretKey& spendSk,
+                                 const std::vector<uint8_t>& extra = {});
 
 // Assemble a TX_FREE_REG (zero-fee account-number registration) given a PoW
 // solution: an empty-input/output v2 tx whose tx_extra is exactly the PQ

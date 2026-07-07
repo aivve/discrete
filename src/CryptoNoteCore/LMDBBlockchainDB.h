@@ -46,6 +46,12 @@ struct DbBlockMeta {
   uint64_t timestamp;
   uint64_t cumulativeDifficulty;
   uint64_t alreadyGeneratedCoins;
+  // Total visible (transparent) value held inside the hidden-amount (v2) pool at
+  // this height: the running sum of value shielded in minus value unshielded out
+  // minus fees paid out of the pool. A cumulative per-block value like
+  // alreadyGeneratedCoins, so a reorg reverts it by reading the previous block's
+  // meta. 0 before the first v2 transaction. See docs/PQ-PHASE2-CONFIDENTIAL.md.
+  uint64_t shieldedSupply;
   uint32_t blockCumulativeSize;
   uint32_t height;
   uint16_t txCount;
@@ -53,7 +59,7 @@ struct DbBlockMeta {
   uint8_t  minorVersion;  // was 'pad'; used for upgrade-detector voting
 };
 #pragma pack(pop)
-static_assert(sizeof(DbBlockMeta) == 100, "DbBlockMeta must be 100 bytes");
+static_assert(sizeof(DbBlockMeta) == 108, "DbBlockMeta must be 108 bytes");
 
 // ─── Exception thrown when LMDB map is full ────────────────────────────────
 class LMDBMapFullException : public std::runtime_error {

@@ -339,6 +339,9 @@ struct COMMAND_RPC_GET_INFO {
     uint64_t start_time;
     uint8_t block_major_version;
     std::string already_generated_coins;
+    // Visible value currently held in the hidden-amount (v2) pool (formatted;
+    // a large uint64 as a JSON number is unsafe for JS clients).
+    std::string shielded_supply;
     std::string contact;
     bool deep_reorg_protection;
     uint32_t max_reorg_depth;
@@ -368,6 +371,7 @@ struct COMMAND_RPC_GET_INFO {
       KV_MEMBER(start_time)
       KV_MEMBER(block_major_version)
       KV_MEMBER(already_generated_coins)
+      KV_MEMBER(shielded_supply)
       KV_MEMBER(contact)
       KV_MEMBER(deep_reorg_protection)
       KV_MEMBER(max_reorg_depth)

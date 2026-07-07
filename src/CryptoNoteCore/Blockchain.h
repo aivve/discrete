@@ -132,6 +132,13 @@ namespace CryptoNote {
     bool getBlockContainingTransaction(const Crypto::Hash& txId, Crypto::Hash& blockId,
                                         uint32_t& blockHeight);
     bool getAlreadyGeneratedCoins(const Crypto::Hash& hash, uint64_t& generatedCoins);
+    // Total visible value currently held in the hidden-amount (v2) pool: the
+    // running shield-in minus unshield-out minus fees-out. Consensus-tracked and
+    // reorg-safe (per-block cumulative in DbBlockMeta). getShieldedSupply() reads
+    // the tip; the height/hash overloads read a specific block.
+    uint64_t getShieldedSupply();
+    uint64_t getShieldedSupply(uint32_t height);
+    bool getShieldedSupplyAtBlock(const Crypto::Hash& hash, uint64_t& supply);
     bool getBlockSize(const Crypto::Hash& hash, size_t& size);
     bool getGeneratedTransactionsNumber(uint32_t height, uint64_t& generatedTransactions);
     bool getOrphanBlockIdsByHeight(uint32_t height, std::vector<Crypto::Hash>& blockHashes);
@@ -266,6 +273,8 @@ namespace CryptoNote {
       uint64_t block_cumulative_size  = 0;
       Difficulty cumulative_difficulty = 0;
       uint64_t already_generated_coins = 0;
+      // Running visible value held in the hidden-amount (v2) pool at this block.
+      uint64_t shielded_supply        = 0;
       std::vector<TransactionEntry> transactions;
 
       void serialize(ISerializer& s) {
@@ -274,6 +283,7 @@ namespace CryptoNote {
         s(block_cumulative_size, "block_cumulative_size");
         s(cumulative_difficulty, "cumulative_difficulty");
         s(already_generated_coins, "already_generated_coins");
+        s(shielded_supply, "shielded_supply");
         s(transactions, "transactions");
       }
     };
@@ -384,6 +394,14 @@ namespace CryptoNote {
     // Sum of a TX_PQ's referenced-output amounts (resolved from the chain) — the
     // input-side value for fee/reward accounting, since PQ inputs carry no amount.
     uint64_t pqReferencedInputAmount(const Transaction& tx);
+    // Visible-value delta a v2 (hidden-amount) tx applies to the shielded pool:
+    //   delta = plainIn - plainOut - fee  (>0 shield in, <0 unshield out).
+    // plainIn sums only referenced PLAIN (0x10) amounts (hidden refs are 0);
+    // plainOut sums all output amounts (hidden outputs carry amount 0). Splits
+    // the signed delta into inflow/outflow (exactly one non-zero). Returns false
+    // on uint64 overflow of the plain sums.
+    bool pqPoolDelta(const Transaction& tx, uint64_t fee,
+                     uint64_t& inflow, uint64_t& outflow);
     // TX_FREE_REG chain-context checks: refBlockHash on the main chain within
     // FREE_REG_REF_WINDOW, and first-registration-wins. No height gate (PQ from genesis).
     bool checkFreeRegInputs(const Transaction& tx, uint32_t* pmax_used_block_height);

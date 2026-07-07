@@ -105,6 +105,7 @@ public:
   virtual bool getPqTransactionFee(const CryptoNote::Transaction& tx, uint64_t& fee) override;
   virtual uint64_t getNextBlockDifficulty() override;
   virtual uint64_t getTotalGeneratedAmount() override;
+  virtual uint64_t getShieldedSupply() override;
   virtual bool check_tx_fee(const CryptoNote::Transaction& tx, const Crypto::Hash& txHash, size_t blobSize, CryptoNote::tx_verification_context& tvc, uint32_t height) override;
   virtual size_t getPoolTransactionsCount() override;
   virtual size_t getBlockchainTotalTransactions() override;

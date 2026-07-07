@@ -22,15 +22,26 @@
 
 #include "CryptoNoteConfig.h"
 #include "CryptoNoteTools.h"
+#include "Denominations.h"
 #include "PqTxType.h"
 #include "TransactionExtra.h"
 #include "../crypto/hash.h"
 
 #include "crypto/crypto.h"
+#include "crypto_pq/PqCt.h"
 #include "crypto_pq/PqDerive.h"
 #include "crypto_pq/PqDsa.h"
 
 namespace CryptoNote {
+
+// The wire header and the crypto layer pin the v2 blob sizes independently;
+// they must agree byte-for-byte.
+static_assert(PQ_CT_COMMIT_SIZE == CryptoPQ::PQ_CT_COMMIT_SIZE,
+              "value commitment wire size mismatch");
+static_assert(PQ_ENC_PAYLOAD_CT_SIZE == CryptoPQ::PQ_ENC_PAYLOAD_CT_SIZE,
+              "hidden encPayload wire size mismatch");
+// The membership statement is the 64-entry table; the log-proof runs k = 6.
+static_assert(DENOMINATION_COUNT == 64, "denomination count is cemented at 64");
 
 namespace {
 
@@ -42,6 +53,18 @@ bool pqInputFieldsValid(const PqInput& in) {
 bool pqOutputFieldsValid(const PqOutput& o) {
   return o.kemCt.size() == PQ_KEM_CIPHERTEXT_SIZE &&
          o.encPayload.size() == PQ_ENC_PAYLOAD_SIZE;
+}
+
+bool pqHiddenOutputFieldsValid(const PqHiddenOutput& o) {
+  return o.kemCt.size() == PQ_KEM_CIPHERTEXT_SIZE &&
+         o.encPayload.size() == PQ_ENC_PAYLOAD_CT_SIZE &&
+         o.valueCommit.size() == PQ_CT_COMMIT_SIZE;
+}
+
+const std::vector<uint64_t>& ctDenominations() {
+  static const std::vector<uint64_t> denoms(DENOMINATIONS.begin(),
+                                            DENOMINATIONS.end());
+  return denoms;
 }
 
 CryptoPQ::DsaPublicKey toDsaPub(const std::vector<uint8_t>& v) {
@@ -99,6 +122,45 @@ CryptoPQ::Hash256 pqSigningDigest(const Transaction& tx, uint64_t fee) {
   return CryptoPQ::txSigningDigest(u);
 }
 
+CryptoPQ::Hash256 pqSigningDigestV2(const Transaction& tx) {
+  CryptoPQ::UnsignedTxV2 u;
+  u.version = tx.version;
+  u.txType = tx.txType;
+  u.unlockHeight = tx.unlockHeight;
+  u.extra = tx.extra;
+  u.fee = tx.fee;
+  for (const auto& in : tx.inputs) {
+    const PqInput& pin = boost::get<PqInput>(in);
+    CryptoPQ::DigestInput di;
+    std::memcpy(di.prevTxid.data(), pin.prevTxid.data, 32);
+    di.prevOutIndex = pin.prevOutIndex;
+    di.authPub = toDsaPub(pin.authPub);
+    di.rhoReveal = toRho(pin.rhoReveal);
+    u.inputs.push_back(di);
+  }
+  for (const auto& out : tx.outputs) {
+    CryptoPQ::CtDigestOutput dou;
+    dou.amount = out.amount;
+    dou.unlockHeight = out.unlockHeight;
+    if (out.target.type() == typeid(PqHiddenOutput)) {
+      const PqHiddenOutput& po = boost::get<PqHiddenOutput>(out.target);
+      dou.type = 0x11;
+      std::memcpy(dou.kemCt.data(), po.kemCt.data(), dou.kemCt.size());
+      dou.encPayload = po.encPayload;
+      std::memcpy(dou.spendCommit.data(), po.spendCommit.data, 32);
+      dou.valueCommitRoot = CryptoPQ::ctValueCommitRoot(po.valueCommit);
+    } else {
+      const PqOutput& po = boost::get<PqOutput>(out.target);
+      dou.type = 0x10;
+      std::memcpy(dou.kemCt.data(), po.kemCt.data(), dou.kemCt.size());
+      dou.encPayload = po.encPayload;
+      std::memcpy(dou.spendCommit.data(), po.spendCommit.data, 32);
+    }
+    u.outputs.push_back(dou);
+  }
+  return CryptoPQ::ctTxSigningDigest(u);
+}
+
 Crypto::Hash pqNullifier(const PqInput& in) {
   if (!pqInputFieldsValid(in)) {
     return Crypto::Hash{};
@@ -116,9 +178,98 @@ Crypto::KeyImage pqInputNullifierAsKeyImage(const PqInput& in) {
   return ki;
 }
 
+namespace {
+
+// v2 (hidden amounts) shape checks. Size caps run BEFORE anything is parsed
+// or verified — a mempool flooder must not be able to trigger proof work with
+// an oversized or miscounted witness.
+bool checkPqTransactionSemanticV2(const Transaction& tx, std::string* error) {
+  if (tx.inputs.empty() || tx.outputs.empty()) {
+    return fail(error, "TX_PQ with empty inputs or outputs");
+  }
+  if (tx.inputs.size() > parameters::MAX_PQ_INPUTS_PER_TX) {
+    return fail(error, "too many PQ inputs");
+  }
+  if (tx.outputs.size() > parameters::MAX_PQ_OUTPUTS_PER_TX) {
+    return fail(error, "too many PQ outputs");
+  }
+  if (tx.unlockHeight != 0) {
+    return fail(error, "PQ tx must have unlockHeight == 0");
+  }
+  for (const auto& in : tx.inputs) {
+    if (in.type() != typeid(PqInput)) {
+      return fail(error, "TX_PQ input is not a PqInput");
+    }
+    if (!pqInputFieldsValid(boost::get<PqInput>(in))) {
+      return fail(error, "PqInput field has wrong length");
+    }
+  }
+  if (tx.pqSignatures.size() != tx.inputs.size()) {
+    return fail(error, "pqSignatures count must equal input count");
+  }
+  if (tx.extra.size() > parameters::MAX_EXTRA_SIZE_PQ) {
+    return fail(error, "tx_extra exceeds MAX_EXTRA_SIZE_PQ");
+  }
+
+  size_t hiddenCount = 0;
+  for (const auto& out : tx.outputs) {
+    if (out.target.type() == typeid(PqHiddenOutput)) {
+      if (out.amount != 0) {
+        return fail(error, "hidden output with non-zero plain amount");
+      }
+      if (!pqHiddenOutputFieldsValid(boost::get<PqHiddenOutput>(out.target))) {
+        return fail(error, "PqHiddenOutput field has wrong length");
+      }
+      ++hiddenCount;
+    } else if (out.target.type() == typeid(PqOutput)) {
+      if (out.amount == 0) {
+        return fail(error, "PQ output with zero amount");
+      }
+      if (!pqOutputFieldsValid(boost::get<PqOutput>(out.target))) {
+        return fail(error, "PqOutput field has wrong length");
+      }
+    } else {
+      return fail(error, "TX_PQ output is not a PQ output");
+    }
+  }
+  // A v2 tx with ZERO hidden outputs is a pure UNSHIELD (hidden inputs -> plain
+  // outputs). That is legitimate but cannot be judged context-free here (input
+  // hiddenness comes from chain resolution), so the "must touch the hidden tier"
+  // rule is enforced in checkPqTransactionInputsV2. This check only bounds the
+  // hidden-output count and its witness shape.
+  if (hiddenCount > parameters::MAX_PQ_HIDDEN_OUTPUTS_PER_TX) {
+    return fail(error, "too many hidden outputs");
+  }
+
+  // Witness shape (per-blob caps precede all parse/verify work).
+  if (tx.pqBalanceProof.empty() ||
+      tx.pqBalanceProof.size() > parameters::MAX_PQ_CT_BALANCE_PROOF_SIZE) {
+    return fail(error, "missing or oversized balance proof");
+  }
+  if (tx.pqMembershipProofs.size() != hiddenCount) {
+    return fail(error, "membership proof count must equal hidden output count");
+  }
+  for (const auto& proof : tx.pqMembershipProofs) {
+    if (proof.empty() ||
+        proof.size() > parameters::MAX_PQ_CT_MEMBERSHIP_PROOF_SIZE) {
+      return fail(error, "missing or oversized membership proof");
+    }
+  }
+
+  if (toBinaryArray(tx).size() > parameters::MAX_PQ_TX_SIZE_V2) {
+    return fail(error, "PQ tx exceeds MAX_PQ_TX_SIZE_V2");
+  }
+  return true;
+}
+
+}  // namespace
+
 bool checkPqTransactionSemantic(const Transaction& tx, std::string* error) {
   if (tx.txType != TX_PQ) {
     return fail(error, "not a TX_PQ subtype");
+  }
+  if (tx.version == TRANSACTION_VERSION_2) {
+    return checkPqTransactionSemanticV2(tx, error);
   }
   if (tx.inputs.empty() || tx.outputs.empty()) {
     return fail(error, "TX_PQ with empty inputs or outputs");
@@ -243,11 +394,164 @@ bool checkFreeRegTransactionSemantic(const Transaction& tx, std::string* error, 
   return true;
 }
 
+namespace {
+
+// v2 (hidden amounts): the plain balance equation is replaced by the
+// zero-opening balance proof over resolved commitments + public sums, plus a
+// denomination-membership proof per hidden output. Order: cheap bindings and
+// signatures first, the lattice proofs last.
+bool checkPqTransactionInputsV2(const Transaction& tx,
+                                const std::vector<PqResolvedInput>& resolved,
+                                uint64_t minFee,
+                                std::vector<Crypto::Hash>* outNullifiers,
+                                std::string* error) {
+  if (resolved.size() != tx.inputs.size()) {
+    return fail(error, "resolved inputs size mismatch");
+  }
+
+  std::unordered_set<Crypto::Hash> nullifiers;
+  std::vector<Crypto::Hash> computed;
+  computed.reserve(tx.inputs.size());
+
+  CryptoPQ::CtBalanceStatement st;
+  uint64_t plainInSum = 0;
+  for (size_t i = 0; i < tx.inputs.size(); ++i) {
+    if (tx.inputs[i].type() != typeid(PqInput)) {
+      return fail(error, "TX_PQ input is not a PqInput");
+    }
+    const PqInput& in = boost::get<PqInput>(tx.inputs[i]);
+    if (!pqInputFieldsValid(in)) {
+      return fail(error, "PqInput field has wrong length");
+    }
+
+    const PqResolvedInput& r = resolved[i];
+    if (!r.exists) {
+      return fail(error, "referenced output does not exist");
+    }
+    if (!r.isPqOutput) {
+      return fail(error, "referenced output is not a PQ output");
+    }
+
+    // Ownership / authorization binding. A hidden reference binds the STORED
+    // commitment's root into the spend commit, so ownership and committed
+    // value cannot be split apart by a malicious relayer or resolver.
+    if (r.isHidden) {
+      if (r.valueCommit.size() != PQ_CT_COMMIT_SIZE) {
+        return fail(error, "resolved hidden input has malformed commitment");
+      }
+      const CryptoPQ::Hash256 root = CryptoPQ::ctValueCommitRoot(r.valueCommit);
+      const Crypto::Hash sc = toHash(CryptoPQ::ctSpendCommit(
+          toDsaPub(in.authPub), toRho(in.rhoReveal), root));
+      if (sc != r.spendCommit) {
+        return fail(error, "hidden spend_commit mismatch");
+      }
+      st.hiddenInCommits.push_back(r.valueCommit);
+    } else {
+      const Crypto::Hash sc =
+          toHash(CryptoPQ::spendCommit(toDsaPub(in.authPub), toRho(in.rhoReveal)));
+      if (sc != r.spendCommit) {
+        return fail(error, "spend_commit mismatch");
+      }
+      if (plainInSum + r.amount < plainInSum) {
+        return fail(error, "input amount overflow");
+      }
+      plainInSum += r.amount;
+    }
+
+    // Intra-tx nullifier uniqueness (identical to v1 — the nullifier
+    // derivation is unchanged for hidden outputs).
+    Crypto::Hash nf = pqNullifier(in);
+    if (!nullifiers.insert(nf).second) {
+      return fail(error, "duplicate nullifier within transaction");
+    }
+    computed.push_back(nf);
+  }
+
+  uint64_t plainOutSum = 0;
+  for (const auto& out : tx.outputs) {
+    if (out.target.type() == typeid(PqHiddenOutput)) {
+      st.hiddenOutCommits.push_back(
+          boost::get<PqHiddenOutput>(out.target).valueCommit);
+    } else {
+      if (plainOutSum + out.amount < plainOutSum) {
+        return fail(error, "output amount overflow");
+      }
+      plainOutSum += out.amount;
+    }
+  }
+
+  // A v2 transaction MUST touch the hidden tier — either spend a hidden output
+  // (shield/transfer/unshield) or create one. An all-plain v2 tx is a misused
+  // v1 (and would balance-prove over an empty commitment set); reject it so the
+  // hidden path is the only reason to pay the v2 proof cost.
+  if (st.hiddenInCommits.empty() && st.hiddenOutCommits.empty()) {
+    return fail(error, "v2 transaction touches no hidden input or output (use version 1)");
+  }
+
+  // The fee is an explicit, signed wire field in v2.
+  if (minFee != 0) {
+    const uint64_t floor = parameters::pqTxFeeFloor(minFee, tx.extra.size());
+    if (tx.fee < floor) {
+      return fail(error, "fee below minimum");
+    }
+  }
+
+  st.plainInSum = plainInSum;
+  st.plainOutSum = plainOutSum;
+  st.fee = tx.fee;
+
+  // ML-DSA signature verification over the v2 digest (binds commitment roots,
+  // typed outputs, and the explicit fee).
+  const CryptoPQ::Hash256 digest = pqSigningDigestV2(tx);
+  for (size_t i = 0; i < tx.inputs.size(); ++i) {
+    const PqInput& in = boost::get<PqInput>(tx.inputs[i]);
+    CryptoPQ::DsaPublicKey pub = toDsaPub(in.authPub);
+    CryptoPQ::DsaSignature sig;
+    std::memcpy(sig.data(), tx.pqSignatures[i].data(), sig.size());
+    if (!CryptoPQ::dsa_verify(pub, digest.data(), digest.size(), sig)) {
+      return fail(error, "ML-DSA signature verification failed");
+    }
+  }
+
+  // Supply integrity: the residual over resolved input commitments, this
+  // transaction's output commitments, and the public sums opens to zero.
+  if (!CryptoPQ::verifyCtBalance(st, tx.pqBalanceProof,
+                                 CryptoPQ::ctBalanceContext(digest))) {
+    return fail(error, "balance proof verification failed");
+  }
+
+  // Each hidden output commits to a canonical denomination (bounds every
+  // committed value; with the CRT-large-q balance this replaces range proofs).
+  size_t proofIdx = 0;
+  for (uint32_t i = 0; i < tx.outputs.size(); ++i) {
+    if (tx.outputs[i].target.type() != typeid(PqHiddenOutput)) {
+      continue;
+    }
+    const PqHiddenOutput& po = boost::get<PqHiddenOutput>(tx.outputs[i].target);
+    if (!CryptoPQ::verifyCtMembership(po.valueCommit, ctDenominations(),
+                                      tx.pqMembershipProofs[proofIdx],
+                                      CryptoPQ::ctMembershipContext(digest, i))) {
+      return fail(error, "denomination membership proof verification failed");
+    }
+    ++proofIdx;
+  }
+
+  if (outNullifiers) {
+    *outNullifiers = std::move(computed);
+  }
+  return true;
+}
+
+}  // namespace
+
 bool checkPqTransactionInputs(const Transaction& tx,
                              const std::vector<PqResolvedInput>& resolved,
                              uint64_t minFee,
                              std::vector<Crypto::Hash>* outNullifiers,
                              std::string* error) {
+  if (tx.version == TRANSACTION_VERSION_2) {
+    return checkPqTransactionInputsV2(tx, resolved, minFee, outNullifiers, error);
+  }
   if (resolved.size() != tx.inputs.size()) {
     return fail(error, "resolved inputs size mismatch");
   }
@@ -272,6 +576,10 @@ bool checkPqTransactionInputs(const Transaction& tx,
     }
     if (!r.isPqOutput) {
       return fail(error, "referenced output is not a PqOutput");
+    }
+    if (r.isHidden) {
+      // A hidden (v2) output has no plain amount to balance against here.
+      return fail(error, "hidden output can only be spent by a v2 transaction");
     }
     // NOTE: coinbase PqOutputs ARE spendable in Discrete (they are the sole
     // funds source — there is no legacy chain). Coinbase maturity

@@ -69,6 +69,13 @@ uint64_t power_integral(uint64_t a, uint64_t b) {
 }
 
 bool get_tx_fee(const Transaction& tx, uint64_t & fee) {
+  // v2 (hidden amounts) carries the fee as an explicit, consensus-verified
+  // wire field — the only fee source once amounts are committed.
+  if (tx.version == TRANSACTION_VERSION_2) {
+    fee = tx.fee;
+    return true;
+  }
+
   uint64_t amount_in = 0;
   uint64_t amount_out = 0;
 
@@ -132,6 +139,20 @@ bool check_outs_valid(const TransactionPrefix& tx, std::string* error) {
       }
       if (out.amount == 0) {
         if (error) *error = "Zero amount output";
+        return false;
+      }
+      continue;
+    }
+
+    // v2 hidden-amount output: the on-chain amount MUST be zero (the value
+    // lives in the lattice commitment); only TX_PQ v2 may carry it.
+    if (out.target.type() == typeid(PqHiddenOutput)) {
+      if (tx.version != TRANSACTION_VERSION_2 || tx.txType != TX_PQ) {
+        if (error) *error = "Hidden output requires a v2 TX_PQ transaction";
+        return false;
+      }
+      if (out.amount != 0) {
+        if (error) *error = "Hidden output with non-zero plain amount";
         return false;
       }
       continue;

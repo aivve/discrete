@@ -21,13 +21,16 @@
 #include <stdexcept>
 
 #include "CryptoNoteConfig.h"
+#include "Denominations.h"
 #include "PqTxType.h"
 #include "crypto/crypto.h"
 #include "CryptoNoteCore/PqValidation.h"
 #include "CryptoNoteCore/CryptoNoteFormatUtils.h"
 #include "CryptoNoteCore/CryptoNoteTools.h"
 #include "CryptoNoteCore/TransactionExtra.h"
+#include "crypto_pq/PqCt.h"
 #include "crypto_pq/PqOutputBuilder.h"
+#include "crypto_pq/PqRandom.h"
 
 namespace CryptoNote {
 
@@ -91,6 +94,9 @@ Transaction buildPqTransaction(const std::vector<PqSpendInput>& inputs,
   uint64_t sumIn = 0;
   for (size_t i = 0; i < inputs.size(); ++i) {
     const PqSpendInput& si = inputs[i];
+    if (si.hidden) {
+      throw std::runtime_error("buildPqTransaction: hidden input requires buildPqTransactionV2");
+    }
     PqInput in;
     in.prevTxid = si.prevTxid;
     in.prevOutIndex = si.prevOutIndex;
@@ -164,6 +170,200 @@ Transaction buildPqTransaction(const std::vector<PqSpendInput>& inputs,
     a.spendSk = spendSk;
   }
   return buildPqTransaction(inputs, outputs, auth, unlockHeight, extra);
+}
+
+Transaction buildPqTransactionV2(const std::vector<PqSpendInput>& inputs,
+                                 const std::vector<PqHiddenSendOutput>& hiddenOutputs,
+                                 const std::vector<PqSendOutput>& plainOutputs,
+                                 uint64_t fee,
+                                 const std::vector<PqInputAuth>& inputAuth,
+                                 const std::vector<uint8_t>& extra) {
+  if (inputs.empty()) {
+    throw std::runtime_error("buildPqTransactionV2: no inputs");
+  }
+  // A v2 tx must touch the hidden tier. Either it creates hidden outputs
+  // (shield / transfer) or it spends at least one hidden input (unshield). A
+  // pure unshield legitimately has zero hidden outputs and all-plain outputs.
+  bool hasHiddenInput = false;
+  for (const auto& si : inputs) {
+    if (si.hidden) { hasHiddenInput = true; break; }
+  }
+  if (hiddenOutputs.empty() && !hasHiddenInput) {
+    throw std::runtime_error("buildPqTransactionV2: no hidden outputs or inputs (use buildPqTransaction)");
+  }
+  if (inputAuth.size() != inputs.size()) {
+    throw std::runtime_error("buildPqTransactionV2: input auth count mismatch");
+  }
+  if (inputs.size() > parameters::MAX_PQ_INPUTS_PER_TX) {
+    throw std::runtime_error("buildPqTransactionV2: too many inputs");
+  }
+  if (hiddenOutputs.size() > parameters::MAX_PQ_HIDDEN_OUTPUTS_PER_TX) {
+    throw std::runtime_error("buildPqTransactionV2: too many hidden outputs");
+  }
+  if (hiddenOutputs.size() + plainOutputs.size() > parameters::MAX_PQ_OUTPUTS_PER_TX) {
+    throw std::runtime_error("buildPqTransactionV2: too many outputs");
+  }
+
+  static const std::vector<uint64_t> denoms(DENOMINATIONS.begin(),
+                                            DENOMINATIONS.end());
+
+  Transaction tx;
+  tx.version = TRANSACTION_VERSION_2;
+  tx.txType = TX_PQ;
+  tx.unlockHeight = 0;
+  tx.fee = fee;
+  tx.extra = extra;
+
+  // Inputs — identical wire shape to v1 (explicit outpoint + revealed key/rho).
+  tx.inputs.reserve(inputs.size());
+  uint64_t sumIn = 0;
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    const PqSpendInput& si = inputs[i];
+    if (si.hidden) {
+      if (si.denomIdx >= DENOMINATION_COUNT || si.amount != denoms[si.denomIdx]) {
+        throw std::runtime_error("buildPqTransactionV2: hidden input amount is not its denomination");
+      }
+    }
+    PqInput in;
+    in.prevTxid = si.prevTxid;
+    in.prevOutIndex = si.prevOutIndex;
+    in.authPub.assign(inputAuth[i].spendPub.begin(), inputAuth[i].spendPub.end());
+    in.rhoReveal.assign(si.rho.begin(), si.rho.end());
+    tx.inputs.push_back(std::move(in));
+    if (sumIn + si.amount < sumIn) {
+      throw std::runtime_error("buildPqTransactionV2: input amount overflow");
+    }
+    sumIn += si.amount;
+  }
+
+  CryptoPQ::Hash256 ih = pqTransactionInputsHash(tx);
+
+  // Outputs: hidden first (membership proofs are ordered by output index),
+  // plain after. out_context uses the final index within tx.outputs.
+  uint64_t sumOut = 0;
+  std::vector<CryptoPQ::PqBuiltHiddenOutput> builtHidden;
+  builtHidden.reserve(hiddenOutputs.size());
+  tx.outputs.reserve(hiddenOutputs.size() + plainOutputs.size());
+  for (size_t i = 0; i < hiddenOutputs.size(); ++i) {
+    const PqHiddenSendOutput& so = hiddenOutputs[i];
+    if (so.denomIdx >= DENOMINATION_COUNT) {
+      throw std::runtime_error("buildPqTransactionV2: invalid denomination index");
+    }
+    builtHidden.push_back(CryptoPQ::buildPqHiddenOutput(
+        so.recipientViewPub, so.recipientSpendPub, ih, static_cast<uint32_t>(i),
+        so.denomIdx, denoms[so.denomIdx], so.subaddrIndexT));
+    const CryptoPQ::PqBuiltHiddenOutput& built = builtHidden.back();
+
+    PqHiddenOutput po;
+    po.kemCt.assign(built.kemCt.begin(), built.kemCt.end());
+    po.encPayload = built.encPayload;
+    std::memcpy(po.spendCommit.data, built.spendCommit.data(), 32);
+    po.valueCommit = built.valueCommit;
+
+    TransactionOutput out;
+    out.amount = 0;  // consensus: hidden outputs carry no plain amount
+    out.unlockHeight = so.unlockHeight;
+    out.target = std::move(po);
+    tx.outputs.push_back(std::move(out));
+    sumOut += denoms[so.denomIdx];  // <= 64 * 1e7, cannot overflow
+  }
+  for (size_t i = 0; i < plainOutputs.size(); ++i) {
+    const PqSendOutput& so = plainOutputs[i];
+    const uint32_t outIndex = static_cast<uint32_t>(hiddenOutputs.size() + i);
+    CryptoPQ::PqBuiltOutput built = CryptoPQ::buildPqOutput(
+        so.recipientViewPub, so.recipientSpendPub, ih, outIndex, so.amount,
+        so.subaddrIndexT);
+
+    PqOutput po;
+    po.kemCt.assign(built.kemCt.begin(), built.kemCt.end());
+    po.encPayload = built.encPayload;
+    std::memcpy(po.spendCommit.data, built.spendCommit.data(), 32);
+
+    TransactionOutput out;
+    out.amount = so.amount;
+    out.unlockHeight = so.unlockHeight;
+    out.target = std::move(po);
+    tx.outputs.push_back(std::move(out));
+
+    if (sumOut + so.amount < sumOut) {
+      throw std::runtime_error("buildPqTransactionV2: output amount overflow");
+    }
+    sumOut += so.amount;
+  }
+
+  // The explicit fee must balance EXACTLY (the proof enforces equality).
+  if (sumOut + fee < sumOut || sumIn != sumOut + fee) {
+    throw std::runtime_error("buildPqTransactionV2: inputs != outputs + fee");
+  }
+
+  // Sign every input over the v2 digest (binds commitment roots + fee).
+  const CryptoPQ::Hash256 digest = pqSigningDigestV2(tx);
+  tx.pqSignatures.resize(tx.inputs.size());
+  for (size_t i = 0; i < tx.inputs.size(); ++i)
+    tx.pqSignatures[i] = CryptoPQ::dsa_sign(inputAuth[i].spendSk, digest.data(), digest.size());
+
+  // Balance proof: hidden-input commitments recomputed from the scan record's
+  // opening (identical to the on-chain bytes by derivation), hidden-output
+  // commitments as built, plain values as public terms.
+  CryptoPQ::CtBalanceStatement st;
+  std::vector<CryptoPQ::Lattice::Randomness> rIns, rOuts;
+  for (const auto& si : inputs) {
+    if (!si.hidden) {
+      st.plainInSum += si.amount;
+      continue;
+    }
+    const CryptoPQ::Lattice::Randomness r = CryptoPQ::ctRandomness(si.blindSeed);
+    st.hiddenInCommits.push_back(CryptoPQ::serializeCtCommitment(
+        CryptoPQ::Lattice::commitValue(CryptoPQ::ctCommitKey(), si.amount, r)));
+    rIns.push_back(r);
+  }
+  for (const auto& built : builtHidden) {
+    st.hiddenOutCommits.push_back(built.valueCommit);
+    rOuts.push_back(CryptoPQ::ctRandomness(built.blindSeed));
+  }
+  for (const auto& so : plainOutputs) {
+    st.plainOutSum += so.amount;
+  }
+  st.fee = fee;
+
+  std::array<uint8_t, 32> rngSeed;
+  CryptoPQ::secure_random_bytes(rngSeed.data(), rngSeed.size());
+  tx.pqBalanceProof = CryptoPQ::proveCtBalance(
+      st, rIns, rOuts, CryptoPQ::ctBalanceContext(digest), rngSeed);
+  if (tx.pqBalanceProof.empty()) {
+    throw std::runtime_error("buildPqTransactionV2: balance proof construction failed");
+  }
+
+  // One denomination-membership proof per hidden output, bound to its index.
+  tx.pqMembershipProofs.reserve(builtHidden.size());
+  for (size_t i = 0; i < builtHidden.size(); ++i) {
+    CryptoPQ::secure_random_bytes(rngSeed.data(), rngSeed.size());
+    std::vector<uint8_t> proof = CryptoPQ::proveCtMembership(
+        builtHidden[i].valueCommit, denoms, hiddenOutputs[i].denomIdx,
+        rOuts[i], CryptoPQ::ctMembershipContext(digest, static_cast<uint32_t>(i)),
+        rngSeed);
+    if (proof.empty()) {
+      throw std::runtime_error("buildPqTransactionV2: membership proof construction failed");
+    }
+    tx.pqMembershipProofs.push_back(std::move(proof));
+  }
+
+  return tx;
+}
+
+Transaction buildPqTransactionV2(const std::vector<PqSpendInput>& inputs,
+                                 const std::vector<PqHiddenSendOutput>& hiddenOutputs,
+                                 const std::vector<PqSendOutput>& plainOutputs,
+                                 uint64_t fee,
+                                 const CryptoPQ::DsaPublicKey& spendPub,
+                                 const CryptoPQ::DsaSecretKey& spendSk,
+                                 const std::vector<uint8_t>& extra) {
+  std::vector<PqInputAuth> auth(inputs.size());
+  for (auto& a : auth) {
+    a.spendPub = spendPub;
+    a.spendSk = spendSk;
+  }
+  return buildPqTransactionV2(inputs, hiddenOutputs, plainOutputs, fee, auth, extra);
 }
 
 Transaction buildFreeRegTransaction(const CryptoPQ::KemPublicKey& viewPub,

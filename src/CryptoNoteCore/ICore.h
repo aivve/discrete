@@ -121,6 +121,8 @@ public:
   virtual bool getPqTransactionFee(const Transaction& tx, uint64_t& fee) = 0;
   virtual uint64_t getNextBlockDifficulty() = 0;
   virtual uint64_t getTotalGeneratedAmount() = 0;
+  // Total visible value currently held in the hidden-amount (v2) pool.
+  virtual uint64_t getShieldedSupply() = 0;
   virtual bool check_tx_fee(const Transaction& tx, const Crypto::Hash& txHash, size_t blobSize, tx_verification_context& tvc, uint32_t height) = 0;
   virtual size_t getPoolTransactionsCount() = 0;
   virtual size_t getBlockchainTotalTransactions() = 0;

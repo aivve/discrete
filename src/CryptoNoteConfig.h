@@ -117,6 +117,22 @@ const uint64_t MAX_PQ_INPUTS_PER_TX                          = 32;
 const uint64_t MAX_PQ_OUTPUTS_PER_TX                         = 64;
 const uint64_t MAX_PQ_TX_SIZE                                = 256 * 1024;
 
+// Phase 2 hidden-amount (v2) transaction limits — DRAFT, not frozen. A hidden
+// output carries a 7680 B lattice commitment plus a ~107 KB denomination-
+// membership proof (N=64 log-proof, no size knobs pulled yet), so v2 caps are
+// separate from the v1 caps above. Input caps are shared (inputs are
+// unchanged). The per-proof caps bound witness allocation BEFORE any parse or
+// verify runs (DoS); exact well-formedness is enforced by the canonical proof
+// parsers. Sizing work (β-ary membership, per-tx amortization) precedes any
+// activation decision — see docs/PQ-PHASE2-CONFIDENTIAL.md.
+const uint64_t MAX_PQ_HIDDEN_OUTPUTS_PER_TX                  = 16;
+const uint64_t MAX_PQ_TX_SIZE_V2                             = 2048 * 1024;
+const uint64_t MAX_PQ_CT_MEMBERSHIP_PROOF_SIZE               = 192 * 1024;
+const uint64_t MAX_PQ_CT_BALANCE_PROOF_SIZE                  = 64 * 1024;
+// v2 acceptance height gate. 0 = active from genesis (branch/testnet value);
+// set an explicit activation height before this ever merges toward mainnet.
+const uint32_t PQ_HIDDEN_AMOUNTS_MIN_HEIGHT                  = 0;
+
 // Free-fee account registration (spec §11).
 //
 // TX_FREE_REG carries no fee, so its ONLY anti-spam cost is a memory-hard
@@ -151,8 +167,9 @@ const uint64_t FREE_REG_POW_TARGET                          = UINT64_C(0x00007FF
 const uint64_t FREE_REG_POOL_LIMIT                          = FREE_REG_PER_BLOCK * 20;
 
 // Discrete is PQ-only from genesis: the node admission cap must match the
-// consensus TX_PQ cap that wallets fit against.
-const uint64_t MAX_TRANSACTION_SIZE_LIMIT                    = MAX_PQ_TX_SIZE;
+// largest consensus TX_PQ cap that wallets fit against (v2 hidden-amount
+// transactions are the larger tier).
+const uint64_t MAX_TRANSACTION_SIZE_LIMIT                    = MAX_PQ_TX_SIZE_V2;
 
 const size_t   DANDELION_EPOCH                               = 600;
 const size_t   DANDELION_STEMS                               = 2;
@@ -279,8 +296,11 @@ constexpr const char* const DNS_CHECKPOINT_SIGNERS[]         = {
 constexpr size_t DNS_CHECKPOINT_SIGNERS_COUNT                =
   (sizeof(DNS_CHECKPOINT_SIGNERS) / sizeof(DNS_CHECKPOINT_SIGNERS[0])) - 1;
 
-// Transaction versions. v1 = PQ. v2+ reserved for future upgrades.
+// Transaction versions. v1 = PQ plain amounts. v2 = PQ hidden amounts
+// (Phase 2, DRAFT — wire not frozen; docs/PQ-PHASE2-CONFIDENTIAL.md).
+// v3+ reserved for future upgrades.
 const uint8_t  TRANSACTION_VERSION_1                         =  1;
+const uint8_t  TRANSACTION_VERSION_2                         =  2;
 const uint8_t  CURRENT_TRANSACTION_VERSION                   =  TRANSACTION_VERSION_1;
 
 // Block major versions — all kept as natural values for future hard-fork use.

@@ -26,11 +26,13 @@
 #include "TestGenerator/TestGenerator.h"
 
 #include "PqTxType.h"
+#include "Denominations.h"
 #include "CryptoNoteCore/TransactionExtra.h"
 #include "CryptoNoteCore/CryptoNoteFormatUtils.h"
 #include "Wallet/PqWallet.h"
 #include "Wallet/PqTransactionBuilder.h"
 #include "Wallet/WalletLedger.h"
+#include "crypto_pq/PqCt.h"
 #include "crypto_pq/PqOutputBuilder.h"
 #include "crypto_pq/PqScan.h"
 #include "crypto_pq/PqSeed.h"
@@ -858,6 +860,210 @@ bool runMinerBinding() {
 
 }  // namespace
 
+// Shielded-supply accounting through the LIVE Core block-connect path:
+//   mine a matured coinbase -> SHIELD 1000 au into the hidden pool (v2 tx) and
+//   confirm getShieldedSupply() rose by exactly the shielded value -> UNSHIELD
+//   it back to a plain output and confirm the pool returns to zero. Exercises
+//   both the inflow and outflow branches of Blockchain's pqPoolDelta accounting
+//   and its persistence in DbBlockMeta.
+bool runShieldedSupply() {
+  using namespace CryptoNote;
+  Logging::ConsoleLogger logger(Logging::ERROR);
+  const Currency currency = CurrencyBuilder(logger)
+      .testnet(true)
+      .upgradeHeightV2(1).upgradeHeightV3(1).upgradeHeightV4(1)
+      .upgradeHeightV5(11).upgradeHeightV6(12)
+      .currency();
+
+  std::filesystem::path dataDir("pq_shielded_supply_test_data");
+  std::error_code ec;
+  std::filesystem::remove_all(dataDir, ec);
+  std::filesystem::create_directories(dataDir, ec);
+
+  System::Dispatcher dispatcher;
+  Core core(currency, nullptr, logger, dispatcher, 0, false);
+  CoreConfig coreConfig; coreConfig.configFolder = dataDir.string();
+  MinerConfig minerConfig;
+  if (!expect(core.init(coreConfig, minerConfig, false), "shielded: core.init")) return false;
+
+  test_generator gen(currency);
+  gen.setBlockchain(&core.get_blockchain_storage());
+  AccountBase miner; miner.generate();
+
+  Crypto::Hash genesisHash = core.getBlockIdByHeight(0);
+  Block genesis;
+  if (!expect(core.getBlockByHash(genesisHash, genesis), "shielded: load genesis")) { core.deinit(); return false; }
+  std::vector<size_t> emptySizes;
+  gen.addBlock(genesis, 0, 0, emptySizes, 0);
+
+  uint64_t ts = static_cast<uint64_t>(std::time(nullptr)) - 24 * 60 * 60;
+  const uint64_t step = currency.difficultyTarget() * 10;
+  for (int i = 0; i < 13; ++i) {
+    if (!expect(mineBlock(core, currency, gen, miner, ts), "shielded: mine " + std::to_string(i + 1))) {
+      core.deinit(); std::filesystem::remove_all(dataDir, ec); return false;
+    }
+    ts += step;
+  }
+
+  bool ok = true;
+  Blockchain& bc = core.get_blockchain_storage();
+  ok &= expect(bc.getShieldedSupply() == 0, "shielded: pool starts empty");
+
+  // Matured block-1 coinbase, scanned with the miner's PQ keys.
+  Block blk1;
+  ok &= expect(core.getBlockByHash(core.getBlockIdByHeight(1), blk1), "shielded: load block 1");
+  const Transaction& cb = blk1.baseTransaction;
+  Crypto::Hash cbHash = getObjectHash(cb);
+  if (!ok || cb.outputs[0].target.type() != typeid(PqOutput)) { core.deinit(); std::filesystem::remove_all(dataDir, ec); return false; }
+  uint64_t inAmount = cb.outputs[0].amount;
+  const PqOutput& cbOut = boost::get<PqOutput>(cb.outputs[0].target);
+  CryptoPQ::PqScanKeys scan{miner.pqViewSk(), miner.pqSpendPk()};
+  CryptoPQ::PqScanOutput so;
+  so.outputIndex = 0; so.amount = inAmount;
+  std::memcpy(so.kemCt.data(), cbOut.kemCt.data(), so.kemCt.size());
+  so.encPayload = cbOut.encPayload;
+  std::memcpy(so.spendCommit.data(), cbOut.spendCommit.data, 32);
+  auto owned = CryptoPQ::scanPqOutput(scan, pqTransactionInputsHash(cb), so);
+  if (!expect(static_cast<bool>(owned), "shielded: miner scans coinbase")) { core.deinit(); std::filesystem::remove_all(dataDir, ec); return false; }
+
+  // SHIELD: coinbase (plain) -> hidden 1000 au to `recip` + plain change to
+  // `change`, fee 100. Pool delta = +1000 (the value entering the hidden tier).
+  const uint8_t kDenom1000 = 27;  // DENOMINATIONS[27] == 1000 au
+  ok &= expect(DENOMINATIONS[kDenom1000] == 1000u, "shielded: denom index 27 is 1000 au");
+  const uint64_t shieldFee = 100;
+  const uint64_t shieldAmt = 1000;
+  PqWalletKeys recip = pqKeysFromPattern(9, 2);
+  PqWalletKeys change = pqKeysFromPattern(3, 3);
+
+  std::vector<PqSpendInput> shieldIns(1);
+  shieldIns[0].prevTxid = cbHash;
+  shieldIns[0].prevOutIndex = 0;
+  shieldIns[0].amount = inAmount;
+  shieldIns[0].rho = owned->rho;  // plain input (hidden defaults to false)
+
+  PqHiddenSendOutput hOut{recip.viewPub, recip.spendPub, kDenom1000, 0, 0};
+  PqSendOutput plainChange{change.viewPub, change.spendPub, inAmount - shieldAmt - shieldFee};
+  Transaction shield = buildPqTransactionV2(shieldIns, {hOut}, {plainChange},
+                                            shieldFee, miner.pqSpendPk(), miner.pqSpendSk());
+  Crypto::Hash shieldHash = getObjectHash(shield);
+  {
+    BinaryArray sb = toBinaryArray(shield);
+    tx_verification_context stvc{};
+    core.handleIncomingTransaction(shield, shieldHash, sb.size(), stvc, false,
+                                   core.getCurrentBlockchainHeight());
+    ok &= expect(stvc.m_added_to_pool && !stvc.m_verification_failed,
+                 "shielded: SHIELD tx accepted to mempool");
+  }
+  gen.setTxFee(shieldHash, shieldFee);
+  ok &= expect(mineBlockWithTxs(core, currency, gen, miner, ts, {shield}),
+               "shielded: SHIELD tx mined into a block");
+  ts += step;
+  ok &= expect(bc.getShieldedSupply() == shieldAmt,
+               "shielded: pool rose by the shielded value (1000 au)");
+  if (!ok) { core.deinit(); std::filesystem::remove_all(dataDir, ec); return false; }
+
+  // Recover the hidden output's opening by scanning it as `recip`.
+  CryptoPQ::PqScanKeys recipScan{recip.viewSk, recip.spendPub};
+  const PqHiddenOutput& hoWire = boost::get<PqHiddenOutput>(shield.outputs[0].target);
+  CryptoPQ::PqCtScanOutput cso;
+  cso.outputIndex = 0;
+  std::memcpy(cso.kemCt.data(), hoWire.kemCt.data(), cso.kemCt.size());
+  cso.encPayload = hoWire.encPayload;
+  std::memcpy(cso.spendCommit.data(), hoWire.spendCommit.data, 32);
+  cso.valueCommit = hoWire.valueCommit;
+  std::vector<uint64_t> denoms(DENOMINATIONS.begin(), DENOMINATIONS.end());
+  auto ownedH = CryptoPQ::scanPqHiddenOutput(recipScan, pqTransactionInputsHash(shield), cso, denoms);
+  if (!expect(static_cast<bool>(ownedH) && ownedH->amount == shieldAmt,
+              "shielded: recip scans the hidden output (1000 au)")) {
+    core.deinit(); std::filesystem::remove_all(dataDir, ec); return false;
+  }
+
+  // PARTIAL UNSHIELD with HIDDEN CHANGE: hidden 1000 au -> plain 500 au to `out`
+  // + hidden 400 au change back to `recip2` + fee 100. Only the value that leaves
+  // the tier (500 plain) plus the fee (100) exits the pool; the 400 hidden change
+  // stays. Pool delta = plainIn(0) - plainOut(500) - fee(100) = -600, so the pool
+  // drops 1000 -> 400.
+  const uint8_t kDenom400 = 21;  // DENOMINATIONS[21] == 400 au
+  ok &= expect(DENOMINATIONS[kDenom400] == 400u, "shielded: denom index 21 is 400 au");
+  PqWalletKeys out = pqKeysFromPattern(5, 6);
+  PqWalletKeys recip2 = pqKeysFromPattern(4, 7);
+
+  std::vector<PqSpendInput> unshieldIns(1);
+  unshieldIns[0].prevTxid = shieldHash;
+  unshieldIns[0].prevOutIndex = 0;
+  unshieldIns[0].amount = shieldAmt;
+  unshieldIns[0].rho = ownedH->rho;
+  unshieldIns[0].hidden = true;
+  unshieldIns[0].denomIdx = kDenom1000;
+  unshieldIns[0].blindSeed = ownedH->blindSeed;
+
+  PqHiddenSendOutput hChange{recip2.viewPub, recip2.spendPub, kDenom400, 0, 0};  // 400
+  PqSendOutput plainOut{out.viewPub, out.spendPub, 500};
+  Transaction unshield = buildPqTransactionV2(unshieldIns, {hChange}, {plainOut},
+                                              /*fee=*/100, recip.spendPub, recip.spendSk);
+  Crypto::Hash unshieldHash = getObjectHash(unshield);
+  {
+    BinaryArray ub = toBinaryArray(unshield);
+    tx_verification_context utvc{};
+    core.handleIncomingTransaction(unshield, unshieldHash, ub.size(), utvc, false,
+                                   core.getCurrentBlockchainHeight());
+    ok &= expect(utvc.m_added_to_pool && !utvc.m_verification_failed,
+                 "shielded: UNSHIELD (with hidden change) accepted to mempool");
+  }
+  gen.setTxFee(unshieldHash, 100);
+  ok &= expect(mineBlockWithTxs(core, currency, gen, miner, ts, {unshield}),
+               "shielded: UNSHIELD tx mined into a block");
+  ts += step;
+  ok &= expect(bc.getShieldedSupply() == 400,
+               "shielded: pool dropped to the hidden change (400 au), not zero");
+  if (!ok) { core.deinit(); std::filesystem::remove_all(dataDir, ec); return false; }
+
+  // FULL UNSHIELD of the 400 hidden change -> plain 300 + fee 100. Pool -> 0.
+  CryptoPQ::PqScanKeys recip2Scan{recip2.viewSk, recip2.spendPub};
+  const PqHiddenOutput& chWire = boost::get<PqHiddenOutput>(unshield.outputs[0].target);
+  CryptoPQ::PqCtScanOutput cso2;
+  cso2.outputIndex = 0;
+  std::memcpy(cso2.kemCt.data(), chWire.kemCt.data(), cso2.kemCt.size());
+  cso2.encPayload = chWire.encPayload;
+  std::memcpy(cso2.spendCommit.data(), chWire.spendCommit.data, 32);
+  cso2.valueCommit = chWire.valueCommit;
+  auto ownedCh = CryptoPQ::scanPqHiddenOutput(recip2Scan, pqTransactionInputsHash(unshield), cso2, denoms);
+  if (!expect(static_cast<bool>(ownedCh) && ownedCh->amount == 400u,
+              "shielded: recip2 scans the 400-au hidden change")) {
+    core.deinit(); std::filesystem::remove_all(dataDir, ec); return false;
+  }
+
+  std::vector<PqSpendInput> finalIns(1);
+  finalIns[0].prevTxid = unshieldHash;
+  finalIns[0].prevOutIndex = 0;
+  finalIns[0].amount = 400;
+  finalIns[0].rho = ownedCh->rho;
+  finalIns[0].hidden = true;
+  finalIns[0].denomIdx = kDenom400;
+  finalIns[0].blindSeed = ownedCh->blindSeed;
+  PqSendOutput finalOut{out.viewPub, out.spendPub, 300};
+  Transaction finalTx = buildPqTransactionV2(finalIns, /*hidden=*/{}, {finalOut},
+                                             /*fee=*/100, recip2.spendPub, recip2.spendSk);
+  Crypto::Hash finalHash = getObjectHash(finalTx);
+  {
+    BinaryArray fb = toBinaryArray(finalTx);
+    tx_verification_context ftvc{};
+    core.handleIncomingTransaction(finalTx, finalHash, fb.size(), ftvc, false,
+                                   core.getCurrentBlockchainHeight());
+    ok &= expect(ftvc.m_added_to_pool && !ftvc.m_verification_failed,
+                 "shielded: full-unshield of the change accepted to mempool");
+  }
+  gen.setTxFee(finalHash, 100);
+  ok &= expect(mineBlockWithTxs(core, currency, gen, miner, ts, {finalTx}),
+               "shielded: full-unshield mined into a block");
+  ok &= expect(bc.getShieldedSupply() == 0,
+               "shielded: pool returned to zero after the change is unshielded");
+
+  core.deinit();
+  std::filesystem::remove_all(dataDir, ec);
+  return ok;
+}
+
 int main() {
   if (!runCoroutineStack()) {
     std::cerr << "[FAIL] PQ dispatcher-coroutine stack test" << std::endl;
@@ -881,6 +1087,10 @@ int main() {
   }
   if (!runMinerBinding()) {
     std::cerr << "[FAIL] PQ miner identity-binding test" << std::endl;
+    return 1;
+  }
+  if (!runShieldedSupply()) {
+    std::cerr << "[FAIL] PQ shielded-supply accounting test" << std::endl;
     return 1;
   }
   std::cout << "[PASS] PQ chain integration test" << std::endl;
