@@ -87,6 +87,10 @@ Commitment commitValue(const CommitKey& key, uint64_t v, const Randomness& r);
 // for the denomination-membership statement.
 Commitment publicValueCommitment(uint64_t v);
 
+// Same, for an arbitrary public message poly: C = (0, m). The Phase 3 shielded
+// spend shifts every pool leaf by the revealed serial poly with it.
+Commitment publicPolyCommitment(const Poly& m);
+
 // Exact-opening check: C == commit(m; r) and ||r||∞ ≤ normBound. This is the
 // non-interactive opening a recipient checks on its own output; the ZK proofs
 // in LatticeZk verify *relaxed* openings instead.

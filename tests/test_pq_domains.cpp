@@ -18,6 +18,7 @@
 #include "crypto_pq/PqDerive.h"   // kDomain*, kReservedCtMask
 #include "crypto_pq/PqSeed.h"     // kDomainViewRoot, kDomainSpendRoot
 #include "crypto_pq/PqCt.h"       // Phase 2 draft: kDomainCt*, PQ_CT_* sizes
+#include "crypto_pq/PqShield.h"   // Phase 3 draft: kDomainShield*, PQ_SHIELD_*
 #include "CryptoNote.h"           // PQ_*_SIZE
 #include "CryptoNoteConfig.h"     // TRANSACTION_VERSION_1
 #include "PqTxType.h"             // TX_COINBASE, TX_PQ, TX_FREE_REG
@@ -168,6 +169,57 @@ TEST(PqDomains, Phase2DraftSizeConstants) {
     EXPECT_EQ(static_cast<unsigned>(TRANSACTION_VERSION_2), 2u);
     EXPECT_EQ(parameters::MAX_PQ_TX_SIZE_V2, 2048u * 1024u);
     EXPECT_EQ(parameters::MAX_PQ_HIDDEN_OUTPUTS_PER_TX, 16u);
+}
+
+TEST(PqDomains, Phase3DraftDomainStrings) {
+    // Phase 3 (shielded coins / untraceable spends) draft tags — DRAFT-normative
+    // on this branch. The pair-proof Fiat-Shamir domains are module-local
+    // constants in LatticeLogOneOutOfMany.cpp; pinned here as literals, same as
+    // the vec-key expansion domain below.
+    EXPECT_STREQ(kDomainShieldSerialSecret, "discrete-pq-shield-serial-secret-v1");
+    EXPECT_STREQ(kDomainShieldLeafMask,     "discrete-pq-shield-leaf-mask-v1");
+    EXPECT_STREQ(kDomainShieldCommitRoot,   "discrete-pq-shield-commit-root-v1");
+
+    const char* all[] = {
+        // Phase 1 + reserved
+        kDomainInputsHash, kDomainOutContext, kDomainAeadKey,
+        kDomainSpendCommit, kDomainNullifier, kDomainTxSign,
+        kDomainCoinbaseRho, kDomainViewRoot, kDomainSpendRoot,
+        kDomainDepositSpendRoot, kReservedShieldedSerial,
+        // Phase 2 draft
+        kReservedCtMask, kDomainCtCommitRoot, kDomainCtSpendCommit,
+        kDomainCtTxSign, kCtCommitKeySeedTag,
+        Lattice::kDomainLatticeMatrix, Lattice::kDomainFsOpening,
+        Lattice::kDomainFsBalance, Lattice::kDomainFsOneOutOfMany,
+        "discrete-pq-ct-matrix-vec-v1",
+        "discrete-pq-ct-fs-gk-v1",
+        "discrete-pq-ct-fs-gk-agg-v1",
+        // Phase 3 draft
+        kDomainShieldSerialSecret, kDomainShieldLeafMask, kDomainShieldCommitRoot,
+        "discrete-pq-ct-fs-gk2-v1",
+        "discrete-pq-ct-fs-gk2-agg1-v1",
+        "discrete-pq-ct-fs-gk2-agg2-v1",
+    };
+    const size_t n = sizeof(all) / sizeof(all[0]);
+    for (size_t i = 0; i < n; ++i) {
+        for (size_t j = i + 1; j < n; ++j) {
+            EXPECT_STRNE(all[i], all[j]) << "domain tag collision: " << all[i];
+        }
+    }
+}
+
+TEST(PqDomains, Phase3DraftParameters) {
+    // Launch window bound and the two spend-proof witness bounds (statement
+    // parameters — a change re-shapes every serialized spend proof).
+    EXPECT_EQ(PQ_SHIELD_MAX_WINDOW, 64u);
+    EXPECT_EQ(PQ_SHIELD_LEAF_WITNESS_BOUND, 1u);
+    EXPECT_EQ(PQ_SHIELD_VALUE_WITNESS_BOUND, 2u);
+    // The k = 6 / witness-bound-2 aggregate leg must stay inside the mask
+    // envelope maskGamma < q/4 — the constraint that pins the window at 64.
+    const auto agg = Lattice::gkAggregateBounds(6, PQ_SHIELD_VALUE_WITNESS_BOUND);
+    EXPECT_LT(agg.maskGamma, Lattice::kQ / 4);
+    const auto agg7 = Lattice::gkAggregateBounds(7, PQ_SHIELD_LEAF_WITNESS_BOUND);
+    EXPECT_GE(agg7.maskGamma, Lattice::kQ / 4);  // k = 7 is out for ANY bound
 }
 
 TEST(PqDomains, ReservedShieldedSerialNotReused) {

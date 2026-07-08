@@ -30,6 +30,12 @@ namespace {
 
 constexpr char kDomainFsGk[]          = "discrete-pq-ct-fs-gk-v1";
 constexpr char kDomainFsGkAggregate[] = "discrete-pq-ct-fs-gk-agg-v1";
+// Pair variant (Phase 3 shielded spend): its own transcript domain plus one
+// domain per aggregate leg, so no pair transcript can collide with a Phase 2
+// single-set transcript and no leg can be replayed as the other.
+constexpr char kDomainFsGkPair[]      = "discrete-pq-ct-fs-gk2-v1";
+constexpr char kDomainFsGkPairAgg1[]  = "discrete-pq-ct-fs-gk2-agg1-v1";
+constexpr char kDomainFsGkPairAgg2[]  = "discrete-pq-ct-fs-gk2-agg2-v1";
 
 // Masked bits carry signal ‖x·δ‖∞ ≤ 1 (δ is a 0/1 constant), so the
 // acceptance box is kGkAlpha − 2.
@@ -511,6 +517,345 @@ bool parseLogProof(const std::vector<uint8_t>& bytes, std::size_t k,
   // Canonical bytes: exact length and zero padding bits, so each proof value
   // has exactly ONE representation (same discipline as parseZeroOpeningProof).
   return serializeLogProof(out, k, witnessNormBound) == bytes;
+}
+
+// --- Pair variant --------------------------------------------------------------
+
+namespace {
+
+Hash256 masterHashPair(const std::vector<uint8_t>& context, const CommitKey& key,
+                       const VecCommitKey& vecKey,
+                       const std::vector<Commitment>& statements1,
+                       const std::vector<Commitment>& statements2,
+                       const VecCommitment& b, const VecCommitment& c,
+                       const std::vector<Commitment>& e1,
+                       const std::vector<Commitment>& e2,
+                       const VecCommitment& a, const VecCommitment& d) {
+  std::vector<uint8_t> buf;
+  buf.insert(buf.end(), kDomainFsGkPair,
+             kDomainFsGkPair + std::strlen(kDomainFsGkPair));
+  buf.insert(buf.end(), key.seed.begin(), key.seed.end());
+  buf.insert(buf.end(), vecKey.seed.begin(), vecKey.seed.end());
+  const uint64_t n = statements1.size();
+  for (int i = 0; i < 8; ++i) buf.push_back(static_cast<uint8_t>((n >> (8 * i)) & 0xFF));
+  const uint32_t ctxLen = static_cast<uint32_t>(context.size());
+  for (int i = 0; i < 4; ++i) buf.push_back(static_cast<uint8_t>((ctxLen >> (8 * i)) & 0xFF));
+  buf.insert(buf.end(), context.begin(), context.end());
+  // Both statement sets are bound in full (generic path — no fixed structure to
+  // exploit like the denomination shortcut; a Merkle-root binding hint over the
+  // consensus window is a later size/speed knob, not a soundness need).
+  for (const auto& s : statements1) commitmentAppendBytes(buf, s);
+  for (const auto& s : statements2) commitmentAppendBytes(buf, s);
+  vecCommitmentAppendBytes(buf, b);
+  vecCommitmentAppendBytes(buf, c);
+  for (const auto& ei : e1) commitmentAppendBytes(buf, ei);
+  for (const auto& ei : e2) commitmentAppendBytes(buf, ei);
+  vecCommitmentAppendBytes(buf, a);
+  vecCommitmentAppendBytes(buf, d);
+  return sha3_256(buf.data(), buf.size());
+}
+
+std::array<uint8_t, 32> pairInnerSeed(const std::array<uint8_t, 32>& rngSeed,
+                                      const char* tag, uint64_t attempt) {
+  std::vector<uint8_t> aseed(rngSeed.begin(), rngSeed.end());
+  aseed.insert(aseed.end(), tag, tag + std::strlen(tag) + 1);
+  for (int i = 0; i < 8; ++i) aseed.push_back(static_cast<uint8_t>((attempt >> (8 * i)) & 0xFF));
+  const Hash256 h = sha3_256(aseed.data(), aseed.size());
+  std::array<uint8_t, 32> seed;
+  std::memcpy(seed.data(), h.data(), 32);
+  return seed;
+}
+
+}  // namespace
+
+LogPairProof proveLogPair(const CommitKey& key, const VecCommitKey& vecKey,
+                          const std::vector<Commitment>& statements1,
+                          const std::vector<Commitment>& statements2,
+                          std::size_t secretIndex,
+                          const Randomness& r1, uint64_t witnessNormBound1,
+                          const Randomness& r2, uint64_t witnessNormBound2,
+                          const std::vector<uint8_t>& context,
+                          const std::array<uint8_t, 32>& rngSeed) {
+  const std::size_t n = statements1.size();
+  const std::size_t k = levelsOf(n);
+  assert(statements2.size() == n);
+  assert(k >= 1 && k <= 8 && (std::size_t(1) << k) == n && vecKey.ell == k);
+  assert(secretIndex < n);
+  const GkAggregateBounds agg1 = gkAggregateBounds(k, witnessNormBound1);
+  const GkAggregateBounds agg2 = gkAggregateBounds(k, witnessNormBound2);
+  assert(agg1.maskGamma < kQ / 4 && agg2.maskGamma < kQ / 4);
+
+  LogPairProof proof;
+  for (uint64_t attempt = 0;; ++attempt) {
+    // --- Shared first message (identical structure to the single variant) ----
+    std::vector<Poly> delta(k), a(k), u(k), v(k);
+    for (std::size_t mu = 0; mu < k; ++mu) {
+      const bool bit = (secretIndex >> mu) & 1;
+      delta[mu] = polyConst(bit ? 1 : 0);
+      a[mu] = polyBox(rngSeed.data(), rngSeed.size(), kDomainFsGkPair,
+                      nonceOf(attempt, 1, mu), kGkAlpha - 1);
+      u[mu] = bit ? polyNeg(a[mu]) : a[mu];
+      v[mu] = polyNeg(polyMul(a[mu], a[mu]));
+    }
+    const VecRand rA = sampleVecBox(k, rngSeed.data(), rngSeed.size(),
+                                    nonceOf(attempt, 2, 0), kGkGammaR - 1);
+    const VecRand rB = sampleVecTernary(k, rngSeed.data(), rngSeed.size(),
+                                        nonceOf(attempt, 3, 0));
+    const VecRand rC = sampleVecTernary(k, rngSeed.data(), rngSeed.size(),
+                                        nonceOf(attempt, 4, 0));
+    const VecRand rD = sampleVecBox(k, rngSeed.data(), rngSeed.size(),
+                                    nonceOf(attempt, 5, 0), kGkGammaR - 1);
+    const VecCommitment A = commitVec(vecKey, a, rA);
+    proof.B = commitVec(vecKey, delta, rB);
+    proof.C = commitVec(vecKey, u, rC);
+    const VecCommitment D = commitVec(vecKey, v, rD);
+
+    // p_{j,i} coefficients once; two garbage legs weighted with the SAME
+    // coefficients — this is what welds the two legs to one index.
+    std::vector<Randomness> rho1(k), rho2(k);
+    proof.E1.assign(k, Commitment{});
+    proof.E2.assign(k, Commitment{});
+    {
+      std::vector<std::vector<Poly>> coeffs(n);
+      for (std::size_t j = 0; j < n; ++j) {
+        std::vector<Poly> P{polyConst(1)};
+        for (std::size_t mu = 0; mu < k; ++mu) {
+          const bool jbit = (j >> mu) & 1;
+          const Poly t0 = jbit ? a[mu] : polyNeg(a[mu]);
+          const Poly t1 = jbit ? delta[mu] : polySub(polyConst(1), delta[mu]);
+          std::vector<Poly> Pn(P.size() + 1);
+          for (std::size_t i = 0; i < P.size(); ++i) {
+            Pn[i] = polyAdd(Pn[i], polyMul(P[i], t0));
+            Pn[i + 1] = polyAdd(Pn[i + 1], polyMul(P[i], t1));
+          }
+          P = std::move(Pn);
+        }
+        coeffs[j] = std::move(P);
+      }
+      for (std::size_t i = 0; i < k; ++i) {
+        rho1[i] = sampleRandomness(rngSeed.data(), rngSeed.size(),
+                                   nonceOf(attempt, 6, i));
+        rho2[i] = sampleRandomness(rngSeed.data(), rngSeed.size(),
+                                   nonceOf(attempt, 7, i));
+        Commitment g1 = commit(key, polyConst(0), rho1[i]);
+        Commitment g2 = commit(key, polyConst(0), rho2[i]);
+        for (std::size_t j = 0; j < n; ++j) {
+          g1 = commitAdd(g1, commitScale(coeffs[j][i], statements1[j]));
+          g2 = commitAdd(g2, commitScale(coeffs[j][i], statements2[j]));
+        }
+        proof.E1[i] = g1;
+        proof.E2[i] = g2;
+      }
+    }
+
+    // --- Challenge ------------------------------------------------------------
+    const Hash256 master = masterHashPair(context, key, vecKey, statements1,
+                                          statements2, proof.B, proof.C,
+                                          proof.E1, proof.E2, A, D);
+    std::memcpy(proof.challengeSeed.data(), master.data(), 32);
+    const Poly x = polyChallenge(master.data(), master.size(), kDomainFsGkPair);
+
+    // --- Responses (rejection-sampled) -----------------------------------------
+    bool ok = true;
+    proof.f.assign(k, Poly{});
+    for (std::size_t mu = 0; mu < k && ok; ++mu) {
+      proof.f[mu] = polyAdd(polyMul(x, delta[mu]), a[mu]);
+      ok = polyInfNorm(proof.f[mu]) <= kFBound;
+    }
+    const std::size_t lv = vecRandLen(k);
+    proof.zB.assign(lv, Poly{});
+    proof.zC.assign(lv, Poly{});
+    for (std::size_t t = 0; t < lv && ok; ++t) {
+      proof.zB[t] = polyAdd(polyMul(x, rB[t]), rA[t]);
+      proof.zC[t] = polyAdd(polyMul(x, rC[t]), rD[t]);
+      ok = polyInfNorm(proof.zB[t]) <= kZVecBound &&
+           polyInfNorm(proof.zC[t]) <= kZVecBound;
+    }
+    if (!ok) {
+      continue;  // abort: restart with fresh masks
+    }
+
+    // --- Two aggregate zero-openings -------------------------------------------
+    std::vector<Poly> xPows(k + 1);
+    {
+      Poly xPow = polyConst(1);
+      for (std::size_t i = 0; i <= k; ++i) {
+        xPows[i] = xPow;
+        xPow = polyMul(xPow, x);
+      }
+    }
+    Randomness wStar1, wStar2;
+    for (std::size_t t = 0; t < kLambda; ++t) {
+      Poly acc1 = polyMul(xPows[k], r1[t]);
+      Poly acc2 = polyMul(xPows[k], r2[t]);
+      for (std::size_t i = 0; i < k; ++i) {
+        acc1 = polySub(acc1, polyMul(xPows[i], rho1[i][t]));
+        acc2 = polySub(acc2, polyMul(xPows[i], rho2[i][t]));
+      }
+      wStar1[t] = acc1;
+      wStar2[t] = acc2;
+    }
+    const Commitment c1Star = aggregateStatement(statements1, proof.E1, proof.f, k, x);
+    const Commitment c2Star = aggregateStatement(statements2, proof.E2, proof.f, k, x);
+
+    const std::vector<uint8_t> aggCtx = aggregateContext(context, proof.challengeSeed);
+    proof.aggregate1 = proveZeroOpening(
+        key, c1Star, wStar1, agg1.witnessBound, kDomainFsGkPairAgg1, aggCtx,
+        pairInnerSeed(rngSeed, "gk2-agg1", attempt), agg1.maskGamma);
+    proof.aggregate2 = proveZeroOpening(
+        key, c2Star, wStar2, agg2.witnessBound, kDomainFsGkPairAgg2, aggCtx,
+        pairInnerSeed(rngSeed, "gk2-agg2", attempt), agg2.maskGamma);
+    return proof;
+  }
+}
+
+bool verifyLogPair(const CommitKey& key, const VecCommitKey& vecKey,
+                   const std::vector<Commitment>& statements1,
+                   const std::vector<Commitment>& statements2,
+                   const LogPairProof& proof,
+                   uint64_t witnessNormBound1, uint64_t witnessNormBound2,
+                   const std::vector<uint8_t>& context) {
+  const std::size_t n = statements1.size();
+  const std::size_t k = levelsOf(n);
+  if (statements2.size() != n) {
+    return false;
+  }
+  if (k < 1 || k > 8 || (std::size_t(1) << k) != n || vecKey.ell != k) {
+    return false;
+  }
+  const std::size_t lv = vecRandLen(k);
+  if (proof.E1.size() != k || proof.E2.size() != k || proof.f.size() != k ||
+      proof.zB.size() != lv || proof.zC.size() != lv ||
+      proof.B.t0.size() != kMu || proof.B.t.size() != k ||
+      proof.C.t0.size() != kMu || proof.C.t.size() != k) {
+    return false;
+  }
+  const GkAggregateBounds agg1 = gkAggregateBounds(k, witnessNormBound1);
+  const GkAggregateBounds agg2 = gkAggregateBounds(k, witnessNormBound2);
+  if (agg1.maskGamma >= kQ / 4 || agg2.maskGamma >= kQ / 4) {
+    return false;  // statement out of the parameter envelope
+  }
+
+  for (std::size_t mu = 0; mu < k; ++mu) {
+    if (polyInfNorm(proof.f[mu]) > kFBound) {
+      return false;
+    }
+  }
+  for (std::size_t t = 0; t < lv; ++t) {
+    if (polyInfNorm(proof.zB[t]) > kZVecBound ||
+        polyInfNorm(proof.zC[t]) > kZVecBound) {
+      return false;
+    }
+  }
+
+  const Poly x = polyChallenge(proof.challengeSeed.data(),
+                               proof.challengeSeed.size(), kDomainFsGkPair);
+
+  const VecCommitment A =
+      vecCommitSub(commitVec(vecKey, proof.f, proof.zB),
+                   vecCommitScale(x, proof.B));
+  std::vector<Poly> h(k);
+  for (std::size_t mu = 0; mu < k; ++mu) {
+    h[mu] = polyMul(proof.f[mu], polySub(x, proof.f[mu]));
+  }
+  const VecCommitment D =
+      vecCommitSub(commitVec(vecKey, h, proof.zC), vecCommitScale(x, proof.C));
+
+  const Hash256 master = masterHashPair(context, key, vecKey, statements1,
+                                        statements2, proof.B, proof.C,
+                                        proof.E1, proof.E2, A, D);
+  if (std::memcmp(master.data(), proof.challengeSeed.data(), 32) != 0) {
+    return false;
+  }
+
+  const Commitment c1Star = aggregateStatement(statements1, proof.E1, proof.f, k, x);
+  const Commitment c2Star = aggregateStatement(statements2, proof.E2, proof.f, k, x);
+  const std::vector<uint8_t> aggCtx = aggregateContext(context, proof.challengeSeed);
+  return verifyZeroOpening(key, c1Star, proof.aggregate1, agg1.witnessBound,
+                           kDomainFsGkPairAgg1, aggCtx, agg1.maskGamma) &&
+         verifyZeroOpening(key, c2Star, proof.aggregate2, agg2.witnessBound,
+                           kDomainFsGkPairAgg2, aggCtx, agg2.maskGamma);
+}
+
+std::vector<uint8_t> serializeLogPairProof(const LogPairProof& proof,
+                                           std::size_t k,
+                                           uint64_t witnessNormBound1,
+                                           uint64_t witnessNormBound2) {
+  const GkAggregateBounds agg1 = gkAggregateBounds(k, witnessNormBound1);
+  const GkAggregateBounds agg2 = gkAggregateBounds(k, witnessNormBound2);
+  const uint64_t zAgg1Bound = zBound(agg1.witnessBound, agg1.maskGamma);
+  const uint64_t zAgg2Bound = zBound(agg2.witnessBound, agg2.maskGamma);
+  BitWriter w;
+  for (uint8_t b : proof.challengeSeed) w.write(b, 8);
+  for (const auto& p : proof.B.t0) packPolyFull(w, p);
+  for (const auto& p : proof.B.t) packPolyFull(w, p);
+  for (const auto& p : proof.C.t0) packPolyFull(w, p);
+  for (const auto& p : proof.C.t) packPolyFull(w, p);
+  for (const auto& e : proof.E1) {
+    for (const auto& p : e.t0) packPolyFull(w, p);
+    packPolyFull(w, e.t1);
+  }
+  for (const auto& e : proof.E2) {
+    for (const auto& p : e.t0) packPolyFull(w, p);
+    packPolyFull(w, e.t1);
+  }
+  bool ok = true;
+  for (const auto& p : proof.f) ok &= packPolyCentered(w, p, kFBound);
+  for (const auto& p : proof.zB) ok &= packPolyCentered(w, p, kZVecBound);
+  for (const auto& p : proof.zC) ok &= packPolyCentered(w, p, kZVecBound);
+  for (uint8_t b : proof.aggregate1.challengeHash) w.write(b, 8);
+  for (const auto& p : proof.aggregate1.z) ok &= packPolyCentered(w, p, zAgg1Bound);
+  for (uint8_t b : proof.aggregate2.challengeHash) w.write(b, 8);
+  for (const auto& p : proof.aggregate2.z) ok &= packPolyCentered(w, p, zAgg2Bound);
+  assert(ok);
+  (void)ok;
+  return w.take();
+}
+
+bool parseLogPairProof(const std::vector<uint8_t>& bytes, std::size_t k,
+                       uint64_t witnessNormBound1, uint64_t witnessNormBound2,
+                       LogPairProof& out) {
+  const GkAggregateBounds agg1 = gkAggregateBounds(k, witnessNormBound1);
+  const GkAggregateBounds agg2 = gkAggregateBounds(k, witnessNormBound2);
+  const uint64_t zAgg1Bound = zBound(agg1.witnessBound, agg1.maskGamma);
+  const uint64_t zAgg2Bound = zBound(agg2.witnessBound, agg2.maskGamma);
+  const std::size_t lv = vecRandLen(k);
+  BitReader r(bytes);
+  for (auto& b : out.challengeSeed) b = static_cast<uint8_t>(r.read(8));
+  out.B.t0.resize(kMu);
+  out.B.t.resize(k);
+  out.C.t0.resize(kMu);
+  out.C.t.resize(k);
+  bool ok = true;
+  for (auto& p : out.B.t0) ok &= unpackPolyFull(r, p);
+  for (auto& p : out.B.t) ok &= unpackPolyFull(r, p);
+  for (auto& p : out.C.t0) ok &= unpackPolyFull(r, p);
+  for (auto& p : out.C.t) ok &= unpackPolyFull(r, p);
+  out.E1.assign(k, Commitment{});
+  out.E2.assign(k, Commitment{});
+  for (auto& e : out.E1) {
+    for (auto& p : e.t0) ok &= unpackPolyFull(r, p);
+    ok &= unpackPolyFull(r, e.t1);
+  }
+  for (auto& e : out.E2) {
+    for (auto& p : e.t0) ok &= unpackPolyFull(r, p);
+    ok &= unpackPolyFull(r, e.t1);
+  }
+  out.f.assign(k, Poly{});
+  out.zB.assign(lv, Poly{});
+  out.zC.assign(lv, Poly{});
+  for (auto& p : out.f) ok &= unpackPolyCentered(r, p, kFBound);
+  for (auto& p : out.zB) ok &= unpackPolyCentered(r, p, kZVecBound);
+  for (auto& p : out.zC) ok &= unpackPolyCentered(r, p, kZVecBound);
+  for (auto& b : out.aggregate1.challengeHash) b = static_cast<uint8_t>(r.read(8));
+  for (auto& p : out.aggregate1.z) ok &= unpackPolyCentered(r, p, zAgg1Bound);
+  for (auto& b : out.aggregate2.challengeHash) b = static_cast<uint8_t>(r.read(8));
+  for (auto& p : out.aggregate2.z) ok &= unpackPolyCentered(r, p, zAgg2Bound);
+  if (!ok || !r.ok()) {
+    return false;
+  }
+  return serializeLogPairProof(out, k, witnessNormBound1, witnessNormBound2) ==
+         bytes;
 }
 
 }  // namespace Lattice

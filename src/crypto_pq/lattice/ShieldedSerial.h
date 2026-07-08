@@ -17,22 +17,28 @@
 
 #pragma once
 
-// Phase 3 (untraceability) serial-scheme prototype.
+// Phase 3 (untraceability) serial scheme — the pure serial helpers.
 //
-// A shielded spend never names the coin it consumes; it reveals the coin's
-// SERIAL S = H(s) as the double-spend tag and proves (in zero knowledge) that
-// some coin commitment in the pool window binds the s behind S. The on-wire /
-// lookup domain for S is the ALREADY-RESERVED kReservedShieldedSerial
-// ("discrete-pq-serial-v1", PqDerive.h): serials live in the same unified
-// spent-marker set as Phase-1 nullifiers, separated only by this derivation
-// domain.
+// Resolved design (docs/PQ-PHASE3-UNTRACEABILITY.md): a shielded coin's pool
+// leaf IS a commitment to its serial secret,
 //
-// The serial-SECRET derivation below (s from the wallet master seed) is
-// PROVISIONAL BY DESIGN: PqDerive.h deliberately leaves the seed-branch tag
-// uncemented until Phase 3 is frozen, because no shielded coin exists before
-// then. This prototype pins a candidate so the whole path is exercisable
-// end-to-end in tests; the tag carries a "-draft" suffix so it can never be
-// confused with a frozen wire constant.
+//   leaf = Com(serialSecretToPoly(s); r)
+//
+// and a spend REVEALS s, then proves (one-out-of-many over the pool window)
+// that some leaf minus publicPolyCommitment(poly(s)) opens to zero. The serial
+// is the opened message itself, so "the revealed serial derives from the
+// proven coin" is structural — there is no separate serial-image equation to
+// bind (the forgeable-nullifier class of bug, BTX audit C-002, cannot be
+// expressed): a leaf opening to two different serials is a commitment-binding
+// break. Uniqueness per coin is exact, not up-to-proof-slack.
+//
+// s itself is derived per coin from the KEM shared secret in PqShield.h (the
+// self-shield model — see the doc for why the creator of a leaf knows every
+// secret in it, and why that is safe only when creator == owner). The revealed
+// 32-byte s maps into the spent-marker set under the ALREADY-RESERVED
+// kReservedShieldedSerial domain ("discrete-pq-serial-v1", PqDerive.h): one
+// unified spent_keys table, separated from Phase-1 nullifiers by derivation
+// domain alone.
 //
 // *** GROUNDWORK — NOT CONSENSUS. ***
 
@@ -48,35 +54,17 @@ namespace Lattice {
 
 using SerialSecret = std::array<uint8_t, 32>;
 
-// DRAFT seed-branch tag (see header note). Frozen only with Phase 3.
-constexpr char kDomainSerialSecretDraft[] = "discrete-pq-serial-secret-v1-draft";
-
-// s = SHAKE-256(tag ‖ LE64(coinIndex) ‖ masterSeed) — one serial secret per
-// shielded coin, derivable from the wallet's single master root (unified
-// custody: same recovery story as the ML-DSA / ML-KEM branches).
-SerialSecret deriveSerialSecret(const std::array<uint8_t, 32>& masterSeed,
-                                uint64_t coinIndex);
-
-// S = SHA3-256("discrete-pq-serial-v1" ‖ s) — the revealed double-spend tag.
-// Uses the reserved lookup domain from PqDerive.h.
+// Spent-marker tag: SHA3-256("discrete-pq-serial-v1" ‖ s) — what consensus
+// stores in the unified spent_keys set once s is revealed by a spend.
 Hash256 serialFromSecret(const SerialSecret& s);
 
-// serialCommit = lattice commitment to s (packed into ring coefficients) —
-// the piece of the Phase 3 coin commitment the membership proof opens against.
-// Packing: 32 bytes → 32 byte-valued coefficients (small-norm message).
+// The committed serial message: 32 bytes → 32 byte-valued coefficients
+// (injective, small-norm). The remaining kD − 32 coefficients stay zero.
 Poly serialSecretToPoly(const SerialSecret& s);
+
+// leaf = Com(poly(s); r) — the Phase 3 pool leaf.
 Commitment commitSerial(const CommitKey& key, const SerialSecret& s,
                         const Randomness& r);
-
-// Phase 3 coin-commitment binding prototype (the pool-tree leaf):
-//   H(spendPub ‖ rho ‖ valueCommitRoot ‖ serialCommit)
-// — the Phase-1 spendCommit idiom extended per the Phase 3 plan. spendPub
-// stays HIDDEN inside this hash on-chain; spend authority in the shielded
-// tier is ZK-knowledge of s, not an ML-DSA signature reveal.
-Hash256 coinCommitDraft(const std::vector<uint8_t>& spendPub,
-                        const std::array<uint8_t, 32>& rho,
-                        const Hash256& valueCommitRoot,
-                        const Commitment& serialCommit);
 
 }  // namespace Lattice
 }  // namespace CryptoPQ

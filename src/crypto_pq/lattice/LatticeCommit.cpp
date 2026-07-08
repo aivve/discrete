@@ -97,6 +97,12 @@ Commitment publicValueCommitment(uint64_t v) {
   return c;
 }
 
+Commitment publicPolyCommitment(const Poly& m) {
+  Commitment c;
+  c.t1 = m;
+  return c;
+}
+
 bool verifyOpen(const CommitKey& key, const Commitment& c, const Poly& m,
                 const Randomness& r, uint64_t normBound) {
   if (randInfNorm(r) > normBound) {

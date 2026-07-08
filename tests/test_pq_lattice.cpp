@@ -307,20 +307,249 @@ TEST(PqLattice, SimulatedResponsesNotDerivableFromBranchSeeds) {
   }
 }
 
-// --- Phase 3 serial prototype -------------------------------------------------------
+// --- Pair one-out-of-many (Phase 3 spend primitive) ------------------------------
+
+namespace {
+
+// Two statement vectors that both open to zero at `zeroIndex` (leg 1 with
+// ternary r1, leg 2 with a norm-2 difference r2), other slots random.
+struct PairStatements {
+  std::vector<Commitment> s1, s2;
+  Randomness r1{}, r2{};
+};
+
+PairStatements makePairStatements(const CommitKey& key, std::size_t n,
+                                  std::size_t zeroIndex, uint8_t seedTag) {
+  PairStatements ps;
+  const auto rs = seedPat(seedTag);
+  ps.r1 = sampleRandomness(rs.data(), rs.size(), 1000);
+  // Leg 2 witness models rValue − rPseudo: sum of two ternary vectors, norm ≤ 2.
+  ps.r2 = randAdd(sampleRandomness(rs.data(), rs.size(), 2000),
+                  sampleRandomness(rs.data(), rs.size(), 2001));
+  for (std::size_t j = 0; j < n; ++j) {
+    if (j == zeroIndex) {
+      ps.s1.push_back(commit(key, polyConst(0), ps.r1));
+      ps.s2.push_back(commit(key, polyConst(0), ps.r2));
+    } else {
+      const Randomness rj1 = sampleRandomness(rs.data(), rs.size(), 3000 + j);
+      const Randomness rj2 = sampleRandomness(rs.data(), rs.size(), 4000 + j);
+      ps.s1.push_back(commit(key, polyUniform(rs.data(), rs.size(), "t-msg1", j), rj1));
+      ps.s2.push_back(commit(key, polyUniform(rs.data(), rs.size(), "t-msg2", j), rj2));
+    }
+  }
+  return ps;
+}
+
+}  // namespace
+
+TEST(PqLattice, LogPairRoundtripEveryIndex) {
+  const CommitKey key = expandCommitKey(seedPat(40));
+  const std::size_t n = 8, k = 3;
+  const VecCommitKey vecKey = expandVecCommitKey(seedPat(41), k);
+  const std::vector<uint8_t> ctx = {0x43};
+
+  for (std::size_t idx = 0; idx < n; ++idx) {
+    const PairStatements ps = makePairStatements(key, n, idx, 50);
+    const LogPairProof proof =
+        proveLogPair(key, vecKey, ps.s1, ps.s2, idx, ps.r1, 1, ps.r2, 2, ctx,
+                     seedPat(51));
+    EXPECT_TRUE(verifyLogPair(key, vecKey, ps.s1, ps.s2, proof, 1, 2, ctx))
+        << "index " << idx;
+    // Wrong context and wrong bounds must fail.
+    EXPECT_FALSE(verifyLogPair(key, vecKey, ps.s1, ps.s2, proof, 1, 2, {0x99}));
+    EXPECT_FALSE(verifyLogPair(key, vecKey, ps.s1, ps.s2, proof, 2, 2, ctx));
+    EXPECT_FALSE(verifyLogPair(key, vecKey, ps.s1, ps.s2, proof, 1, 1, ctx));
+  }
+}
+
+TEST(PqLattice, LogPairTranscriptIndependentlyRecomputed) {
+  // Independent recomputation of the pair Fiat-Shamir layout: rebuild the
+  // masterHashPair input byte-for-byte from public data (reconstructing the
+  // untransmitted A and D the way the verifier does) and check it reproduces
+  // the challenge seed. Fails on ANY transcript drift.
+  const CommitKey key = expandCommitKey(seedPat(40));
+  const std::size_t n = 8, k = 3;
+  const VecCommitKey vecKey = expandVecCommitKey(seedPat(41), k);
+  const std::vector<uint8_t> ctx = {0xAB, 0xCD};
+  const PairStatements ps = makePairStatements(key, n, 5, 52);
+  const LogPairProof proof =
+      proveLogPair(key, vecKey, ps.s1, ps.s2, 5, ps.r1, 1, ps.r2, 2, ctx,
+                   seedPat(53));
+  ASSERT_TRUE(verifyLogPair(key, vecKey, ps.s1, ps.s2, proof, 1, 2, ctx));
+
+  const char* domain = "discrete-pq-ct-fs-gk2-v1";
+  const Poly x = polyChallenge(proof.challengeSeed.data(), 32, domain);
+  const VecCommitment A = vecCommitSub(commitVec(vecKey, proof.f, proof.zB),
+                                       vecCommitScale(x, proof.B));
+  std::vector<Poly> h(k);
+  for (std::size_t mu = 0; mu < k; ++mu) {
+    h[mu] = polyMul(proof.f[mu], polySub(x, proof.f[mu]));
+  }
+  const VecCommitment D = vecCommitSub(commitVec(vecKey, h, proof.zC),
+                                       vecCommitScale(x, proof.C));
+
+  std::vector<uint8_t> buf;
+  buf.insert(buf.end(), domain, domain + std::strlen(domain));
+  buf.insert(buf.end(), key.seed.begin(), key.seed.end());
+  buf.insert(buf.end(), vecKey.seed.begin(), vecKey.seed.end());
+  const uint64_t nn = n;
+  for (int i = 0; i < 8; ++i) buf.push_back(static_cast<uint8_t>((nn >> (8 * i)) & 0xFF));
+  const uint32_t cl = static_cast<uint32_t>(ctx.size());
+  for (int i = 0; i < 4; ++i) buf.push_back(static_cast<uint8_t>((cl >> (8 * i)) & 0xFF));
+  buf.insert(buf.end(), ctx.begin(), ctx.end());
+  for (const auto& s : ps.s1) commitmentAppendBytes(buf, s);
+  for (const auto& s : ps.s2) commitmentAppendBytes(buf, s);
+  vecCommitmentAppendBytes(buf, proof.B);
+  vecCommitmentAppendBytes(buf, proof.C);
+  for (const auto& e : proof.E1) commitmentAppendBytes(buf, e);
+  for (const auto& e : proof.E2) commitmentAppendBytes(buf, e);
+  vecCommitmentAppendBytes(buf, A);
+  vecCommitmentAppendBytes(buf, D);
+  const Hash256 replica = sha3_256(buf.data(), buf.size());
+  EXPECT_EQ(std::memcmp(replica.data(), proof.challengeSeed.data(), 32), 0);
+}
+
+TEST(PqLattice, LogPairSerializationCanonical) {
+  const CommitKey key = expandCommitKey(seedPat(40));
+  const std::size_t n = 8, k = 3;
+  const VecCommitKey vecKey = expandVecCommitKey(seedPat(41), k);
+  const PairStatements ps = makePairStatements(key, n, 3, 54);
+  const LogPairProof proof =
+      proveLogPair(key, vecKey, ps.s1, ps.s2, 3, ps.r1, 1, ps.r2, 2, {},
+                   seedPat(55));
+
+  const std::vector<uint8_t> bytes = serializeLogPairProof(proof, k, 1, 2);
+  LogPairProof parsed;
+  ASSERT_TRUE(parseLogPairProof(bytes, k, 1, 2, parsed));
+  EXPECT_TRUE(verifyLogPair(key, vecKey, ps.s1, ps.s2, parsed, 1, 2, {}));
+
+  // Deterministic bytes for a fixed seed; different seed still verifies.
+  const LogPairProof again =
+      proveLogPair(key, vecKey, ps.s1, ps.s2, 3, ps.r1, 1, ps.r2, 2, {},
+                   seedPat(55));
+  EXPECT_EQ(serializeLogPairProof(again, k, 1, 2), bytes);
+  const LogPairProof other =
+      proveLogPair(key, vecKey, ps.s1, ps.s2, 3, ps.r1, 1, ps.r2, 2, {},
+                   seedPat(56));
+  EXPECT_NE(serializeLogPairProof(other, k, 1, 2), bytes);
+  EXPECT_TRUE(verifyLogPair(key, vecKey, ps.s1, ps.s2, other, 1, 2, {}));
+
+  // Truncated / extended / bound-mismatched input fails to parse.
+  std::vector<uint8_t> shorter(bytes.begin(), bytes.end() - 8);
+  EXPECT_FALSE(parseLogPairProof(shorter, k, 1, 2, parsed));
+  std::vector<uint8_t> longer = bytes;
+  longer.push_back(0);
+  EXPECT_FALSE(parseLogPairProof(longer, k, 1, 2, parsed));
+  EXPECT_FALSE(parseLogPairProof(bytes, k, 2, 2, parsed));
+  EXPECT_FALSE(parseLogPairProof(bytes, k, 1, 1, parsed));
+  // Non-canonical trailing padding bits are rejected (re-serialize-equal).
+  std::vector<uint8_t> pad = bytes;
+  pad.back() ^= 0x80;
+  if (parseLogPairProof(pad, k, 1, 2, parsed)) {
+    EXPECT_EQ(serializeLogPairProof(parsed, k, 1, 2), pad);  // unreachable if canonical
+  }
+}
+
+TEST(PqLatticeAdversarial, LogPairIndexBindingEnforced) {
+  // Leg 1 opens to zero at index 2, leg 2 at index 5 — no single index opens
+  // both, so no proof exists: a prover committing to EITHER index fails.
+  const CommitKey key = expandCommitKey(seedPat(40));
+  const std::size_t n = 8, k = 3;
+  const VecCommitKey vecKey = expandVecCommitKey(seedPat(41), k);
+  PairStatements a = makePairStatements(key, n, 2, 57);   // leg-1 zero at 2
+  PairStatements b = makePairStatements(key, n, 5, 58);   // leg-2 zero at 5
+  std::vector<Commitment> s1 = a.s1;                      // zero at 2 (r = a.r1)
+  std::vector<Commitment> s2 = b.s2;                      // zero at 5 (r = b.r2)
+
+  const LogPairProof asIf2 =
+      proveLogPair(key, vecKey, s1, s2, 2, a.r1, 1, b.r2, 2, {}, seedPat(59));
+  EXPECT_FALSE(verifyLogPair(key, vecKey, s1, s2, asIf2, 1, 2, {}));
+  const LogPairProof asIf5 =
+      proveLogPair(key, vecKey, s1, s2, 5, a.r1, 1, b.r2, 2, {}, seedPat(60));
+  EXPECT_FALSE(verifyLogPair(key, vecKey, s1, s2, asIf5, 1, 2, {}));
+}
+
+TEST(PqLatticeAdversarial, LogPairCrossLegAndCrossProofSwapsRejected) {
+  const CommitKey key = expandCommitKey(seedPat(40));
+  const std::size_t n = 8, k = 3;
+  const VecCommitKey vecKey = expandVecCommitKey(seedPat(41), k);
+  const PairStatements ps = makePairStatements(key, n, 4, 61);
+  const LogPairProof good =
+      proveLogPair(key, vecKey, ps.s1, ps.s2, 4, ps.r1, 1, ps.r2, 2, {},
+                   seedPat(62));
+  ASSERT_TRUE(verifyLogPair(key, vecKey, ps.s1, ps.s2, good, 1, 2, {}));
+
+  // Swapping the two garbage legs breaks the transcript.
+  LogPairProof bad = good;
+  std::swap(bad.E1, bad.E2);
+  EXPECT_FALSE(verifyLogPair(key, vecKey, ps.s1, ps.s2, bad, 1, 2, {}));
+
+  // Swapping the two aggregate proofs: distinct domains + bounds reject both.
+  bad = good;
+  std::swap(bad.aggregate1, bad.aggregate2);
+  EXPECT_FALSE(verifyLogPair(key, vecKey, ps.s1, ps.s2, bad, 1, 2, {}));
+
+  // Swapping the statement VECTORS under a fixed proof also fails.
+  EXPECT_FALSE(verifyLogPair(key, vecKey, ps.s2, ps.s1, good, 2, 1, {}));
+
+  // Transplanting an aggregate from another (valid) pair proof fails.
+  const PairStatements ps2 = makePairStatements(key, n, 4, 63);
+  const LogPairProof donor =
+      proveLogPair(key, vecKey, ps2.s1, ps2.s2, 4, ps2.r1, 1, ps2.r2, 2, {},
+                   seedPat(64));
+  bad = good;
+  bad.aggregate2 = donor.aggregate2;
+  EXPECT_FALSE(verifyLogPair(key, vecKey, ps.s1, ps.s2, bad, 1, 2, {}));
+
+  // Reordered statements (a swapped pair of slots) breaks the binding even
+  // when the hidden index is untouched.
+  std::vector<Commitment> r1 = ps.s1, r2 = ps.s2;
+  std::swap(r1[0], r1[1]);
+  std::swap(r2[0], r2[1]);
+  EXPECT_FALSE(verifyLogPair(key, vecKey, r1, r2, good, 1, 2, {}));
+
+  // Per-component tamper on each new proof element.
+  bad = good;
+  bad.E2[0].t1.c[0] = addMod(bad.E2[0].t1.c[0], 1);
+  EXPECT_FALSE(verifyLogPair(key, vecKey, ps.s1, ps.s2, bad, 1, 2, {}));
+  bad = good;
+  bad.aggregate2.z[0].c[0] = addMod(bad.aggregate2.z[0].c[0], 1);
+  EXPECT_FALSE(verifyLogPair(key, vecKey, ps.s1, ps.s2, bad, 1, 2, {}));
+}
+
+TEST(PqLatticeAdversarial, LogPairEnvelopeGuard) {
+  // k = 7 (n = 128) exceeds maskGamma < q/4 for every witness bound — the
+  // verifier must reject the shape gracefully, never overflow into it.
+  const CommitKey key = expandCommitKey(seedPat(40));
+  const std::size_t n = 128, k = 7;
+  const VecCommitKey vecKey = expandVecCommitKey(seedPat(41), k);
+  const PairStatements ps = makePairStatements(key, n, 9, 65);
+  LogPairProof dummy;
+  dummy.B.t0.assign(kMu, Poly{});
+  dummy.B.t.assign(k, Poly{});
+  dummy.C.t0.assign(kMu, Poly{});
+  dummy.C.t.assign(k, Poly{});
+  dummy.E1.assign(k, Commitment{});
+  dummy.E2.assign(k, Commitment{});
+  dummy.f.assign(k, Poly{});
+  dummy.zB.assign(vecRandLen(k), Poly{});
+  dummy.zC.assign(vecRandLen(k), Poly{});
+  EXPECT_FALSE(verifyLogPair(key, vecKey, ps.s1, ps.s2, dummy, 1, 2, {}));
+  EXPECT_GE(gkAggregateBounds(7, 1).maskGamma, kQ / 4);
+  EXPECT_LT(gkAggregateBounds(6, 3).maskGamma, kQ / 4);
+  EXPECT_GE(gkAggregateBounds(6, 4).maskGamma, kQ / 4);
+}
+
+// --- Phase 3 serial helpers -----------------------------------------------------
 
 TEST(PqLattice, SerialDeterministicAndDistinct) {
-  const auto master = seedPat(20);
-  const SerialSecret s0 = deriveSerialSecret(master, 0);
-  const SerialSecret s1 = deriveSerialSecret(master, 1);
-  EXPECT_EQ(s0, deriveSerialSecret(master, 0));
-  EXPECT_NE(s0, s1);
-  EXPECT_NE(deriveSerialSecret(seedPat(21), 0), s0);
+  const SerialSecret s0 = seedPat(20);
+  const SerialSecret s1 = seedPat(21);
 
   const Hash256 S0 = serialFromSecret(s0);
   EXPECT_EQ(S0, serialFromSecret(s0));
   EXPECT_NE(S0, serialFromSecret(s1));
-  // The revealed serial must not equal its secret (domain-tagged hash).
+  // The spent-marker tag must not equal its secret (domain-tagged hash).
   EXPECT_NE(0, std::memcmp(S0.data(), s0.data(), 32));
 }
 
@@ -328,23 +557,18 @@ TEST(PqLattice, SerialCommitOpensAndBinds) {
   const CommitKey key = expandCommitKey(seedPat(22));
   const auto rs = seedPat(23);
   const Randomness r = sampleRandomness(rs.data(), rs.size(), 1);
-  const SerialSecret s = deriveSerialSecret(seedPat(20), 5);
+  const SerialSecret s = seedPat(20);
   const Commitment c = commitSerial(key, s, r);
   EXPECT_TRUE(verifyOpen(key, c, serialSecretToPoly(s), r));
 
-  const SerialSecret s2 = deriveSerialSecret(seedPat(20), 6);
+  // A leaf never opens to a different serial (binding = serial uniqueness).
+  const SerialSecret s2 = seedPat(21);
   EXPECT_FALSE(verifyOpen(key, c, serialSecretToPoly(s2), r));
 
-  // coinCommitDraft binds every component.
-  const std::vector<uint8_t> spendPub(64, 0x11);
-  const std::array<uint8_t, 32> rho = seedPat(24);
-  const Hash256 vroot = sha3_256("vroot", 5);
-  const Hash256 cc = coinCommitDraft(spendPub, rho, vroot, c);
-  EXPECT_EQ(cc, coinCommitDraft(spendPub, rho, vroot, c));
-  std::vector<uint8_t> spendPub2 = spendPub;
-  spendPub2[0] ^= 1;
-  EXPECT_NE(cc, coinCommitDraft(spendPub2, rho, vroot, c));
-  EXPECT_NE(cc, coinCommitDraft(spendPub, rho, sha3_256("other", 5), c));
+  // poly(s) is injective on the 32 packed coefficients.
+  Poly ps = serialSecretToPoly(s);
+  for (std::size_t i = 0; i < 32; ++i) EXPECT_EQ(ps.c[i], s[i]);
+  for (std::size_t i = 32; i < kD; ++i) EXPECT_EQ(ps.c[i], 0u);
 }
 
 // --- Commitment tree -----------------------------------------------------------------

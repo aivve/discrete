@@ -64,7 +64,7 @@ namespace CryptoPQ {
 // --- Wire sizes (consensus for v2 once frozen) -------------------------------
 // Serialized BDLOP commitment: (kMu + 1) polys x kD coeffs x 48 bits.
 constexpr std::size_t PQ_CT_COMMIT_SIZE =
-    ((Lattice::kMu + 1) * Lattice::kD * 48) / 8;  // 7680
+    ((Lattice::kMu + 1) * Lattice::kD * 48) / 8;  // 6144 at kMu = 3
 // Hidden-output payload: ChaCha20-Poly1305(rho(32) || LE64(T) || denomIdx(1)).
 constexpr std::size_t PQ_ENC_PAYLOAD_CT_SIZE = 41 + 16;  // 57
 
@@ -114,7 +114,7 @@ struct PqBuiltHiddenOutput {
   KemCiphertext        kemCt;        // 1088
   std::vector<uint8_t> encPayload;   // 57
   Hash256              spendCommit;  // 32
-  std::vector<uint8_t> valueCommit;  // 7680
+  std::vector<uint8_t> valueCommit;  // 6144
 
   // Sender hints (never serialized): change-spend + proof construction.
   Hash256 outContext;
@@ -152,7 +152,7 @@ struct PqCtScanOutput {
   KemCiphertext        kemCt{};
   std::vector<uint8_t> encPayload;   // 57
   Hash256              spendCommit{};
-  std::vector<uint8_t> valueCommit;  // 7680
+  std::vector<uint8_t> valueCommit;  // 6144
 };
 
 // What a wallet records for an owned hidden output. Contains no secret key;
@@ -223,8 +223,8 @@ bool verifyCtMembership(const std::vector<uint8_t>& valueCommit,
 // fold in as zero-randomness public-value terms — this is what shield,
 // unshield, and the plain coinbase ride on.
 struct CtBalanceStatement {
-  std::vector<std::vector<uint8_t>> hiddenInCommits;   // serialized, 7680 each
-  std::vector<std::vector<uint8_t>> hiddenOutCommits;  // serialized, 7680 each
+  std::vector<std::vector<uint8_t>> hiddenInCommits;   // serialized, 6144 each
+  std::vector<std::vector<uint8_t>> hiddenOutCommits;  // serialized, 6144 each
   uint64_t plainInSum = 0;
   uint64_t plainOutSum = 0;
   uint64_t fee = 0;

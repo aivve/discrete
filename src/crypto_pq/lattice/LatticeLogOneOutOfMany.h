@@ -137,5 +137,60 @@ std::vector<uint8_t> serializeLogProof(const LogOneOutOfManyProof& proof,
 bool parseLogProof(const std::vector<uint8_t>& bytes, std::size_t k,
                    uint64_t witnessNormBound, LogOneOutOfManyProof& out);
 
+// --- Pair variant (Phase 3 shielded spend) ------------------------------------
+// Two statement vectors over the SAME hidden index:
+//   statements1[l] = Com(0; r1)   and   statements2[l] = Com(0; r2).
+// One shared bit structure (B, C, f and one challenge x) drives both legs, so a
+// single extracted bit vector opens both — the index binding is structural, not
+// an extra clause. Each leg keeps its own garbage commitments and its own
+// aggregate zero-opening so the witness norm bounds stay per-leg:
+//   * folding the legs with a random challenge weight (RLC) would multiply the
+//     witness bound by kKappa and push k = 6 out of the maskGamma < q/4
+//     envelope (kKappa^6·(1+2·kKappa) ≈ 2^33.2 vs the ≈ 2^29.3 that fits);
+//   * an UNWEIGHTED sum of the two legs is forgeable: the prover picks the
+//     second-leg commitment after seeing the first, so it can shift committed
+//     message between the legs (serial malleability + value inflation).
+// Two legs sharing bits cost k extra garbage commitments and one extra
+// zero-opening — the honest price of the binding.
+struct LogPairProof {
+  std::array<uint8_t, 32> challengeSeed{};
+  VecCommitment B;                  // shared bit commitment (A recomputed)
+  VecCommitment C;                  // shared product-term commitment (D recomputed)
+  std::vector<Commitment> E1, E2;   // k garbage commitments per leg
+  std::vector<Poly> f;              // k masked bits
+  std::vector<Poly> zB, zC;         // vecRandLen(k) responses
+  ZeroOpeningProof aggregate1;      // zero-opening on C1*
+  ZeroOpeningProof aggregate2;      // zero-opening on C2*
+};
+
+// Prove statements1[secretIndex] = Com(0; r1) AND statements2[secretIndex] =
+// Com(0; r2), ‖r1‖∞ ≤ witnessNormBound1, ‖r2‖∞ ≤ witnessNormBound2. Both
+// vectors must have the same power-of-two size (callers pad; multiset padding).
+LogPairProof proveLogPair(const CommitKey& key, const VecCommitKey& vecKey,
+                          const std::vector<Commitment>& statements1,
+                          const std::vector<Commitment>& statements2,
+                          std::size_t secretIndex,
+                          const Randomness& r1, uint64_t witnessNormBound1,
+                          const Randomness& r2, uint64_t witnessNormBound2,
+                          const std::vector<uint8_t>& context,
+                          const std::array<uint8_t, 32>& rngSeed);
+
+bool verifyLogPair(const CommitKey& key, const VecCommitKey& vecKey,
+                   const std::vector<Commitment>& statements1,
+                   const std::vector<Commitment>& statements2,
+                   const LogPairProof& proof,
+                   uint64_t witnessNormBound1, uint64_t witnessNormBound2,
+                   const std::vector<uint8_t>& context);
+
+// Layout fixed by (k, witnessNormBound1, witnessNormBound2); parse enforces
+// canonical bytes (exact length, in-box coefficients, re-serialize-equal).
+std::vector<uint8_t> serializeLogPairProof(const LogPairProof& proof,
+                                           std::size_t k,
+                                           uint64_t witnessNormBound1,
+                                           uint64_t witnessNormBound2);
+bool parseLogPairProof(const std::vector<uint8_t>& bytes, std::size_t k,
+                       uint64_t witnessNormBound1, uint64_t witnessNormBound2,
+                       LogPairProof& out);
+
 }  // namespace Lattice
 }  // namespace CryptoPQ

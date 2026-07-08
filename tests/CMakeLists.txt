@@ -55,6 +55,7 @@ add_executable(DenominationsTests test_denominations.cpp)
 add_executable(PqSenderTests test_pq_sender.cpp)
 add_executable(PqLatticeTests test_pq_lattice.cpp)
 add_executable(PqHiddenTests test_pq_hidden.cpp)
+add_executable(PqShieldTests test_pq_shield.cpp)
 
 target_link_libraries(IntegrationTests IntegrationTestLibrary Wallet NodeRpcProxy InProcessNode P2P Rpc Http CryptoNoteProtocol Transfers Serialization System CryptoNoteCore Logging Common Crypto BlockchainExplorer Checkpoints gtest Mnemonics upnpc-static ${Boost_LIBRARIES})
 target_link_libraries(NodeRpcProxyTests NodeRpcProxy CryptoNoteCore Rpc Http Serialization System Logging Common Crypto ${Boost_LIBRARIES})
@@ -84,6 +85,7 @@ target_link_libraries(DenominationsTests gtest ${Boost_LIBRARIES})
 target_link_libraries(PqSenderTests Wallet CryptoNoteCore Serialization System Logging Common Crypto CryptoPq gtest ${Boost_LIBRARIES})
 target_link_libraries(PqLatticeTests CryptoPq gtest ${Boost_LIBRARIES})
 target_link_libraries(PqHiddenTests CryptoPq gtest ${Boost_LIBRARIES})
+target_link_libraries(PqShieldTests CryptoPq gtest ${Boost_LIBRARIES})
 
 if(MSVC)
   target_link_libraries(SystemTests ws2_32)
@@ -151,6 +153,7 @@ set_property(TARGET
   PqSenderTests
   PqLatticeTests
   PqHiddenTests
+  PqShieldTests
 PROPERTY FOLDER "tests")
 
 add_dependencies(IntegrationTestLibrary version)
@@ -182,6 +185,7 @@ set_property(TARGET DenominationsTests PROPERTY OUTPUT_NAME "denominations_tests
 set_property(TARGET PqSenderTests PROPERTY OUTPUT_NAME "pq_sender_tests")
 set_property(TARGET PqLatticeTests PROPERTY OUTPUT_NAME "pq_lattice_tests")
 set_property(TARGET PqHiddenTests PROPERTY OUTPUT_NAME "pq_hidden_tests")
+set_property(TARGET PqShieldTests PROPERTY OUTPUT_NAME "pq_shield_tests")
 
 add_test(HashTests hash_tests)
 add_test(HashTargetTests hash_target_tests)
@@ -208,6 +212,7 @@ add_test(DenominationsTests denominations_tests)
 add_test(PqSenderTests pq_sender_tests)
 add_test(PqLatticeTests pq_lattice_tests)
 add_test(PqHiddenTests pq_hidden_tests)
+add_test(PqShieldTests pq_shield_tests)
 # Wallet-sync E2E lives in unit_tests; expose just the PQ integration case under a
 # Pq* name so it joins the regression gate (ctest -R "Pq|Denomination") without
 # pulling in the runtime-broken classical UnitTests suites.
