@@ -30,6 +30,7 @@ namespace {
 
 Hash256 masterHash(const std::vector<uint8_t>& context, const CommitKey& key,
                    const std::vector<Commitment>& statements,
+                   uint64_t witnessNormBound,
                    const std::vector<Commitment>& ws) {
   std::vector<uint8_t> buf;
   buf.insert(buf.end(), kDomainFsOneOutOfMany,
@@ -38,6 +39,8 @@ Hash256 masterHash(const std::vector<uint8_t>& context, const CommitKey& key,
   const uint32_t ctxLen = static_cast<uint32_t>(context.size());
   for (int i = 0; i < 4; ++i) buf.push_back(static_cast<uint8_t>((ctxLen >> (8 * i)) & 0xFF));
   buf.insert(buf.end(), context.begin(), context.end());
+  // Statement parameter: defines the acceptance box, so it is FS-bound.
+  for (int i = 0; i < 8; ++i) buf.push_back(static_cast<uint8_t>((witnessNormBound >> (8 * i)) & 0xFF));
   for (const auto& s : statements) commitmentAppendBytes(buf, s);
   for (const auto& w : ws) commitmentAppendBytes(buf, w);
   return sha3_256(buf.data(), buf.size());
@@ -104,7 +107,8 @@ OneOutOfManyProof proveOneOutOfMany(const CommitKey& key,
     }
     ws[secretIndex] = detail::commitZeroMap(key, y);
 
-    const Hash256 master = masterHash(context, key, statements, ws);
+    const Hash256 master =
+        masterHash(context, key, statements, witnessNormBound, ws);
     std::array<uint8_t, 32> forced;
     std::memcpy(forced.data(), master.data(), 32);
     for (std::size_t j = 0; j < n; ++j) {
@@ -146,7 +150,8 @@ bool verifyOneOutOfMany(const CommitKey& key,
                                   kDomainFsOneOutOfMany);
     ws[j] = detail::reconstructW(key, statements[j], cj, proof.z[j]);
   }
-  const Hash256 master = masterHash(context, key, statements, ws);
+  const Hash256 master =
+      masterHash(context, key, statements, witnessNormBound, ws);
   std::array<uint8_t, 32> xorAll{};
   for (std::size_t j = 0; j < n; ++j) {
     for (std::size_t b = 0; b < 32; ++b) xorAll[b] ^= proof.branchSeeds[j][b];

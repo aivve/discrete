@@ -63,14 +63,20 @@ namespace {
 
 Hash256 transcriptHash(const char* domain, const std::vector<uint8_t>& context,
                        const CommitKey& key, const Commitment& statement,
+                       uint64_t witnessNormBound, uint64_t maskGamma,
                        const Commitment& w) {
   std::vector<uint8_t> buf;
-  buf.reserve(context.size() + 64 + (kMu + 1) * kD * 8);
+  buf.reserve(context.size() + 80 + (kMu + 1) * kD * 8);
   buf.insert(buf.end(), domain, domain + std::strlen(domain));
   buf.insert(buf.end(), key.seed.begin(), key.seed.end());
   const uint32_t ctxLen = static_cast<uint32_t>(context.size());
   for (int i = 0; i < 4; ++i) buf.push_back(static_cast<uint8_t>((ctxLen >> (8 * i)) & 0xFF));
   buf.insert(buf.end(), context.begin(), context.end());
+  // The norm bounds are statement parameters (they define the relation being
+  // proven and the acceptance box): bind them so a proof cannot be presented
+  // under any bound other than the one it was made for.
+  for (int i = 0; i < 8; ++i) buf.push_back(static_cast<uint8_t>((witnessNormBound >> (8 * i)) & 0xFF));
+  for (int i = 0; i < 8; ++i) buf.push_back(static_cast<uint8_t>((maskGamma >> (8 * i)) & 0xFF));
   commitmentAppendBytes(buf, statement);
   commitmentAppendBytes(buf, w);
   return sha3_256(buf.data(), buf.size());
@@ -103,7 +109,8 @@ ZeroOpeningProof proveZeroOpening(const CommitKey& key, const Commitment& c,
                      (attempt << 8) | static_cast<uint64_t>(i), maskGamma - 1);
     }
     const Commitment w = detail::commitZeroMap(key, y);
-    const Hash256 ch = transcriptHash(domain, context, key, c, w);
+    const Hash256 ch =
+        transcriptHash(domain, context, key, c, witnessNormBound, maskGamma, w);
     const Poly challenge = polyChallenge(ch.data(), ch.size(), domain);
 
     std::array<Poly, kLambda> z;
@@ -129,7 +136,8 @@ bool verifyZeroOpening(const CommitKey& key, const Commitment& c,
   const Poly challenge =
       polyChallenge(proof.challengeHash.data(), proof.challengeHash.size(), domain);
   const Commitment w = detail::reconstructW(key, c, challenge, proof.z);
-  const Hash256 ch = transcriptHash(domain, context, key, c, w);
+  const Hash256 ch =
+      transcriptHash(domain, context, key, c, witnessNormBound, maskGamma, w);
   return std::memcmp(ch.data(), proof.challengeHash.data(), ch.size()) == 0;
 }
 

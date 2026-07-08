@@ -361,6 +361,31 @@ identity `Σ_j p_j(x) = x^k`:
   independent implementation MUST bind `(c, denominations)` the same way, and the
   challenge value differs from the naive binding. It changes no wire *size*.
 
+### Norm bounds are transcript-bound (normative, 2026-07-07)
+
+The acceptance-box parameters are part of the statement, so they are bound into
+the Fiat-Shamir transcripts (adversarial-corpus hardening; no wire-size change):
+
+- zero-opening (`discrete-pq-ct-fs-open-v1` / `-fs-balance-v1` / `-fs-gk-agg-v1`):
+  `H(domain ‖ key.seed ‖ LE32(len(ctx)) ‖ ctx ‖ LE64(witnessNormBound) ‖
+  LE64(maskGamma) ‖ C ‖ w)`. For the balance proof this transitively binds the
+  claimed hidden input/output counts (they define the witness bound), so a
+  proof cannot be presented under any other counts or box.
+- OR one-out-of-many (`discrete-pq-ct-fs-ooom-v1`): `LE64(witnessNormBound)`
+  after the context, before the statements.
+- log-N membership: unchanged directly — its aggregate leg is a zero-opening
+  whose (witnessBound, maskGamma) are injective in the outer
+  `witnessNormBound` and `k`, so the binding is inherited.
+
+An independent implementation MUST reproduce these layouts;
+`PqLatticeAdversarial.RecomputedSeedForgery{ZeroOpening,LogProof}` carry
+byte-exact transcript replicas that fail on drift.
+
+`parseLogProof` is canonical like `parseZeroOpeningProof` always was: exact
+length and zero padding bits (re-serialize-equal), so each proof value has one
+byte representation at the lattice layer too, not only behind
+`verifyCtMembership`.
+
 Measured (`PqLattice.DenomAggregateFastPathMatchesAndIsFaster`, N=64):
 **8804 µs → 3692 µs per membership verify (2.38×).** Both prover and verifier
 take the shortcut (`proveValueInSetLog` / `verifyValueInSetLog` pass the hint);

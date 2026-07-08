@@ -505,7 +505,12 @@ bool parseLogProof(const std::vector<uint8_t>& bytes, std::size_t k,
   for (auto& p : out.zC) ok &= unpackPolyCentered(r, p, kZVecBound);
   for (auto& b : out.aggregate.challengeHash) b = static_cast<uint8_t>(r.read(8));
   for (auto& p : out.aggregate.z) ok &= unpackPolyCentered(r, p, zAggBound);
-  return ok && r.ok();
+  if (!ok || !r.ok()) {
+    return false;
+  }
+  // Canonical bytes: exact length and zero padding bits, so each proof value
+  // has exactly ONE representation (same discipline as parseZeroOpeningProof).
+  return serializeLogProof(out, k, witnessNormBound) == bytes;
 }
 
 }  // namespace Lattice

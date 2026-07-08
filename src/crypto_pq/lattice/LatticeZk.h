@@ -25,7 +25,8 @@
 //
 //   Prover:  y ← box(kGamma−1)^kLambda
 //            w = commitZero(y)
-//            c = Challenge(H(domain ‖ context ‖ key.seed ‖ C ‖ w))
+//            c = Challenge(H(domain ‖ key.seed ‖ context ‖ LE64(witnessBound) ‖
+//                            LE64(maskGamma) ‖ C ‖ w))
 //            z = y + c·r          — abort/retry unless ‖z‖∞ ≤ kGamma−1−kKappa·βr
 //   Proof:   (challenge hash, z)
 //   Verify:  ‖z‖∞ bound  ∧  H(… ‖ commitZero(z) − c·C) == challenge hash

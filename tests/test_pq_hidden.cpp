@@ -393,6 +393,146 @@ TEST(PqHidden, SigningDigestBindsHiddenFields) {
   EXPECT_EQ(std::memcmp(ctTxSigningDigest(tx).data(), base.data(), 32), 0);
 }
 
+// --- Adversarial corpus (ported from the BTX/SMILE2 attack suites) --------------
+// Combined-tier statement attacks: the balance statement mixes hidden
+// commitments with public plain sums and the explicit fee, and the membership
+// proof is bound to the exact denomination table. These tests attack the
+// statement-side inputs the way a malicious tx author (or a confused caller)
+// could present them.
+
+// d5/s8 port: the balance layer must reject any statement whose public sums
+// step outside [0, q) — including uint64 overflow of plainOut + fee — and must
+// still work AT the q−1 boundary (the algebra is mod q by design; consensus
+// caps sums at the supply far below q).
+TEST(PqHidden, BalanceStatementBoundariesEnforced) {
+  const std::vector<uint8_t> ctx = ctBalanceContext(hashPat(0x88));
+  const auto r = ctRandomness(hashPat(31));
+  const auto commit100 =
+      serializeCtCommitment(commitValue(ctCommitKey(), 100, r));
+
+  // plainInSum = q: rejected on both sides.
+  {
+    CtBalanceStatement st;
+    st.hiddenOutCommits.push_back(commit100);
+    st.plainInSum = Lattice::kQ;
+    EXPECT_TRUE(proveCtBalance(st, {}, {r}, ctx, seedPat(20)).empty());
+    EXPECT_FALSE(verifyCtBalance(st, std::vector<uint8_t>(64, 0), ctx));
+  }
+  // plainOutSum + fee overflows uint64: rejected.
+  {
+    CtBalanceStatement st;
+    st.hiddenInCommits.push_back(commit100);
+    st.plainOutSum = UINT64_MAX;
+    st.fee = 2;
+    EXPECT_TRUE(proveCtBalance(st, {r}, {}, ctx, seedPat(20)).empty());
+    EXPECT_FALSE(verifyCtBalance(st, std::vector<uint8_t>(64, 0), ctx));
+  }
+  // plainOutSum + fee = q: rejected.
+  {
+    CtBalanceStatement st;
+    st.hiddenInCommits.push_back(commit100);
+    st.plainOutSum = Lattice::kQ - 10;
+    st.fee = 10;
+    EXPECT_TRUE(proveCtBalance(st, {r}, {}, ctx, seedPat(20)).empty());
+    EXPECT_FALSE(verifyCtBalance(st, std::vector<uint8_t>(64, 0), ctx));
+  }
+  // Honest statement at the boundary (q−1 public in) still proves/verifies:
+  // shield of q−1−10 into one hidden output with fee 10.
+  {
+    CtBalanceStatement st;
+    const auto rOut = ctRandomness(hashPat(32));
+    st.hiddenOutCommits.push_back(serializeCtCommitment(
+        commitValue(ctCommitKey(), Lattice::kQ - 11, rOut)));
+    st.plainInSum = Lattice::kQ - 1;
+    st.fee = 10;
+    const auto proof = proveCtBalance(st, {}, {rOut}, ctx, seedPat(21));
+    ASSERT_FALSE(proof.empty());
+    EXPECT_TRUE(verifyCtBalance(st, proof, ctx));
+  }
+}
+
+// c5/d9 port: statement-shape substitutions around a valid proof — swapping
+// the hidden direction, duplicating a commitment, or dropping one — must all
+// be rejected (the residual and the proof layout are statement-derived).
+TEST(PqHidden, BalanceStatementSubstitutionRejected) {
+  BalanceFixture fx;
+  const std::vector<uint8_t> ctx = ctBalanceContext(hashPat(0x99));
+  const std::vector<uint8_t> proof =
+      proveCtBalance(fx.st, fx.rIns, fx.rOuts, ctx, seedPat(22));
+  ASSERT_FALSE(proof.empty());
+  ASSERT_TRUE(verifyCtBalance(fx.st, proof, ctx));
+
+  // Direction swap: hidden ins presented as outs and vice versa.
+  CtBalanceStatement bad = fx.st;
+  std::swap(bad.hiddenInCommits, bad.hiddenOutCommits);
+  std::swap(bad.plainInSum, bad.plainOutSum);
+  EXPECT_FALSE(verifyCtBalance(bad, proof, ctx));
+
+  // Duplicated input commitment: count changes the witness bound and the
+  // proof layout — exact-size parse must reject.
+  bad = fx.st;
+  bad.hiddenInCommits.push_back(bad.hiddenInCommits[0]);
+  EXPECT_FALSE(verifyCtBalance(bad, proof, ctx));
+
+  // Dropped output commitment.
+  bad = fx.st;
+  bad.hiddenOutCommits.pop_back();
+  EXPECT_FALSE(verifyCtBalance(bad, proof, ctx));
+
+  // Reordering hidden commitments keeps the residual (addition commutes) —
+  // pinned as ACCEPTED so the consensus layer knows order is not load-bearing
+  // for balance (each commitment is separately bound by its own membership
+  // proof and output slot).
+  bad = fx.st;
+  std::swap(bad.hiddenOutCommits[0], bad.hiddenOutCommits[1]);
+  EXPECT_TRUE(verifyCtBalance(bad, proof, ctx));
+}
+
+// t5 port: the membership proof is bound to the exact denomination table —
+// order, values, and size. Any table substitution must be rejected.
+TEST(PqHidden, MembershipDenomTableBinding) {
+  TestWallet me(1);
+  const Hash256 ih = hashPat(0xAA);
+  const uint8_t denomIdx = 30;
+  const PqBuiltHiddenOutput built = buildTo(me, ih, 0, denomIdx);
+  const auto denoms = denomTable();
+  const auto r = ctRandomness(built.blindSeed);
+  const std::vector<uint8_t> ctx = ctMembershipContext(hashPat(0xBB), 0);
+
+  const std::vector<uint8_t> proof =
+      proveCtMembership(built.valueCommit, denoms, denomIdx, r, ctx, seedPat(23));
+  ASSERT_FALSE(proof.empty());
+  ASSERT_TRUE(verifyCtMembership(built.valueCommit, denoms, proof, ctx));
+
+  // Reversed table (same values, different order).
+  std::vector<uint64_t> reversed(denoms.rbegin(), denoms.rend());
+  EXPECT_FALSE(verifyCtMembership(built.valueCommit, reversed, proof, ctx));
+
+  // One entry changed (not the secret one).
+  std::vector<uint64_t> tweaked = denoms;
+  tweaked[0] += 1;
+  EXPECT_FALSE(verifyCtMembership(built.valueCommit, tweaked, proof, ctx));
+
+  // Truncated table (different level count -> different proof layout).
+  std::vector<uint64_t> half(denoms.begin(), denoms.begin() + 32);
+  EXPECT_FALSE(verifyCtMembership(built.valueCommit, half, proof, ctx));
+}
+
+// Envelope guard: a denomination set needing k > 8 levels must be rejected
+// up front (prove returns empty, verify returns false) — never reach the
+// level-capped key cache or the lattice envelope with an out-of-range k.
+TEST(PqHidden, MembershipRejectsOversizedDenomSet) {
+  std::vector<uint64_t> big(300);
+  for (std::size_t i = 0; i < big.size(); ++i) big[i] = i + 1;
+  const auto r = ctRandomness(hashPat(41));
+  const auto commit =
+      serializeCtCommitment(commitValue(ctCommitKey(), 5, r));
+  const std::vector<uint8_t> ctx = ctMembershipContext(hashPat(0xCC), 0);
+
+  EXPECT_TRUE(proveCtMembership(commit, big, 4, r, ctx, seedPat(24)).empty());
+  EXPECT_FALSE(verifyCtMembership(commit, big, std::vector<uint8_t>(64, 0), ctx));
+}
+
 int main(int argc, char** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();

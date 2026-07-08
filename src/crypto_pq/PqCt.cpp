@@ -67,7 +67,7 @@ const CommitKey& ctCommitKey() {
 
 const VecCommitKey& ctVecCommitKey(std::size_t k) {
   // The canonical table needs k = 6; small k values appear only in tests.
-  constexpr std::size_t kMaxLevels = 8;
+  constexpr std::size_t kMaxLevels = PQ_CT_MAX_MEMBERSHIP_LEVELS;
   assert(k >= 1 && k <= kMaxLevels);
   static std::mutex mtx;
   static std::unique_ptr<VecCommitKey> cache[kMaxLevels + 1];
@@ -338,6 +338,9 @@ std::vector<uint8_t> proveCtMembership(const std::vector<uint8_t>& valueCommit,
     return {};
   }
   const std::size_t k = ctMembershipLevels(denominations.size());
+  if (k > PQ_CT_MAX_MEMBERSHIP_LEVELS) {
+    return {};  // set too large for the proof-parameter envelope
+  }
   const LogOneOutOfManyProof proof =
       proveValueInSetLog(ctCommitKey(), ctVecCommitKey(k), c, denominations,
                          denomIdx, r, context, rngSeed);
@@ -353,6 +356,9 @@ bool verifyCtMembership(const std::vector<uint8_t>& valueCommit,
     return false;
   }
   const std::size_t k = ctMembershipLevels(denominations.size());
+  if (k > PQ_CT_MAX_MEMBERSHIP_LEVELS) {
+    return false;  // reject BEFORE ctVecCommitKey — its cache is sized to 8
+  }
   LogOneOutOfManyProof proof;
   if (!parseLogProof(proofBytes, k, kEta, proof)) {
     return false;

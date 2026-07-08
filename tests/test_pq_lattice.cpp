@@ -592,6 +592,696 @@ TEST(PqLattice, DenomAggregateFastPathMatchesAndIsFaster) {
   EXPECT_LT(fastUs, genUs);  // the optimized path must be strictly faster
 }
 
+// --- Adversarial corpus (ported from the BTX/SMILE2 attack suites) -------------
+//
+// Scenario classes lifted from btxchain/btx src/test/smile2_{adversarial,deep_
+// adversarial,extreme_adversarial,realworld_attack,comprehensive_gap,audit}
+// _tests.cpp and re-aimed at our primitives: recomputed-FS-seed forgeries,
+// forged selectors, cross-proof component swaps, oversized/undersized shapes,
+// norm-boundary bypasses, context/key/domain-binding mismatches, serialization
+// malleability, and fabricated proofs. Each test attacks the verifier with data
+// an adversary could actually construct from public values.
+
+namespace {
+
+// Little-endian append helpers for the transcript replicas below.
+void appendLe32T(std::vector<uint8_t>& buf, uint32_t v) {
+  for (int i = 0; i < 4; ++i) buf.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+}
+void appendLe64T(std::vector<uint8_t>& buf, uint64_t v) {
+  for (int i = 0; i < 8; ++i) buf.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+}
+
+// Independent replica of the zero-opening Fiat-Shamir transcript
+// (LatticeZk.cpp transcriptHash). Serves two purposes: it pins the normative
+// transcript layout (the honest-proof assertion below fails if the
+// implementation drifts), and it lets the tests mount the strongest possible
+// "recompute the FS seed after tampering" forgery — the f2 scenario.
+Hash256 zkTranscriptReplica(const char* domain, const std::vector<uint8_t>& ctx,
+                            const CommitKey& key, const Commitment& statement,
+                            uint64_t witnessNormBound, uint64_t maskGamma,
+                            const Commitment& w) {
+  std::vector<uint8_t> buf;
+  buf.insert(buf.end(), domain, domain + std::strlen(domain));
+  buf.insert(buf.end(), key.seed.begin(), key.seed.end());
+  appendLe32T(buf, static_cast<uint32_t>(ctx.size()));
+  buf.insert(buf.end(), ctx.begin(), ctx.end());
+  appendLe64T(buf, witnessNormBound);
+  appendLe64T(buf, maskGamma);
+  commitmentAppendBytes(buf, statement);
+  commitmentAppendBytes(buf, w);
+  return sha3_256(buf.data(), buf.size());
+}
+
+// Independent replica of the log-N one-out-of-many master hash
+// (LatticeLogOneOutOfMany.cpp masterHash), denomination-hint path.
+constexpr char kGkDomainReplica[] = "discrete-pq-ct-fs-gk-v1";
+Hash256 gkMasterReplica(const std::vector<uint8_t>& ctx, const CommitKey& key,
+                        const VecCommitKey& vecKey, uint64_t nStatements,
+                        const Commitment& c, const std::vector<uint64_t>& denoms,
+                        const VecCommitment& b, const VecCommitment& cc,
+                        const std::vector<Commitment>& e, const VecCommitment& a,
+                        const VecCommitment& d) {
+  std::vector<uint8_t> buf;
+  buf.insert(buf.end(), kGkDomainReplica,
+             kGkDomainReplica + std::strlen(kGkDomainReplica));
+  buf.insert(buf.end(), key.seed.begin(), key.seed.end());
+  buf.insert(buf.end(), vecKey.seed.begin(), vecKey.seed.end());
+  appendLe64T(buf, nStatements);
+  appendLe32T(buf, static_cast<uint32_t>(ctx.size()));
+  buf.insert(buf.end(), ctx.begin(), ctx.end());
+  commitmentAppendBytes(buf, c);
+  for (uint64_t dv : denoms) appendLe64T(buf, dv);
+  vecCommitmentAppendBytes(buf, b);
+  vecCommitmentAppendBytes(buf, cc);
+  for (const auto& ei : e) commitmentAppendBytes(buf, ei);
+  vecCommitmentAppendBytes(buf, a);
+  vecCommitmentAppendBytes(buf, d);
+  return sha3_256(buf.data(), buf.size());
+}
+
+// The verifier's reconstruction of the untransmitted GK first-message
+// commitments, from public proof data only (what an attacker also has).
+void gkReconstructAD(const VecCommitKey& vecKey, const LogOneOutOfManyProof& p,
+                     const Poly& x, VecCommitment& A, VecCommitment& D) {
+  A = vecCommitSub(commitVec(vecKey, p.f, p.zB), vecCommitScale(x, p.B));
+  std::vector<Poly> h(p.f.size());
+  for (std::size_t mu = 0; mu < p.f.size(); ++mu) {
+    h[mu] = polyMul(p.f[mu], polySub(x, p.f[mu]));
+  }
+  D = vecCommitSub(commitVec(vecKey, h, p.zC), vecCommitScale(x, p.C));
+}
+
+std::array<uint8_t, 32> toSeed(const Hash256& h) {
+  std::array<uint8_t, 32> s;
+  std::memcpy(s.data(), h.data(), 32);
+  return s;
+}
+
+}  // namespace
+
+// c6 port: commitment keys are deterministic in their seed and differ across
+// seeds — "nothing up my sleeve" depends on exactly this.
+TEST(PqLatticeAdversarial, CommitKeyDeterminism) {
+  const CommitKey k1 = expandCommitKey(seedPat(50));
+  const CommitKey k2 = expandCommitKey(seedPat(50));
+  EXPECT_EQ(k1.A0p[0][0], k2.A0p[0][0]);
+  EXPECT_EQ(k1.a1p[0], k2.a1p[0]);
+  const CommitKey k3 = expandCommitKey(seedPat(51));
+  EXPECT_NE(k1.A0p[0][0], k3.A0p[0][0]);
+
+  const VecCommitKey v1 = expandVecCommitKey(seedPat(50), 3);
+  const VecCommitKey v2 = expandVecCommitKey(seedPat(50), 3);
+  EXPECT_EQ(v1.A0p[0][0], v2.A0p[0][0]);
+  EXPECT_EQ(v1.a1p[0], v2.a1p[0]);
+}
+
+// t5/l3 port: a proof is bound to the commitment KEY it was made under. A
+// verifier with a different (scalar or vector) key must reject.
+TEST(PqLatticeAdversarial, WrongKeyRejected) {
+  const CommitKey key = expandCommitKey(seedPat(52));
+  const CommitKey otherKey = expandCommitKey(seedPat(53));
+  const auto rs = seedPat(54);
+  const Randomness r = sampleRandomness(rs.data(), rs.size(), 1);
+
+  const Commitment c = commit(key, polyConst(0), r);
+  const ZeroOpeningProof zp =
+      proveZeroOpening(key, c, r, kEta, kDomainFsOpening, {}, seedPat(55));
+  ASSERT_TRUE(verifyZeroOpening(key, c, zp, kEta, kDomainFsOpening, {}));
+  EXPECT_FALSE(verifyZeroOpening(otherKey, c, zp, kEta, kDomainFsOpening, {}));
+
+  const std::vector<uint64_t> denoms = {1, 2, 5, 10};
+  const VecCommitKey vecKey = expandVecCommitKey(seedPat(52), 2);
+  const VecCommitKey otherVecKey = expandVecCommitKey(seedPat(53), 2);
+  const Commitment cv = commitValue(key, 5, r);
+  const LogOneOutOfManyProof lp =
+      proveValueInSetLog(key, vecKey, cv, denoms, 2, r, {}, seedPat(55));
+  ASSERT_TRUE(verifyValueInSetLog(key, vecKey, cv, denoms, lp, {}));
+  EXPECT_FALSE(verifyValueInSetLog(otherKey, vecKey, cv, denoms, lp, {}));
+  EXPECT_FALSE(verifyValueInSetLog(key, otherVecKey, cv, denoms, lp, {}));
+}
+
+// d7/t5 port: the same statement proven under one Fiat-Shamir domain must not
+// verify under another (opening vs balance domains here).
+TEST(PqLatticeAdversarial, CrossDomainProofRejected) {
+  const CommitKey key = expandCommitKey(seedPat(56));
+  const auto rs = seedPat(57);
+  const Randomness r = sampleRandomness(rs.data(), rs.size(), 1);
+  const Commitment c = commit(key, polyConst(0), r);
+  const std::vector<uint8_t> ctx = {0x01};
+
+  const ZeroOpeningProof po =
+      proveZeroOpening(key, c, r, kEta, kDomainFsOpening, ctx, seedPat(58));
+  ASSERT_TRUE(verifyZeroOpening(key, c, po, kEta, kDomainFsOpening, ctx));
+  EXPECT_FALSE(verifyZeroOpening(key, c, po, kEta, kDomainFsBalance, ctx));
+
+  const ZeroOpeningProof pb =
+      proveZeroOpening(key, c, r, kEta, kDomainFsBalance, ctx, seedPat(58));
+  ASSERT_TRUE(verifyZeroOpening(key, c, pb, kEta, kDomainFsBalance, ctx));
+  EXPECT_FALSE(verifyZeroOpening(key, c, pb, kEta, kDomainFsOpening, ctx));
+}
+
+// The norm bounds are statement parameters: a proof made for one
+// (witnessNormBound, maskGamma) must not be accepted under any other — even a
+// looser one (the transcript binds both). Balance wrapper: the claimed
+// input/output counts feed the bound, so inflated counts must reject too.
+TEST(PqLatticeAdversarial, NormBoundsAreTranscriptBound) {
+  const CommitKey key = expandCommitKey(seedPat(59));
+  const auto rs = seedPat(60);
+  const Randomness r = sampleRandomness(rs.data(), rs.size(), 1);
+  const Commitment c = commit(key, polyConst(0), r);
+
+  const ZeroOpeningProof proof =
+      proveZeroOpening(key, c, r, kEta, kDomainFsOpening, {}, seedPat(61));
+  ASSERT_TRUE(verifyZeroOpening(key, c, proof, kEta, kDomainFsOpening, {}));
+  EXPECT_FALSE(verifyZeroOpening(key, c, proof, kEta + 1, kDomainFsOpening, {}));
+  EXPECT_FALSE(verifyZeroOpening(key, c, proof, kEta, kDomainFsOpening, {},
+                                 2 * kGamma));
+
+  const Randomness rIn = sampleRandomness(rs.data(), rs.size(), 2);
+  const Randomness rOut = sampleRandomness(rs.data(), rs.size(), 3);
+  const std::vector<Commitment> ins = {commitValue(key, 100, rIn)};
+  const std::vector<Commitment> outs = {commitValue(key, 99, rOut)};
+  const ZeroOpeningProof bp =
+      proveBalance(key, ins, {rIn}, outs, {rOut}, 1, {}, seedPat(62));
+  ASSERT_TRUE(verifyBalance(key, ins, outs, 1, 1, 1, bp, {}));
+  EXPECT_FALSE(verifyBalance(key, ins, outs, 1, 2, 1, bp, {}));
+  EXPECT_FALSE(verifyBalance(key, ins, outs, 1, 1, 2, bp, {}));
+}
+
+// f1/f2 port — the strongest malleability attack: tamper a response and then
+// RECOMPUTE the Fiat-Shamir hash the way the verifier would, iterating the
+// fixed-point map a few times. Verification must fail at every iterate: the
+// challenge feeds the reconstruction of w, which feeds the hash, so a
+// consistent forged transcript is a hash fixed point the attacker cannot find.
+// The replica-vs-honest assertion doubles as an independent recomputation of
+// the transcript (it fails if the normative layout drifts).
+TEST(PqLatticeAdversarial, RecomputedSeedForgeryZeroOpening) {
+  const CommitKey key = expandCommitKey(seedPat(63));
+  const auto rs = seedPat(64);
+  const Randomness r = sampleRandomness(rs.data(), rs.size(), 1);
+  const Commitment c = commit(key, polyConst(0), r);
+  const std::vector<uint8_t> ctx = {0xC7};
+
+  const ZeroOpeningProof proof =
+      proveZeroOpening(key, c, r, kEta, kDomainFsOpening, ctx, seedPat(65));
+  ASSERT_TRUE(verifyZeroOpening(key, c, proof, kEta, kDomainFsOpening, ctx));
+
+  // Replica sanity: recompute the honest transcript independently.
+  {
+    const Poly ch = polyChallenge(proof.challengeHash.data(),
+                                  proof.challengeHash.size(), kDomainFsOpening);
+    const Commitment w = detail::reconstructW(key, c, ch, proof.z);
+    const Hash256 replica =
+        zkTranscriptReplica(kDomainFsOpening, ctx, key, c, kEta, kGamma, w);
+    EXPECT_EQ(std::memcmp(replica.data(), proof.challengeHash.data(), 32), 0)
+        << "transcript replica drifted from the implementation";
+  }
+
+  // Attack: tamper one response coefficient, then recompute the seed.
+  ZeroOpeningProof forged = proof;
+  forged.z[0].c[0] = addMod(forged.z[0].c[0], 1);
+  EXPECT_FALSE(verifyZeroOpening(key, c, forged, kEta, kDomainFsOpening, ctx));
+  for (int iter = 0; iter < 4; ++iter) {
+    const Poly ch = polyChallenge(forged.challengeHash.data(),
+                                  forged.challengeHash.size(), kDomainFsOpening);
+    const Commitment w = detail::reconstructW(key, c, ch, forged.z);
+    const Hash256 next =
+        zkTranscriptReplica(kDomainFsOpening, ctx, key, c, kEta, kGamma, w);
+    std::memcpy(forged.challengeHash.data(), next.data(), 32);
+    EXPECT_FALSE(verifyZeroOpening(key, c, forged, kEta, kDomainFsOpening, ctx))
+        << "recomputed-seed forgery accepted at iterate " << iter;
+  }
+}
+
+// f2 port for the log-N membership proof: tamper a garbage commitment, then
+// recompute the master hash exactly as the verifier would (A/D reconstructed
+// from public data). Every fixed-point iterate must still be rejected.
+TEST(PqLatticeAdversarial, RecomputedSeedForgeryLogProof) {
+  const CommitKey key = expandCommitKey(seedPat(66));
+  const std::vector<uint64_t> denoms = {1, 2, 5, 10, 20, 50, 100, 200};
+  const VecCommitKey vecKey = expandVecCommitKey(seedPat(67), 3);
+  const auto rs = seedPat(68);
+  const Randomness r = sampleRandomness(rs.data(), rs.size(), 1);
+  const Commitment c = commitValue(key, 50, r);
+  const std::vector<uint8_t> ctx = {0xC8};
+
+  const LogOneOutOfManyProof proof =
+      proveValueInSetLog(key, vecKey, c, denoms, 5, r, ctx, seedPat(69));
+  ASSERT_TRUE(verifyValueInSetLog(key, vecKey, c, denoms, proof, ctx));
+
+  // Replica sanity: recompute the honest master hash independently.
+  {
+    const Poly x = polyChallenge(proof.challengeSeed.data(),
+                                 proof.challengeSeed.size(), kGkDomainReplica);
+    VecCommitment A, D;
+    gkReconstructAD(vecKey, proof, x, A, D);
+    const Hash256 replica = gkMasterReplica(ctx, key, vecKey, denoms.size(), c,
+                                            denoms, proof.B, proof.C, proof.E,
+                                            A, D);
+    EXPECT_EQ(std::memcmp(replica.data(), proof.challengeSeed.data(), 32), 0)
+        << "master-hash replica drifted from the implementation";
+  }
+
+  LogOneOutOfManyProof forged = proof;
+  forged.E[0].t1.c[0] = addMod(forged.E[0].t1.c[0], 1);
+  EXPECT_FALSE(verifyValueInSetLog(key, vecKey, c, denoms, forged, ctx));
+  for (int iter = 0; iter < 3; ++iter) {
+    const Poly x = polyChallenge(forged.challengeSeed.data(),
+                                 forged.challengeSeed.size(), kGkDomainReplica);
+    VecCommitment A, D;
+    gkReconstructAD(vecKey, forged, x, A, D);
+    const Hash256 next = gkMasterReplica(ctx, key, vecKey, denoms.size(), c,
+                                         denoms, forged.B, forged.C, forged.E,
+                                         A, D);
+    forged.challengeSeed = toSeed(next);
+    EXPECT_FALSE(verifyValueInSetLog(key, vecKey, c, denoms, forged, ctx))
+        << "recomputed-seed forgery accepted at iterate " << iter;
+  }
+}
+
+// Forged-selector port: the GK masked bits f_mu are the proof's index
+// selector. Substituting f <-> x-f flips which branch every p_j favors;
+// permuting or shifting the f must likewise die (the bit commitments B/C and
+// the reconstructed A/D no longer match the transcript).
+TEST(PqLatticeAdversarial, LogProofSelectorForgeryRejected) {
+  const CommitKey key = expandCommitKey(seedPat(70));
+  const std::vector<uint64_t> denoms = {1, 2, 5, 10, 20, 50, 100, 200};
+  const VecCommitKey vecKey = expandVecCommitKey(seedPat(71), 3);
+  const auto rs = seedPat(72);
+  const Randomness r = sampleRandomness(rs.data(), rs.size(), 1);
+  const Commitment c = commitValue(key, 50, r);  // index 5 = bits 101
+
+  const LogOneOutOfManyProof good =
+      proveValueInSetLog(key, vecKey, c, denoms, 5, r, {}, seedPat(73));
+  ASSERT_TRUE(verifyValueInSetLog(key, vecKey, c, denoms, good, {}));
+  const Poly x = polyChallenge(good.challengeSeed.data(),
+                               good.challengeSeed.size(), kGkDomainReplica);
+
+  // Bit flip: f' = x - f targets the sibling index at that level.
+  LogOneOutOfManyProof bad = good;
+  bad.f[0] = polySub(x, good.f[0]);
+  EXPECT_FALSE(verifyValueInSetLog(key, vecKey, c, denoms, bad, {}));
+
+  // Level permutation: claim the bit pattern in a different order.
+  bad = good;
+  std::swap(bad.f[0], bad.f[2]);
+  EXPECT_FALSE(verifyValueInSetLog(key, vecKey, c, denoms, bad, {}));
+
+  // Out-of-range "bit": f' = f + x encodes delta = 2.
+  bad = good;
+  bad.f[1] = polyAdd(good.f[1], x);
+  EXPECT_FALSE(verifyValueInSetLog(key, vecKey, c, denoms, bad, {}));
+}
+
+// c3-5/d1/d2 port: components of two independently valid proofs must not be
+// mixable. Swap every swappable component class and expect rejection on both
+// statements.
+TEST(PqLatticeAdversarial, LogProofCrossProofSwapRejected) {
+  const CommitKey key = expandCommitKey(seedPat(74));
+  const std::vector<uint64_t> denoms = {1, 2, 5, 10, 20, 50, 100, 200};
+  const VecCommitKey vecKey = expandVecCommitKey(seedPat(75), 3);
+  const auto rs = seedPat(76);
+  const Randomness r1 = sampleRandomness(rs.data(), rs.size(), 1);
+  const Randomness r2 = sampleRandomness(rs.data(), rs.size(), 2);
+  const Commitment c1 = commitValue(key, 5, r1);
+  const Commitment c2 = commitValue(key, 100, r2);
+  const std::vector<uint8_t> ctx = {0x33};
+
+  const LogOneOutOfManyProof p1 =
+      proveValueInSetLog(key, vecKey, c1, denoms, 2, r1, ctx, seedPat(77));
+  const LogOneOutOfManyProof p2 =
+      proveValueInSetLog(key, vecKey, c2, denoms, 6, r2, ctx, seedPat(78));
+  ASSERT_TRUE(verifyValueInSetLog(key, vecKey, c1, denoms, p1, ctx));
+  ASSERT_TRUE(verifyValueInSetLog(key, vecKey, c2, denoms, p2, ctx));
+
+  LogOneOutOfManyProof mixed = p1;
+  mixed.aggregate = p2.aggregate;
+  EXPECT_FALSE(verifyValueInSetLog(key, vecKey, c1, denoms, mixed, ctx));
+
+  mixed = p1;
+  mixed.B = p2.B;
+  mixed.C = p2.C;
+  EXPECT_FALSE(verifyValueInSetLog(key, vecKey, c1, denoms, mixed, ctx));
+
+  mixed = p1;
+  mixed.E = p2.E;
+  EXPECT_FALSE(verifyValueInSetLog(key, vecKey, c1, denoms, mixed, ctx));
+
+  mixed = p1;
+  mixed.challengeSeed = p2.challengeSeed;
+  EXPECT_FALSE(verifyValueInSetLog(key, vecKey, c1, denoms, mixed, ctx));
+
+  mixed = p1;
+  mixed.f = p2.f;
+  mixed.zB = p2.zB;
+  mixed.zC = p2.zC;
+  EXPECT_FALSE(verifyValueInSetLog(key, vecKey, c1, denoms, mixed, ctx));
+}
+
+// c5/i3/g port — "oversized shape": every vector in the proof and the
+// statement set itself is length-checked before any algebra. Also covers the
+// parameter envelope: a k = 8 statement set is structurally valid but outside
+// the mask envelope at the current q, and must be rejected gracefully
+// (no assert, no allocation blowup).
+TEST(PqLatticeAdversarial, LogProofShapeAttacksRejected) {
+  const CommitKey key = expandCommitKey(seedPat(79));
+  const std::vector<uint64_t> denoms = {1, 2, 5, 10, 20, 50, 100, 200};
+  const VecCommitKey vecKey = expandVecCommitKey(seedPat(80), 3);
+  const auto rs = seedPat(81);
+  const Randomness r = sampleRandomness(rs.data(), rs.size(), 1);
+  const Commitment c = commitValue(key, 10, r);
+
+  const LogOneOutOfManyProof good =
+      proveValueInSetLog(key, vecKey, c, denoms, 3, r, {}, seedPat(82));
+  ASSERT_TRUE(verifyValueInSetLog(key, vecKey, c, denoms, good, {}));
+
+  LogOneOutOfManyProof bad = good;
+  bad.E.push_back(Commitment{});
+  EXPECT_FALSE(verifyValueInSetLog(key, vecKey, c, denoms, bad, {}));
+  bad = good;
+  bad.E.pop_back();
+  EXPECT_FALSE(verifyValueInSetLog(key, vecKey, c, denoms, bad, {}));
+  bad = good;
+  bad.f.push_back(Poly{});
+  EXPECT_FALSE(verifyValueInSetLog(key, vecKey, c, denoms, bad, {}));
+  bad = good;
+  bad.zB.pop_back();
+  EXPECT_FALSE(verifyValueInSetLog(key, vecKey, c, denoms, bad, {}));
+  bad = good;
+  bad.zC.push_back(Poly{});
+  EXPECT_FALSE(verifyValueInSetLog(key, vecKey, c, denoms, bad, {}));
+  bad = good;
+  bad.B.t.push_back(Poly{});
+  EXPECT_FALSE(verifyValueInSetLog(key, vecKey, c, denoms, bad, {}));
+  bad = good;
+  bad.C.t0.pop_back();
+  EXPECT_FALSE(verifyValueInSetLog(key, vecKey, c, denoms, bad, {}));
+
+  // Statement-set shapes: non-power-of-two, too small, vecKey mismatch. The
+  // proof came from proveValueInSetLog, so it is bound to the denomination-
+  // hint transcript — verify through the same hint.
+  const DenomAggregateHint hint{&c, &denoms};
+  std::vector<Commitment> statements;
+  for (uint64_t d : denoms) statements.push_back(commitSub(c, publicValueCommitment(d)));
+  ASSERT_TRUE(verifyLogOneOutOfMany(key, vecKey, statements, good, kEta, {}, &hint));
+  std::vector<Commitment> seven(statements.begin(), statements.end() - 1);
+  EXPECT_FALSE(verifyLogOneOutOfMany(key, vecKey, seven, good, kEta, {}, &hint));
+  EXPECT_FALSE(verifyLogOneOutOfMany(key, vecKey, {statements[0]}, good, kEta, {}, &hint));
+  const VecCommitKey vecKey2 = expandVecCommitKey(seedPat(80), 2);
+  EXPECT_FALSE(verifyLogOneOutOfMany(key, vecKey2, statements, good, kEta, {}, &hint));
+
+  // k = 8 (N = 256): outside the aggregate-mask envelope at the current q.
+  // A correctly-shaped all-zero proof must be rejected without incident.
+  const VecCommitKey vecKey8 = expandVecCommitKey(seedPat(80), 8);
+  std::vector<Commitment> big(256);
+  LogOneOutOfManyProof zero8;
+  zero8.B.t0.resize(kMu);
+  zero8.B.t.resize(8);
+  zero8.C.t0.resize(kMu);
+  zero8.C.t.resize(8);
+  zero8.E.resize(8);
+  zero8.f.resize(8);
+  zero8.zB.resize(vecRandLen(8));
+  zero8.zC.resize(vecRandLen(8));
+  EXPECT_FALSE(verifyLogOneOutOfMany(key, vecKey8, big, zero8, kEta, {}));
+}
+
+// Shape checks for the OR baseline, plus its (now transcript-bound) witness
+// norm bound.
+TEST(PqLatticeAdversarial, OrProofShapeAndBoundBindingRejected) {
+  const CommitKey key = expandCommitKey(seedPat(83));
+  const auto rs = seedPat(84);
+  const std::vector<uint64_t> denoms = {1, 2, 5, 10};
+  const Randomness r = sampleRandomness(rs.data(), rs.size(), 1);
+  const Commitment c = commitValue(key, 2, r);
+
+  const OneOutOfManyProof good =
+      proveValueInSet(key, c, denoms, 1, r, {}, seedPat(85));
+  ASSERT_TRUE(verifyValueInSet(key, c, denoms, good, {}));
+
+  std::vector<Commitment> statements;
+  for (uint64_t d : denoms) statements.push_back(commitSub(c, publicValueCommitment(d)));
+  ASSERT_TRUE(verifyOneOutOfMany(key, statements, good, kEta, {}));
+  // Statement-parameter binding: verifying under a looser bound must fail.
+  EXPECT_FALSE(verifyOneOutOfMany(key, statements, good, kEta + 1, {}));
+
+  OneOutOfManyProof bad = good;
+  bad.branchSeeds.push_back({});
+  EXPECT_FALSE(verifyOneOutOfMany(key, statements, bad, kEta, {}));
+  bad = good;
+  bad.z.pop_back();
+  EXPECT_FALSE(verifyOneOutOfMany(key, statements, bad, kEta, {}));
+  EXPECT_FALSE(verifyOneOutOfMany(key, {}, good, kEta, {}));
+}
+
+// c4/k1-k3 port: norm-boundary behavior, on both the verifier and the packing
+// layer. A coefficient at the box edge is fine; one past it is rejected by
+// pack, unpack, and verify alike.
+TEST(PqLatticeAdversarial, NormBoundaryEnforced) {
+  const CommitKey key = expandCommitKey(seedPat(86));
+  const auto rs = seedPat(87);
+  const Randomness r = sampleRandomness(rs.data(), rs.size(), 1);
+  const Commitment c = commit(key, polyConst(0), r);
+  const ZeroOpeningProof good =
+      proveZeroOpening(key, c, r, kEta, kDomainFsOpening, {}, seedPat(88));
+  ASSERT_TRUE(verifyZeroOpening(key, c, good, kEta, kDomainFsOpening, {}));
+  const uint64_t bound = zBound(kEta);
+
+  // Out-of-box response coefficients — positive and negative side.
+  ZeroOpeningProof bad = good;
+  bad.z[0].c[0] = bound + 1;
+  EXPECT_FALSE(verifyZeroOpening(key, c, bad, kEta, kDomainFsOpening, {}));
+  bad = good;
+  bad.z[0].c[0] = kQ - (bound + 1);
+  EXPECT_FALSE(verifyZeroOpening(key, c, bad, kEta, kDomainFsOpening, {}));
+
+  // Packing layer: exactly at the bound round-trips; past it is rejected on
+  // write; a crafted over-range field is rejected on read.
+  Poly edge;
+  edge.c[0] = bound;
+  edge.c[1] = kQ - bound;
+  {
+    BitWriter w;
+    ASSERT_TRUE(packPolyCentered(w, edge, bound));
+    const std::vector<uint8_t> bytes = w.take();
+    BitReader rd(bytes);
+    Poly back;
+    ASSERT_TRUE(unpackPolyCentered(rd, back, bound));
+    EXPECT_EQ(edge, back);
+  }
+  {
+    Poly over;
+    over.c[0] = bound + 1;
+    BitWriter w;
+    EXPECT_FALSE(packPolyCentered(w, over, bound));
+  }
+  {
+    // The bit width can represent values past 2*bound; the reader must reject
+    // them (non-canonical field encoding).
+    const unsigned bits = bitsForBound(bound);
+    ASSERT_GT((uint64_t(1) << bits) - 1, 2 * bound);
+    BitWriter w;
+    w.write(2 * bound + 1, bits);
+    for (std::size_t i = 1; i < kD; ++i) w.write(0, bits);
+    const std::vector<uint8_t> bytes = w.take();
+    BitReader rd(bytes);
+    Poly p;
+    EXPECT_FALSE(unpackPolyCentered(rd, p, bound));
+  }
+}
+
+// d15 port: fabricated proofs — all-zero and random-noise — must never verify
+// against a non-trivial statement.
+TEST(PqLatticeAdversarial, FabricatedProofsRejected) {
+  const CommitKey key = expandCommitKey(seedPat(89));
+  const auto rs = seedPat(90);
+  const Randomness r = sampleRandomness(rs.data(), rs.size(), 1);
+  const Commitment c = commit(key, polyConst(0), r);
+
+  ZeroOpeningProof zero{};
+  EXPECT_FALSE(verifyZeroOpening(key, c, zero, kEta, kDomainFsOpening, {}));
+
+  const uint64_t bound = zBound(kEta);
+  for (uint64_t i = 0; i < 64; ++i) {
+    ZeroOpeningProof noise;
+    const Hash256 h = sha3_256(&i, sizeof(i));
+    std::memcpy(noise.challengeHash.data(), h.data(), 32);
+    for (std::size_t j = 0; j < kLambda; ++j) {
+      noise.z[j] = polyBox(h.data(), h.size(), "fabricated", (i << 8) | j, bound);
+    }
+    ASSERT_FALSE(verifyZeroOpening(key, c, noise, kEta, kDomainFsOpening, {}))
+        << "random-noise proof accepted at iteration " << i;
+  }
+
+  const std::vector<uint64_t> denoms = {1, 2, 5, 10};
+  const VecCommitKey vecKey = expandVecCommitKey(seedPat(91), 2);
+  const Commitment cv = commitValue(key, 5, r);
+  LogOneOutOfManyProof zeroLog;
+  zeroLog.B.t0.resize(kMu);
+  zeroLog.B.t.resize(2);
+  zeroLog.C.t0.resize(kMu);
+  zeroLog.C.t.resize(2);
+  zeroLog.E.resize(2);
+  zeroLog.f.resize(2);
+  zeroLog.zB.resize(vecRandLen(2));
+  zeroLog.zC.resize(vecRandLen(2));
+  EXPECT_FALSE(verifyValueInSetLog(key, vecKey, cv, denoms, zeroLog, {}));
+}
+
+// The denomination-hint transcript binds (c, denominations) themselves, not
+// just the derived statement set. The translation (c + DG, d_j + D) yields the
+// IDENTICAL derived statements — the generic path correctly accepts it (same
+// mathematical statement), while the hint path must reject it, and reordering
+// the set must reject on both paths. This is the t5 "binds to set order" port
+// plus the sharpest hint-binding case an attacker could try.
+TEST(PqLatticeAdversarial, DenomHintBindsSetAndOrder) {
+  const CommitKey key = expandCommitKey(seedPat(92));
+  const std::vector<uint64_t> denoms = {10, 20, 50, 100};
+  const VecCommitKey vecKey = expandVecCommitKey(seedPat(93), 2);
+  const auto rs = seedPat(94);
+  const Randomness r = sampleRandomness(rs.data(), rs.size(), 1);
+  const Commitment c = commitValue(key, 50, r);  // index 2
+  const std::vector<uint8_t> ctx = {0x44};
+
+  const uint64_t shift = 1000;
+  std::vector<uint64_t> denomsShifted;
+  for (uint64_t d : denoms) denomsShifted.push_back(d + shift);
+  const Commitment cShifted = commitAdd(c, publicValueCommitment(shift));
+
+  // The derived statement sets are identical.
+  std::vector<Commitment> statements, statementsShifted;
+  for (std::size_t j = 0; j < denoms.size(); ++j) {
+    statements.push_back(commitSub(c, publicValueCommitment(denoms[j])));
+    statementsShifted.push_back(
+        commitSub(cShifted, publicValueCommitment(denomsShifted[j])));
+    ASSERT_EQ(statements[j], statementsShifted[j]);
+  }
+
+  // Generic path: same statement set, so the proof correctly transfers.
+  const LogOneOutOfManyProof generic = proveLogOneOutOfMany(
+      key, vecKey, statements, 2, r, kEta, ctx, seedPat(95), nullptr);
+  EXPECT_TRUE(verifyLogOneOutOfMany(key, vecKey, statementsShifted, generic,
+                                    kEta, ctx, nullptr));
+
+  // Hint path: the transcript binds (c, denoms) — the translated presentation
+  // is a DIFFERENT claimed value opening and must be rejected.
+  const LogOneOutOfManyProof hinted =
+      proveValueInSetLog(key, vecKey, c, denoms, 2, r, ctx, seedPat(95));
+  ASSERT_TRUE(verifyValueInSetLog(key, vecKey, c, denoms, hinted, ctx));
+  EXPECT_FALSE(verifyValueInSetLog(key, vecKey, cShifted, denomsShifted,
+                                   hinted, ctx));
+
+  // Set-order binding (both paths reject a reordered table).
+  std::vector<uint64_t> reordered = {20, 10, 50, 100};
+  EXPECT_FALSE(verifyValueInSetLog(key, vecKey, c, reordered, hinted, ctx));
+}
+
+// d5 port: amounts are residue classes mod q. commitValue(v) == commitValue(v
+// + q) is a FACT of the algebra, so the mod-q balance identity alone cannot
+// stop +q inflation. The design containment is exactly: every hidden value is
+// membership-proven against a table of denominations < q, output counts are
+// capped, and q > total supply (pinned in ParamsSane) — so honest sums never
+// wrap and a wrapped claim cannot pass membership.
+TEST(PqLatticeAdversarial, ModQWrapFactPinned) {
+  const CommitKey key = expandCommitKey(seedPat(96));
+  const auto rs = seedPat(97);
+  const Randomness r = sampleRandomness(rs.data(), rs.size(), 1);
+  EXPECT_EQ(commitValue(key, 7, r), commitValue(key, kQ + 7, r));
+  EXPECT_EQ(publicValueCommitment(0), publicValueCommitment(kQ));
+
+  // The wrapped output balances against the unwrapped input — mod-q algebra
+  // cannot tell 100 from q+100. Membership against a sub-q table is what
+  // makes this unreachable on chain.
+  const Randomness rIn = sampleRandomness(rs.data(), rs.size(), 2);
+  const Randomness rOut = sampleRandomness(rs.data(), rs.size(), 3);
+  const std::vector<Commitment> ins = {commitValue(key, 100, rIn)};
+  const std::vector<Commitment> outs = {commitValue(key, kQ + 100, rOut)};
+  const ZeroOpeningProof proof =
+      proveBalance(key, ins, {rIn}, outs, {rOut}, 0, {}, seedPat(98));
+  EXPECT_TRUE(verifyBalance(key, ins, outs, 0, 1, 1, proof, {}));
+}
+
+// c7/g/a0 port: serialization is canonical — exact length, zero padding bits,
+// in-range fields. Bit flips anywhere in the byte stream must fail parse or
+// verification; trailing bytes and padding-bit tampering must fail parse.
+TEST(PqLatticeAdversarial, LogProofBytesCanonicalAndTamperEvident) {
+  const CommitKey key = expandCommitKey(seedPat(99));
+  const std::vector<uint64_t> denoms = {1, 2, 5, 10, 20, 50, 100, 200};
+  const std::size_t k = 3;
+  const VecCommitKey vecKey = expandVecCommitKey(seedPat(100), k);
+  const auto rs = seedPat(101);
+  const Randomness r = sampleRandomness(rs.data(), rs.size(), 1);
+  const Commitment c = commitValue(key, 20, r);
+  const LogOneOutOfManyProof proof =
+      proveValueInSetLog(key, vecKey, c, denoms, 4, r, {}, seedPat(102));
+  const std::vector<uint8_t> bytes = serializeLogProof(proof, k, kEta);
+
+  LogOneOutOfManyProof parsed;
+  ASSERT_TRUE(parseLogProof(bytes, k, kEta, parsed));
+
+  // Trailing byte: non-canonical length must fail parse.
+  std::vector<uint8_t> longer = bytes;
+  longer.push_back(0);
+  EXPECT_FALSE(parseLogProof(longer, k, kEta, parsed));
+  // Nonzero padding bits in the final byte must fail parse.
+  std::vector<uint8_t> pad = bytes;
+  pad.back() ^= 0x80;
+  if (parseLogProof(pad, k, kEta, parsed)) {
+    // 0x80 was a used bit — then it is a value flip and must fail verify.
+    EXPECT_FALSE(verifyValueInSetLog(key, vecKey, c, denoms, parsed, {}));
+  }
+  // Wrong layout parameters reject the same bytes.
+  EXPECT_FALSE(parseLogProof(bytes, k, kEta + 1, parsed));
+  EXPECT_FALSE(parseLogProof(bytes, k - 1, kEta, parsed));
+
+  // Bit-flip sweep across the whole stream (sampled): every flip must fail
+  // parse or fail verification — no malleable bit positions.
+  for (std::size_t pos = 0; pos < bytes.size() * 8; pos += 4999) {
+    std::vector<uint8_t> flipped = bytes;
+    flipped[pos / 8] ^= static_cast<uint8_t>(1u << (pos % 8));
+    LogOneOutOfManyProof fp;
+    if (!parseLogProof(flipped, k, kEta, fp)) {
+      continue;
+    }
+    EXPECT_FALSE(verifyValueInSetLog(key, vecKey, c, denoms, fp, {}))
+        << "malleable bit at position " << pos;
+  }
+}
+
+// c8/t4 port: deterministic proving (same seed -> identical bytes; different
+// seed -> different bytes, both valid), and the serialized size must not
+// depend on the secret index (metadata side channel).
+TEST(PqLatticeAdversarial, ProofDeterminismAndSizeUniformity) {
+  const CommitKey key = expandCommitKey(seedPat(103));
+  const std::vector<uint64_t> denoms = {1, 2, 5, 10, 20, 50, 100, 200};
+  const std::size_t k = 3;
+  const VecCommitKey vecKey = expandVecCommitKey(seedPat(104), k);
+  const auto rs = seedPat(105);
+
+  const Randomness r = sampleRandomness(rs.data(), rs.size(), 1);
+  const Commitment c = commitValue(key, 5, r);
+  const auto p1 = proveValueInSetLog(key, vecKey, c, denoms, 2, r, {}, seedPat(106));
+  const auto p2 = proveValueInSetLog(key, vecKey, c, denoms, 2, r, {}, seedPat(106));
+  EXPECT_EQ(serializeLogProof(p1, k, kEta), serializeLogProof(p2, k, kEta));
+  const auto p3 = proveValueInSetLog(key, vecKey, c, denoms, 2, r, {}, seedPat(107));
+  EXPECT_NE(serializeLogProof(p1, k, kEta), serializeLogProof(p3, k, kEta));
+  EXPECT_TRUE(verifyValueInSetLog(key, vecKey, c, denoms, p3, {}));
+
+  // Size uniformity across secret indices (first vs last).
+  const Randomness r0 = sampleRandomness(rs.data(), rs.size(), 2);
+  const Commitment c0 = commitValue(key, denoms.front(), r0);
+  const auto pFirst =
+      proveValueInSetLog(key, vecKey, c0, denoms, 0, r0, {}, seedPat(108));
+  const Randomness r7 = sampleRandomness(rs.data(), rs.size(), 3);
+  const Commitment c7 = commitValue(key, denoms.back(), r7);
+  const auto pLast =
+      proveValueInSetLog(key, vecKey, c7, denoms, denoms.size() - 1, r7, {},
+                         seedPat(109));
+  EXPECT_EQ(serializeLogProof(pFirst, k, kEta).size(),
+            serializeLogProof(pLast, k, kEta).size());
+}
+
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

@@ -81,7 +81,10 @@ constexpr char kCtCommitKeySeedTag[]  = "discrete-pq-ct-commit-key-seed-v1";
 std::array<uint8_t, 32> ctCommitKeySeed();
 const Lattice::CommitKey& ctCommitKey();
 // Vector key for the k-level membership proof (k = log2 of the padded
-// denomination-set size; the canonical 64-entry table uses k = 6).
+// denomination-set size; the canonical 64-entry table uses k = 6). k must be
+// in [1, PQ_CT_MAX_MEMBERSHIP_LEVELS] — the same envelope the lattice
+// verifier enforces (kKappa^k bound arithmetic stays exact).
+constexpr std::size_t PQ_CT_MAX_MEMBERSHIP_LEVELS = 8;
 const Lattice::VecCommitKey& ctVecCommitKey(std::size_t k);
 
 // Membership levels for a denomination set of size n (ceil(log2), min 1).

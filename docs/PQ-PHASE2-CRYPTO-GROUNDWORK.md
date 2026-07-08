@@ -115,11 +115,22 @@ and a k=6 membership witness).
    commitments, independently from any third-party code. Project decision
    (2026-07-02): proceed on the published-academic-work basis; no code or
    scheme is taken from the MatRiCT/pqringct implementations.
-4. **Abelian cross-validation** — run `pqringct` (reference only, no code
-   reuse: their repos carry no license) to emit commitment / one-out-of-many
-   test vectors and cross-check this module, the same discipline as the
-   NIST-KAT gate for ML-KEM/ML-DSA. Their production q / ranks / proof sizes
-   also sanity-check our parameter selection.
+4. **Cross-validation** — the same discipline as the NIST-KAT gate for
+   ML-KEM/ML-DSA, in three steps:
+   - *(DONE 2026-07-07)* Adversarial corpus ported from the BTX/SMILE2 attack
+     suites (`smile2_{adversarial,deep,extreme,realworld_attack,
+     comprehensive_gap,audit}_tests.cpp`) into `PqLatticeAdversarial.*` and the
+     `PqHidden` statement-attack tests: recomputed-FS-seed forgeries, forged
+     selectors, cross-proof swaps, shape/norm/serialization attacks,
+     key/domain/context-binding mismatches, fabricated proofs. The
+     recomputed-seed tests carry byte-exact TRANSCRIPT REPLICAS — a first
+     independent recomputation of the FS layouts that fails on drift.
+   - Independent reimplementation of the commitment + one-out-of-many
+     (Python/SageMath at our parameters) and value-level diffing against the
+     C++ — the real second-implementation gate.
+   - Abelian `pqringct` as an external reference point (reference only, no
+     code reuse: their repos carry no license); their production q / ranks /
+     proof sizes also sanity-check our parameter selection.
 5. **Wire design**: hidden-output tag (0x11) layout, `spendCommit` extension
    to bind `valueCommitRoot`, encPayload growth (denomination indexes +
    openings), signing-digest changes — per `docs/PQ-WIRE-FROZEN.md` process.
