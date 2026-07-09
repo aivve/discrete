@@ -454,6 +454,27 @@ bool Blockchain::init(const std::string& config_folder, bool load_existing) {
         m_blobs.push_back(BinaryArray(blobData.begin(), blobData.end()));
       }
     }
+
+    // Rebuild the PoW record cache for the trailing sample window (cleared first
+    // for the same migration reason as m_blobs above).
+    m_powRecords.clear();
+    m_powRecordsBase = 0;
+    if (!m_no_blobs) {
+      const size_t cap = size_t(CryptoNote::parameters::POW_SAMPLE_WINDOW) +
+                         m_currency.minedMoneyUnlockWindow() + 32;
+      const uint32_t start = chainHeight > cap ? chainHeight - static_cast<uint32_t>(cap) : 0;
+      logger(INFO, BRIGHT_WHITE) << "Building PoW record cache for heights ["
+        << start << ", " << chainHeight << ")...";
+      m_powRecordsBase = start;
+      for (uint32_t h = start; h < chainHeight; ++h) {
+        BinaryArray record;
+        if (!buildPowRecordFromDb(h, record)) {
+          logger(ERROR, BRIGHT_RED) << "Cannot build PoW record at height " << h;
+          return false;
+        }
+        m_powRecords.push_back(std::move(record));
+      }
+    }
   }
 
   chainHeight = m_db.getChainHeight();
@@ -691,6 +712,8 @@ bool Blockchain::resetAndSetGenesisBlock(const Block& b) {
   m_alternative_chains.clear();
   m_orphanBlocksIndex.clear();
   m_blobs.clear();
+  m_powRecords.clear();
+  m_powRecordsBase = 0;
 
   block_verification_context bvc = boost::value_initialized<block_verification_context>();
   addNewBlock(b, bvc);
@@ -954,55 +977,65 @@ bool Blockchain::getBlockLongHash(Crypto::cn_context& context, const Block& b, C
   return getBlockLongHash(context, b, res, dummy_alt_chain, m_no_blobs);
 }
 
-// Big-endian load — interprets byte at offset as most significant.
-// Used for extracting indices from hash output (v5 convention).
-static inline uint32_t load_u32_be(const uint8_t* data, size_t offset) {
-  return (uint32_t(data[offset])     << 24) |
-         (uint32_t(data[offset + 1]) << 16) |
-         (uint32_t(data[offset + 2]) << 8)  |
-         (uint32_t(data[offset + 3]));
+// Little-endian 64-bit load, well-defined on any architecture.
+static inline uint64_t load_u64_le(const uint8_t* data, size_t offset) {
+  return  uint64_t(data[offset])            |
+         (uint64_t(data[offset + 1]) << 8)  |
+         (uint64_t(data[offset + 2]) << 16) |
+         (uint64_t(data[offset + 3]) << 24) |
+         (uint64_t(data[offset + 4]) << 32) |
+         (uint64_t(data[offset + 5]) << 40) |
+         (uint64_t(data[offset + 6]) << 48) |
+         (uint64_t(data[offset + 7]) << 56);
 }
 
-// Little-endian load — matches memcpy on LE platforms (x86, ARM),
-// but produces a well-defined result on any architecture.
-static inline uint32_t load_u32_le(const uint8_t* data, size_t offset) {
-  return (uint32_t(data[offset + 3]) << 24) |
-         (uint32_t(data[offset + 2]) << 16) |
-         (uint32_t(data[offset + 1]) << 8)  |
-         (uint32_t(data[offset]));
+// splitmix64 finalizer — the avalanche step of the PoW walk. Not required to be
+// cryptographically strong: address unpredictability comes from the 64 data
+// bytes folded into the state at every fetch, which no table smaller than the
+// record set itself can substitute for.
+static inline uint64_t splitmix64(uint64_t z) {
+  z += UINT64_C(0x9E3779B97F4A7C15);
+  z = (z ^ (z >> 30)) * UINT64_C(0xBF58476D1CE4E5B9);
+  z = (z ^ (z >> 27)) * UINT64_C(0x94D049BB133111EB);
+  return z ^ (z >> 31);
 }
 
 /*
- * Computes the "long hash" of a block for Proof-of-Work.
+ * Computes the "long hash" of a block for Proof-of-Work (docs/POW-WINDOW.md).
+ * Applies to every Discrete block (v1+); there is no version gating.
  *
- * For blocks prior to version 5, falls back to the legacy PoW function.
+ * The signed hashing blob (which covers the nonce and the miner signature, so
+ * every attempt requires re-signing with the reward-controlling key) seeds a
+ * single sequential walk of POW_FETCHES reads over fixed-size records expanded
+ * from the FULL bytes (block + transactions) of the last POW_SAMPLE_WINDOW
+ * blocks (excluding the reorg-mutable tip). Each fetch address depends on the
+ * content of the previously fetched slice:
  *
- * For version 5 blocks:
- *   - Starts with the block's signed hashing blob.
- *   - Iteratively mixes the blob 128 times; in each iteration, accesses
- *     8 pseudo-random previous blocks' hashing blobs (from the main chain
- *     or alternative chains) to expand and "stir" the data.
- *   - Uses cached main-chain blobs when allowed to reduce reconstruction cost.
+ *   s        = fold(keccak(signed hashing blob))
+ *   height_k = lo + hi32(splitmix64(s)) * span >> 32    // which block record
+ *   off_k    = hi32(splitmix64(s)) * (R-64+1) >> 32     // where inside it
+ *   s       ^= the 64 fetched bytes                     // full-slice fold
  *
- * For version 6 and later:
- *   - Introduces a deterministic sequence value derived from the intermediate
- *     hash to create a strict dependency between iterations.
- *   - Each memory access depends on the result of the previous step,
- *     enforcing sequential memory access reducing multi-core scaling,
- *     making the algorithm latency-bound rather than throughput-bound,
- *     thus more egalitarian.
- *
- * The final mixed data is processed with yespower (y_slow_hash) to produce
- * the Proof-of-Work hash.
+ * Because the next address depends on all 64 bytes of the previous slice at a
+ * uniformly random offset, no precomputed table smaller than the record set can
+ * drive the chain — the walk requires possession of (data derived from) the
+ * full recent chain and its fetches cannot be issued in parallel. Every fetched
+ * slice accumulates into the pot that feeds keccak + yespower, so there is no
+ * early-exit shortcut. Young chains (height <= unlockWindow+1) have no window to
+ * sample and hash the signed blob directly.
  */
 bool Blockchain::getBlockLongHash(Crypto::cn_context& context, const Block& b, Crypto::Hash& res,
                                    const std::list<Crypto::Hash>& alt_chain, bool no_blobs) {
-  // All Discrete blocks (v1+) use yespower PoW.
+  using namespace CryptoNote::parameters;
   (void)context;
 
+  if (b.baseTransaction.inputs.size() != 1 ||
+      b.baseTransaction.inputs[0].type() != typeid(BaseInput)) {
+    return false;
+  }
+
   BinaryArray pot;
-  // reserve space to reduce reallocations
-  pot.reserve(80 * 1024); // ~80 KB estimated from average blob size
+  pot.reserve(size_t(POW_FETCHES) * POW_SLICE_SIZE + 256);
 
   if (!get_signed_block_hashing_blob(b, pot))
     return false;
@@ -1011,103 +1044,258 @@ bool Blockchain::getBlockLongHash(Crypto::cn_context& context, const Block& b, C
   const uint32_t currentHeight = boost::get<BaseInput>(b.baseTransaction.inputs[0]).blockIndex;
   const uint32_t unlockWindow = static_cast<uint32_t>(m_currency.minedMoneyUnlockWindow());
 
-  // Early blocks (< unlockWindow + 2) don't have enough prior chain for sampling.
-  // Skip the 128-round sampling and hash the signed blob directly with yespower.
+  // Early blocks don't have enough prior chain to sample; hash the signed blob
+  // directly with yespower.
   if (currentHeight <= unlockWindow + 1) {
     return Crypto::y_slow_hash(pot.data(), pot.size(), hash_1, hash_2)
              ? (res = hash_2, true) : false;
   }
 
-  const uint32_t maxHeight = currentHeight - 1 - unlockWindow;
+  Crypto::Hash h0;
+  cn_fast_hash(pot.data(), pot.size(), h0);
+  uint64_t s = load_u64_le(h0.data, 0)  ^ load_u64_le(h0.data, 8) ^
+               load_u64_le(h0.data, 16) ^ load_u64_le(h0.data, 24);
 
-#define ITER 128
+  const uint32_t hi = currentHeight - 1 - unlockWindow;         // exclusive top (>= 1 here)
+  const uint32_t lo = hi > POW_SAMPLE_WINDOW ? hi - POW_SAMPLE_WINDOW : 0;
+  const uint32_t span = hi - lo;
 
-  // v6 sequential state
-  uint32_t seq = 0;
-
-  for (uint32_t i = 0; i < ITER; i++) {
-    cn_fast_hash(pot.data(), pot.size(), hash_1);
-
-    if (i == 0) {
-      const uint8_t* d = hash_1.data;
-      seq = load_u32_be(d, 0) ^ load_u32_be(d, 4) ^ load_u32_be(d, 8) ^ load_u32_be(d, 12);
-    }
-
-    for (uint8_t j = 1; j <= 8; j++) {
-
-      const uint8_t* d = hash_1.data;
-      uint32_t n = load_u32_be(d, (j - 1) * 4);
-
-      // sequential dependency
-      seq ^= n;
-      seq ^= seq >> 16;
-      seq *= 0x7feb352d;
-      seq ^= seq >> 15;
-      seq *= 0x846ca68b;
-      seq ^= seq >> 16;
-
-      // bias-free mapping
-      uint32_t height_j = (uint64_t(seq) * maxHeight) >> 32;
-
-      bool found_alt = false; // reset for each j
-
-      // Alt-chain lookup first. Use find() rather than at(): a missing entry
-      // must fail the PoW computation, not throw std::out_of_range out of the
-      // hashing path (which the alt-block verifier does not catch).
-      for (const auto& ch_ent : alt_chain) {
-        auto altIt = m_alternative_chains.find(ch_ent);
-        if (altIt == m_alternative_chains.end()) return false;
-        const Block& ab = altIt->second.bl;
-        uint32_t ah = boost::get<BaseInput>(ab.baseTransaction.inputs[0]).blockIndex;
-        if (ah == height_j) {
-          BinaryArray ba;
-          if (!get_block_hashing_blob(ab, ba)) return false;
-          pot.insert(pot.end(), ba.begin(), ba.end());
-          found_alt = true;
-          if (ba.size() >= 4) seq ^= load_u32_le(ba.data(), 0);
-          break;
-        }
-      }
-
-      if (!found_alt) {
-        if (no_blobs) {
-          std::vector<uint8_t> blockData;
-          if (!m_db.getBlockData(height_j, blockData)) return false;
-          Block bj;
-          if (!fromBinaryArray(bj, blockData)) return false;
-          BinaryArray ba;
-          if (!get_block_hashing_blob(bj, ba)) return false;
-          pot.insert(pot.end(), ba.begin(), ba.end());
-          if (ba.size() >= 4) seq ^= load_u32_le(ba.data(), 0);
-        } else {
-          BinaryArray ba;
-          {
-            std::lock_guard<decltype(m_blockchain_lock)> lk(m_blockchain_lock);
-            if (height_j < m_blobs.size()) {
-              ba = m_blobs[height_j];
-            }
-          }
-
-          if (!ba.empty()) {
-            pot.insert(pot.end(), ba.begin(), ba.end());
-            if (ba.size() >= 4) seq ^= load_u32_le(ba.data(), 0);
-          } else {
-            std::vector<uint8_t> blobData;
-            if (!m_db.getHashingBlob(height_j, blobData)) return false;
-            pot.insert(pot.end(), blobData.begin(), blobData.end());
-            if (blobData.size() >= 4) seq ^= load_u32_le(blobData.data(), 0);
-          }
-        }
-      }
-    }
+  // When validating on an alternative chain, sampled heights past the split
+  // point resolve to that chain's own blocks. Index them by height once. Use
+  // find(): a missing entry fails PoW rather than throwing out of the hash path.
+  std::unordered_map<uint32_t, const BlockEntry*> altByHeight;
+  for (const auto& ch_ent : alt_chain) {
+    auto altIt = m_alternative_chains.find(ch_ent);
+    if (altIt == m_alternative_chains.end()) return false;
+    altByHeight.emplace(altIt->second.height, &altIt->second);
   }
-#undef ITER
 
+  // Records built during this call (alt-chain entries and DB fallback), capped
+  // so a --no-blobs node never balloons transient memory.
+  std::unordered_map<uint32_t, BinaryArray> memo;
+  constexpr size_t MEMO_CAP = 1024;
+  BinaryArray scratch;
+
+  uint8_t slice[POW_SLICE_SIZE];
+
+  for (uint32_t k = 0; k < POW_FETCHES; ++k) {
+    s = splitmix64(s);
+    const uint32_t height = lo + static_cast<uint32_t>(((s >> 32) * uint64_t(span)) >> 32);
+    s = splitmix64(s);
+    const uint32_t off = static_cast<uint32_t>(
+      ((s >> 32) * uint64_t(POW_RECORD_SIZE - POW_SLICE_SIZE + 1)) >> 32);
+
+    const BinaryArray* rec = nullptr;
+    auto mit = memo.find(height);
+    if (mit != memo.end()) {
+      rec = &mit->second;
+    } else {
+      auto ait = altByHeight.find(height);
+      if (ait != altByHeight.end()) {
+        if (!buildPowRecordFromEntry(*ait->second, scratch)) return false;
+      } else {
+        bool cached = false;
+        if (!no_blobs) {
+          std::lock_guard<decltype(m_blockchain_lock)> lk(m_blockchain_lock);
+          if (height >= m_powRecordsBase &&
+              height - m_powRecordsBase < m_powRecords.size()) {
+            memcpy(slice, m_powRecords[height - m_powRecordsBase].data() + off, POW_SLICE_SIZE);
+            cached = true;
+          }
+        }
+        if (cached) {
+          for (size_t w = 0; w < POW_SLICE_SIZE; w += 8) s ^= load_u64_le(slice, w);
+          pot.insert(pot.end(), slice, slice + POW_SLICE_SIZE);
+          continue;
+        }
+        if (!buildPowRecordFromDb(height, scratch)) return false;
+      }
+      if (memo.size() < MEMO_CAP) {
+        rec = &memo.emplace(height, std::move(scratch)).first->second;
+      } else {
+        rec = &scratch;
+      }
+    }
+
+    memcpy(slice, rec->data() + off, POW_SLICE_SIZE);
+    for (size_t w = 0; w < POW_SLICE_SIZE; w += 8) s ^= load_u64_le(slice, w);
+    pot.insert(pot.end(), slice, slice + POW_SLICE_SIZE);
+  }
+
+  // Bind the walk endpoint so the final chain state feeds the PoW hash.
+  for (int i = 0; i < 8; ++i) {
+    pot.push_back(static_cast<uint8_t>(s >> (8 * i)));
+  }
+
+  cn_fast_hash(pot.data(), pot.size(), hash_1);
   if (!Crypto::y_slow_hash(pot.data(), pot.size(), hash_1, hash_2))
     return false;
 
   res = hash_2;
   return true;
+}
+
+// ─── PoW records ─────────────────────────────────────────────────────────────
+
+bool Blockchain::assemblePowBlockBytes(const Block& bl, const std::vector<TransactionEntry>& txs,
+                                        BinaryArray& bytes) {
+  if (!toBinaryArray(bl, bytes)) {
+    return false;
+  }
+  // txs[0] is the coinbase, already inside the serialized Block.
+  if (txs.size() != bl.transactionHashes.size() + 1) {
+    return false;
+  }
+  for (size_t t = 1; t < txs.size(); ++t) {
+    BinaryArray txBlob = toBinaryArray(txs[t].tx);
+    bytes.insert(bytes.end(), txBlob.begin(), txBlob.end());
+  }
+  return true;
+}
+
+/*
+ * Expands a block's full bytes into a fixed POW_RECORD_SIZE record:
+ *
+ *   c_0 = keccak(bytes)
+ *   c_i = keccak(c_{i-1} || bytes[64(i-1) mod L .. +64))   (wrapping)
+ *
+ * Every chunk re-absorbs a sliding window of the raw block bytes, so
+ * regenerating any part of a record requires the raw block itself, and the
+ * chunk chain makes on-demand regeneration ~record-build expensive — keeping
+ * the expanded window resident (~170 MiB) is the only rational mining setup.
+ */
+void Blockchain::expandPowRecord(const BinaryArray& blockBytes, BinaryArray& record) {
+  using namespace CryptoNote::parameters;
+  assert(!blockBytes.empty());
+
+  record.resize(POW_RECORD_SIZE);
+  const size_t L = blockBytes.size();
+
+  Crypto::Hash c;
+  cn_fast_hash(blockBytes.data(), L, c);
+  memcpy(record.data(), c.data, sizeof(c.data));
+
+  uint8_t buf[sizeof(c.data) + 64];
+  const size_t chunks = POW_RECORD_SIZE / sizeof(c.data);
+  for (size_t i = 1; i < chunks; ++i) {
+    memcpy(buf, c.data, sizeof(c.data));
+    const size_t start = ((i - 1) * 64) % L;
+    for (size_t k = 0; k < 64; ++k) {
+      buf[sizeof(c.data) + k] = blockBytes[(start + k) % L];
+    }
+    cn_fast_hash(buf, sizeof(buf), c);
+    memcpy(record.data() + i * sizeof(c.data), c.data, sizeof(c.data));
+  }
+}
+
+bool Blockchain::buildPowRecordFromDb(uint32_t height, BinaryArray& record) {
+  std::vector<uint8_t> blockData;
+  if (!m_db.getBlockData(height, blockData)) {
+    return false;
+  }
+  Block blk;
+  if (!fromBinaryArray(blk, blockData)) {
+    return false;
+  }
+
+  // Stored block data is toBinaryArray(Block); stored tx entries hold
+  // toBinaryArray(tx) blobs — identical bytes to assemblePowBlockBytes().
+  BinaryArray bytes(blockData.begin(), blockData.end());
+  for (size_t t = 1; t <= blk.transactionHashes.size(); ++t) {
+    // tx_entries value format: [u32 tx_size][tx_blob][u32 num_gidx][u32 gidx...]
+    std::vector<uint8_t> entry;
+    if (!m_db.getTxEntry(height, static_cast<uint16_t>(t), entry)) {
+      return false;
+    }
+    uint32_t txSize = 0;
+    if (entry.size() < sizeof(uint32_t)) {
+      return false;
+    }
+    memcpy(&txSize, entry.data(), sizeof(uint32_t));
+    if (entry.size() < sizeof(uint32_t) + txSize) {
+      return false;
+    }
+    bytes.insert(bytes.end(), entry.begin() + sizeof(uint32_t),
+                 entry.begin() + sizeof(uint32_t) + txSize);
+  }
+
+  expandPowRecord(bytes, record);
+  return true;
+}
+
+bool Blockchain::buildPowRecordFromEntry(const BlockEntry& entry, BinaryArray& record) {
+  BinaryArray bytes;
+  if (!assemblePowBlockBytes(entry.bl, entry.transactions, bytes)) {
+    logger(ERROR, BRIGHT_RED) << "Cannot assemble PoW bytes for alternative block at height "
+      << entry.height << ": transaction bodies unavailable";
+    return false;
+  }
+  expandPowRecord(bytes, record);
+  return true;
+}
+
+bool Blockchain::resolveAltBlockTransactions(const Block& b, BlockEntry& entry) {
+  entry.transactions.clear();
+  entry.transactions.resize(1);
+  entry.transactions[0].tx = b.baseTransaction; // coinbase
+
+  if (b.transactionHashes.empty()) {
+    return true;
+  }
+
+  std::vector<Transaction> txs;
+  std::vector<Crypto::Hash> missed;
+  getTransactions(b.transactionHashes, txs, missed, true /* check pool */);
+  if (!missed.empty() || txs.size() != b.transactionHashes.size()) {
+    return false;
+  }
+
+  entry.transactions.reserve(1 + txs.size());
+  for (auto& tx : txs) {
+    entry.transactions.emplace_back();
+    entry.transactions.back().tx = std::move(tx);
+  }
+  return true;
+}
+
+void Blockchain::pushPowRecord(const BlockEntry& block) {
+  using namespace CryptoNote::parameters;
+  if (m_no_blobs) {
+    return;
+  }
+
+  BinaryArray bytes;
+  if (!assemblePowBlockBytes(block.bl, block.transactions, bytes)) {
+    // Impossible for a block just accepted to the main chain; a gap here is
+    // repaired by the DB fallback in getBlockLongHash.
+    logger(ERROR, BRIGHT_RED) << "Failed to assemble PoW bytes at height " << block.height;
+    return;
+  }
+
+  BinaryArray record;
+  expandPowRecord(bytes, record);
+
+  if (m_powRecords.empty()) {
+    m_powRecordsBase = block.height;
+  } else if (uint64_t(block.height) != uint64_t(m_powRecordsBase) + m_powRecords.size()) {
+    // Continuity broken (shouldn't happen); reset rather than serve stale data.
+    m_powRecords.clear();
+    m_powRecordsBase = block.height;
+  }
+  m_powRecords.push_back(std::move(record));
+
+  const size_t cap = size_t(POW_SAMPLE_WINDOW) + m_currency.minedMoneyUnlockWindow() + 32;
+  while (m_powRecords.size() > cap) {
+    m_powRecords.pop_front();
+    ++m_powRecordsBase;
+  }
+}
+
+void Blockchain::trimPowRecordsToChain(uint32_t chainHeight) {
+  while (!m_powRecords.empty() &&
+         uint64_t(m_powRecordsBase) + m_powRecords.size() > chainHeight) {
+    m_powRecords.pop_back();
+  }
 }
 
 // ─── Timestamp checks ────────────────────────────────────────────────────────
@@ -1690,6 +1878,16 @@ bool Blockchain::handle_alternative_block(const Block& b, const Crypto::Hash& id
     if (!current_diff) {
       logger(ERROR, BRIGHT_RED) << "!!!!!!! DIFFICULTY OVERHEAD !!!!!!!";
       return false;
+    }
+
+    // The PoW walk samples full block bytes; if this block later serves as a
+    // sampled ancestor for a descendant alt block, we must be able to rebuild
+    // its bytes. Resolve tx bodies now (they must be available for the reorg to
+    // succeed at all). A miss is non-fatal: the block is still stored, but a
+    // later descendant's PoW check will fail until the bodies arrive.
+    if (!resolveAltBlockTransactions(b, bei)) {
+      logger(TRACE) << "Alternative block " << id << " at height " << bei.height
+        << ": some transaction bodies not yet available for PoW reconstruction";
     }
 
     Crypto::Hash proof_of_work = NULL_HASH;
@@ -2474,6 +2672,7 @@ bool Blockchain::pushBlock(const Block& blockData, const std::vector<Transaction
       if (m_blobs.size() > chainHeight) {
         m_blobs.resize(chainHeight);
       }
+      trimPowRecordsToChain(chainHeight);
     }
   };
 
@@ -2702,6 +2901,10 @@ bool Blockchain::pushBlock(BlockEntry& block, const Crypto::Hash& blockHash) {
   if (!m_no_blobs) {
     m_blobs.push_back(hashBlob);
   }
+
+  // PoW record: BlockEntry.transactions is fully populated here (coinbase + all
+  // txs), so the record can be built without touching the DB.
+  pushPowRecord(block);
 
   m_db.putTimestamp(block.bl.timestamp, blockHash);
 
@@ -3013,6 +3216,11 @@ void Blockchain::removeLastBlock() {
 
   if (!m_no_blobs && !m_blobs.empty()) {
     m_blobs.pop_back();
+  }
+
+  // Keep the PoW record cache aligned with the (now shorter) chain.
+  if (!m_no_blobs) {
+    trimPowRecordsToChain(m_db.getChainHeight());
   }
 }
 

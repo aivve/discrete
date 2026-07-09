@@ -197,6 +197,20 @@ const uint32_t UPGRADE_HEIGHT_V6                             = 4294967294; // re
 const uint32_t UPGRADE_HEIGHT_V7                             = 4294967294; // reserved
 const uint32_t UPGRADE_HEIGHT_V8                             = 4294967294; // reserved
 
+// ── Proof-of-Work sampling (see docs/POW-WINDOW.md) ──────────────────────────
+// The PoW walk reads pseudo-random slices from fixed-size records expanded from
+// the FULL bytes (block blob + transaction blobs) of the last POW_SAMPLE_WINDOW
+// blocks, chained so each fetch address depends on the content of the previous
+// slice. Applies from block 1 (Discrete has no version-gated PoW). Resident
+// record set ≈ POW_SAMPLE_WINDOW × POW_RECORD_SIZE ≈ 170 MiB.
+const uint32_t POW_SAMPLE_WINDOW                             = 10800; // trailing blocks sampled (~11 days at 90s)
+const uint32_t POW_RECORD_SIZE                               = 16384; // bytes, per-block record expanded from full block bytes
+const uint32_t POW_SLICE_SIZE                               = 64;    // bytes read per fetch
+const uint32_t POW_FETCHES                                   = 4096;  // sequential fetches per hash attempt
+static_assert(POW_RECORD_SIZE % 32 == 0, "PoW record must be whole 32-byte chunks");
+static_assert(POW_SLICE_SIZE <= POW_RECORD_SIZE, "PoW slice must fit in a record");
+static_assert(POW_SAMPLE_WINDOW > CRYPTONOTE_MINED_MONEY_UNLOCK_WINDOW, "PoW window must exceed the reorg-exclusion zone");
+
 const unsigned UPGRADE_VOTING_THRESHOLD                      = 90; // percent
 const uint32_t UPGRADE_VOTING_WINDOW                         = EXPECTED_NUMBER_OF_BLOCKS_PER_DAY;  // blocks
 const uint32_t UPGRADE_WINDOW                                = EXPECTED_NUMBER_OF_BLOCKS_PER_DAY;  // blocks

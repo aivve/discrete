@@ -20,6 +20,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <deque>
 #include <unordered_map>
 #include <parallel_hashmap/phmap.h>
 
@@ -288,6 +289,13 @@ namespace CryptoNote {
     // ── In-RAM caches ──────────────────────────────────────────────────────
     // Mining blob cache (loaded from hashing_blobs table on startup unless --no-blobs)
     hashing_blobs_container m_blobs;
+    // PoW record cache: fixed-size records expanded from full block bytes
+    // (serialized block + transaction blobs) for the trailing sample window
+    // (see docs/POW-WINDOW.md). m_powRecords[i] holds the record for height
+    // m_powRecordsBase + i. A miss falls back to on-demand construction from the
+    // DB, so the cache is an optimization, never a consensus input.
+    std::deque<BinaryArray> m_powRecords;
+    uint32_t                m_powRecordsBase = 0;
     // Ephemeral alternative chains (never persisted, rebuilt from P2P each run)
     blocks_ext_by_hash      m_alternative_chains;
     // Orphan blocks index (never persisted, populated during session)
@@ -343,6 +351,21 @@ namespace CryptoNote {
                            const std::list<Crypto::Hash>& alt_chain, bool no_blobs = false);
     bool getBlockLongHash(Crypto::cn_context& context, const Block& b, Crypto::Hash& res,
                            const std::list<Crypto::Hash>& alt_chain, bool no_blobs = false);
+    // PoW record pipeline (see docs/POW-WINDOW.md). "PoW bytes" of a block are
+    // its serialized Block structure followed by its non-coinbase transaction
+    // blobs in transactionHashes order — a pure function of the block, so the
+    // alternative-chain and main-chain paths produce identical bytes.
+    static bool assemblePowBlockBytes(const Block& bl, const std::vector<TransactionEntry>& txs,
+                                       BinaryArray& bytes);
+    static void expandPowRecord(const BinaryArray& blockBytes, BinaryArray& record);
+    bool buildPowRecordFromDb(uint32_t height, BinaryArray& record);
+    bool buildPowRecordFromEntry(const BlockEntry& entry, BinaryArray& record);
+    // Resolve a block's non-coinbase tx bodies (from pool + main chain) into
+    // entry.transactions so its full PoW bytes can be reconstructed if it later
+    // serves as a sampled ancestor. Returns false if any body is missing.
+    bool resolveAltBlockTransactions(const Block& b, BlockEntry& entry);
+    void pushPowRecord(const BlockEntry& block);
+    void trimPowRecordsToChain(uint32_t chainHeight);
     bool prevalidate_miner_transaction(const Block& b, uint32_t height);
     bool validate_miner_transaction(const Block& b, uint32_t height,
                                      size_t cumulativeBlockSize,
