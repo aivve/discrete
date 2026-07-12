@@ -86,6 +86,7 @@
 #include "Wallet/PqTransactionBuilder.h"
 #include "Wallet/PqSender.h"
 #include "Wallet/PqRecipient.h"
+#include "Wallet/PqProofTool.h"
 #include "WalletLegacy/WalletLegacy.h"
 #include "CryptoNoteCore/CryptoNoteTools.h"
 #include "CryptoNoteCore/PqValidation.h"
@@ -2052,6 +2053,17 @@ bool simple_wallet::pq_transfer(const std::vector<std::string> &args) {
                          << " input(s)).";
     success_msg_writer(true) << "Transaction hash: "
                              << Common::podToHex(CryptoNote::getObjectHash(r.tx));
+
+    // Proof-of-payment material (docs/PQ-TX-PROOFS.md). The transaction secret key
+    // proves the whole tx; the payment proof proves just this recipient's output.
+    // Save them now — the wallet keeps no copy (both are recoverable from the seed).
+    success_msg_writer() << "Transaction secret key: "
+                         << CryptoPQ::txSecretKeyToHex(r.txSecretKey);
+    CryptoNote::PqMakeProofResult mp =
+        CryptoNote::pqMakePaymentProofFromTxKey(r.txSecretKey, r.tx, destView, destSpend);
+    if (mp.ok) {
+      success_msg_writer() << "Payment proof (for " << args[0] << "): " << mp.encoded;
+    }
   } catch (const CryptoNote::PqSendError& e) {
     fail_msg_writer() << "Cannot send: " << e.what();
   } catch (const std::exception& e) {

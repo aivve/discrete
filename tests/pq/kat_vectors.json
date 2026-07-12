@@ -22,6 +22,9 @@
     "spend_commit": "discrete-pq-spend-commit-v1",
     "nullifier":    "discrete-pq-nullifier-v1",
     "tx_sign":      "discrete-pq-tx-sign-v1",
+    "txkey_root":   "discrete-pq-txkey-root-v1",
+    "txkey_kem":    "discrete-pq-txkey-kem-v1",
+    "txkey_rho":    "discrete-pq-txkey-rho-v1",
     "_reserved_phase2": "discrete-pq-ct-mask-v1"
   },
   "vectors": {
@@ -112,6 +115,34 @@
       ],
       "fee": 12345,
       "output": "02de2e91449a463ae7dc71adde97eeab211a7a1ecbd22e1b0c3232348d5ebbd3"
+    },
+    "tx_secret_key": {
+      "_note": "Deterministic per-tx secret r (docs/PQ-TX-PROOFS.md §4). WALLET/TOOLING derivation, not consensus. inputs_hash is the 'inputs_hash' vector above (same fixed 2-input set).",
+      "seed_master": "pat(32,4,1)",
+      "info": "discrete-pq-txkey-root-v1 || inputs_hash",
+      "inputs_hash": "b48fdcb804a368c257fd9fa500023cda6dd9013da90b6c2f8186bda6e85a7d9b",
+      "L": 32,
+      "output": "b7937db16fb434e963c16b4603b09f3bd7d5b032b2c87d8566e887195761f72f"
+    },
+    "txkey_kem_message": {
+      "_note": "Per-output ML-KEM message m_j, fed to kem_encaps_derand(view_pub, m_j).",
+      "r": "b7937db16fb434e963c16b4603b09f3bd7d5b032b2c87d8566e887195761f72f",
+      "info": "discrete-pq-txkey-kem-v1 || LE32(output_index)",
+      "output_index": 0,
+      "output": "728949bf4c584e9088dd8a1bfb06784a38bddd18750c183aaad612355d072b22"
+    },
+    "txkey_rho": {
+      "_note": "Per-output rho_j delivered on-chain in enc_payload; replaces the CSPRNG rho.",
+      "r": "b7937db16fb434e963c16b4603b09f3bd7d5b032b2c87d8566e887195761f72f",
+      "info": "discrete-pq-txkey-rho-v1 || LE32(output_index)",
+      "output_index": 0,
+      "output": "a84c169e032c884de4eb20fcd296a37179249324ccd00925d82f30412f524ad0"
+    },
+    "payment_proof_base58": {
+      "_note": "Base58 payment proof blob = encode_addr(tag=0x504431, version(0x01) || LE32(output_index) || rho). rho is txkey_rho above.",
+      "output_index": 0,
+      "rho": "a84c169e032c884de4eb20fcd296a37179249324ccd00925d82f30412f524ad0",
+      "output": "WhJdvkq9qgB17NucpodiPhE2fwif8NXpEKyqGvthBfzQ7L93omrVVubQZyD87s"
     }
   }
 }

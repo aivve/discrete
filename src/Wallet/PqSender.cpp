@@ -116,17 +116,20 @@ std::vector<PqSendOutput> decomposeOutputs(const std::vector<PqSendOutput>& reci
 }
 
 // Build (and sign) a draft for the given change, shrinking the output cap until the
-// serialized size is within MAX_PQ_TX_SIZE. Returns the signed transaction.
+// serialized size is within MAX_PQ_TX_SIZE. Returns the signed transaction and, via
+// outTxKey, the deterministic per-tx secret r for later payment proofs.
 Transaction buildFitting(const std::vector<PqSpendInput>& selected,
                          const std::vector<PqInputAuth>& inputAuth,
                          const std::vector<PqSendOutput>& recipients, uint64_t change,
                          const PqSendOutput& changeTmpl,
-                         const std::vector<uint8_t>& extra) {
+                         const std::vector<uint8_t>& extra,
+                         const CryptoPQ::SeedMaster& proofSeed,
+                         CryptoPQ::TxSecretKey& outTxKey) {
   std::size_t numDest = recipients.size() + (change > 0 ? 1 : 0);
   std::size_t maxOut = P::MAX_PQ_OUTPUTS_PER_TX;
   for (;;) {
     std::vector<PqSendOutput> outs = decomposeOutputs(recipients, change, changeTmpl, maxOut);
-    Transaction tx = buildPqTransaction(selected, outs, inputAuth, 0, extra);
+    Transaction tx = buildPqTransaction(selected, outs, inputAuth, 0, extra, &proofSeed, &outTxKey);
     if (toBinaryArray(tx).size() <= P::MAX_PQ_TX_SIZE) {
       return tx;
     }
@@ -251,8 +254,9 @@ PqSendResult buildPqSend(const std::vector<PqSpendInput>& available,
     }
   }
   uint64_t change = sumIn - sent - fee;
+  CryptoPQ::TxSecretKey txSecretKey{};
   Transaction tx = buildFitting(selected, authForSelection(selected), req.recipients, change,
-                                changeTmpl, req.extra);
+                                changeTmpl, req.extra, keys.seedMaster, txSecretKey);
 
   PqSendResult result;
   result.tx = std::move(tx);
@@ -260,6 +264,7 @@ PqSendResult buildPqSend(const std::vector<PqSpendInput>& available,
   result.sent = sent;
   result.change = sumIn - sent - fee;
   result.selected = std::move(selected);
+  result.txSecretKey = txSecretKey;
   return result;
 }
 

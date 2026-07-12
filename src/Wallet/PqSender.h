@@ -68,6 +68,10 @@ struct PqSendResult {
   uint64_t                  sent = 0;     // sum of recipient amounts (excl. fee/change)
   uint64_t                  change = 0;
   std::vector<PqSpendInput> selected;     // inputs actually spent
+  // The deterministic per-tx secret key r (docs/PQ-TX-PROOFS.md). Revealing it proves
+  // the whole tx; the wallet stores nothing — it is recoverable from (seed, tx). The
+  // front-end surfaces it (getTransactionSecretKey) and derives payment proofs from it.
+  CryptoPQ::TxSecretKey     txSecretKey{};
 };
 
 enum class PqSendErrorCode {

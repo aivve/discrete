@@ -57,7 +57,9 @@ Transaction buildPqTransaction(const std::vector<PqSpendInput>& inputs,
                                const std::vector<PqSendOutput>& outputs,
                                const std::vector<PqInputAuth>& inputAuth,
                                uint64_t unlockHeight,
-                               const std::vector<uint8_t>& extra) {
+                               const std::vector<uint8_t>& extra,
+                               const CryptoPQ::SeedMaster* proofSeed,
+                               CryptoPQ::TxSecretKey* outTxKey) {
   if (inputs.empty()) {
     throw std::runtime_error("buildPqTransaction: no inputs");
   }
@@ -107,15 +109,36 @@ Transaction buildPqTransaction(const std::vector<PqSpendInput>& inputs,
   // output's out_context (the receiver recomputes it identically).
   CryptoPQ::Hash256 ih = pqTransactionInputsHash(tx);
 
+  // Deterministic payment-proof path: derive the per-tx secret r from the sender's
+  // master seed and this tx's inputsHash. Every output's ML-KEM message and rho then
+  // come from r, so the payer can reprove the tx later. Wire bytes are identical to
+  // the CSPRNG path. See docs/PQ-TX-PROOFS.md §4.
+  const bool deterministic = (proofSeed != nullptr);
+  CryptoPQ::TxSecretKey txKey{};
+  if (deterministic) {
+    txKey = CryptoPQ::deriveTxSecretKey(*proofSeed, ih);
+  }
+
   // Outputs: out_context uses the output's index within tx.outputs (the same
   // index the receiver scans by), so build in order.
   tx.outputs.reserve(outputs.size());
   uint64_t sumOut = 0;
   for (size_t i = 0; i < outputs.size(); ++i) {
     const PqSendOutput& so = outputs[i];
-    CryptoPQ::PqBuiltOutput built = CryptoPQ::buildPqOutput(
-        so.recipientViewPub, so.recipientSpendPub, ih,
-        static_cast<uint32_t>(i), so.amount, so.subaddrIndexT);
+    CryptoPQ::PqBuiltOutput built;
+    if (deterministic) {
+      const uint32_t idx = static_cast<uint32_t>(i);
+      CryptoPQ::KemMessage m = CryptoPQ::txOutputKemMessage(txKey, idx);
+      std::pair<CryptoPQ::KemCiphertext, CryptoPQ::KemShared> enc =
+          CryptoPQ::kem_encaps_derand(so.recipientViewPub, m);
+      CryptoPQ::Rho rho = CryptoPQ::txOutputRho(txKey, idx);
+      built = CryptoPQ::buildPqOutput(enc.first, enc.second, so.recipientSpendPub, ih,
+                                      idx, so.amount, rho, so.subaddrIndexT);
+    } else {
+      built = CryptoPQ::buildPqOutput(
+          so.recipientViewPub, so.recipientSpendPub, ih,
+          static_cast<uint32_t>(i), so.amount, so.subaddrIndexT);
+    }
 
     PqOutput po;
     po.kemCt.assign(built.kemCt.begin(), built.kemCt.end());
@@ -146,6 +169,9 @@ Transaction buildPqTransaction(const std::vector<PqSpendInput>& inputs,
   for (size_t i = 0; i < tx.inputs.size(); ++i)
     tx.pqSignatures[i] = CryptoPQ::dsa_sign(inputAuth[i].spendSk, digest.data(), digest.size());
 
+  if (outTxKey != nullptr) {
+    *outTxKey = txKey;  // zero (NULL) when proofSeed was null; the tx key otherwise
+  }
   return tx;
 }
 

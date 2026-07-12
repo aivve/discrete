@@ -1398,7 +1398,11 @@ size_t WalletGreen::transfer(const TransactionParameters& transactionParameters,
   std::vector<uint8_t> extra(transactionParameters.extra.begin(), transactionParameters.extra.end());
   PqSendResult result = sendPqTransfer(recipients, transactionParameters.fee,
                                        transactionParameters.unlockHeightstamp, extra);
-  txSecretKey = NULL_SECRET_KEY;  // PQ transactions carry no per-tx secret key
+  // Return the deterministic per-tx secret key r (docs/PQ-TX-PROOFS.md). It is packed
+  // into the 32-byte Crypto::SecretKey out-param; the front-end hex-encodes it and can
+  // build payment proofs from it. The wallet stores nothing — r is recoverable from
+  // (seed, on-chain tx).
+  std::memcpy(txSecretKey.data, result.txSecretKey.data(), sizeof(txSecretKey.data));
 
   // The tx was registered in the ledger (as unconfirmed) by sendPqTransfer; return
   // its native history index.

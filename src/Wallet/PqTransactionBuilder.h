@@ -26,6 +26,7 @@
 #include "crypto_pq/PqDsa.h"
 #include "crypto_pq/PqDerive.h"
 #include "crypto_pq/PqHash.h"
+#include "crypto_pq/PqTxProof.h"  // SeedMaster, TxSecretKey (deterministic tx key)
 
 // High-level builders for the PQ transaction family (spec §6/§8, ownership fix
 // in docs/PQ-OWNERSHIP-FIX.md). These assemble a fully-signed CryptoNote::
@@ -109,11 +110,21 @@ Transaction buildPqTransaction(const std::vector<PqSpendInput>& inputs,
 // single TX_PQ spend outputs owned by DIFFERENT spend keys — e.g. AggregatedMultikey
 // deposit outputs, each committing to its own per-deposit key. inputAuth.size() must
 // equal inputs.size(). (The single-key overload above is this with one key repeated.)
+//
+// Deterministic payment-proof support (docs/PQ-TX-PROOFS.md): when `proofSeed` is
+// non-null, every output's ML-KEM message and rho are derived from the per-tx secret
+// r = deriveTxSecretKey(*proofSeed, inputsHash) instead of the CSPRNG, and r is
+// written to *outTxKey. This changes NO on-chain byte — only the source of the
+// per-output randomness — so the tx stays byte-shaped exactly as before, but the
+// payer can later prove it (getTransactionSecretKey / payment proof). When null the
+// legacy CSPRNG path is used and no tx key is produced (unprovable).
 Transaction buildPqTransaction(const std::vector<PqSpendInput>& inputs,
                                const std::vector<PqSendOutput>& outputs,
                                const std::vector<PqInputAuth>& inputAuth,
                                uint64_t unlockHeight = 0,
-                               const std::vector<uint8_t>& extra = {});
+                               const std::vector<uint8_t>& extra = {},
+                               const CryptoPQ::SeedMaster* proofSeed = nullptr,
+                               CryptoPQ::TxSecretKey* outTxKey = nullptr);
 
 // Assemble a TX_FREE_REG (zero-fee account-number registration) given a PoW
 // solution: an empty-input/output v2 tx whose tx_extra is exactly the PQ

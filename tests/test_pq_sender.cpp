@@ -17,6 +17,8 @@
 #include "PqTxType.h"
 #include "crypto_pq/PqSeed.h"   // deriveDepositSpendKeys
 #include "crypto_pq/PqScan.h"   // scanPqOutput (verify change routing)
+#include "crypto_pq/PqTxProof.h"  // checkTxKey / payment proofs on a real send
+#include "Wallet/PqProofTool.h"   // front-end adapter (address strings, tx wire)
 
 #include <cstring>
 #include <numeric>
@@ -277,6 +279,103 @@ TEST(PqSender, ChangeRoutedToChangeDestination) {
     }
     EXPECT_EQ(toChangeOwner, 750u);  // all change went to the change destination
     EXPECT_EQ(toSpender, 0u);        // none leaked back to the spender
+}
+
+// End-to-end payment proof: the deterministic tx key r returned by the real send
+// path recovers exactly the recipient's amount and the change-to-self, and a per-
+// output payment proof verifies against the recipient's address.
+TEST(PqSender, TxSecretKeyProvesRealSend) {
+    PqWalletKeys me = derivePqWalletKeys(spendSecret(9, 1));
+    PqWalletKeys to = derivePqWalletKeys(spendSecret(7, 3));
+
+    std::vector<PqSpendInput> inputs = {mkInput(1000, 0x10)};
+    PqSendRequest req;
+    req.recipients.push_back(PqSendOutput{to.viewPub, to.spendPub, 250});
+    req.explicitFee = 50;  // change = 1000 - 250 - 50 = 700 to self
+
+    PqSendResult r = buildPqSend(inputs, me, req);
+    ASSERT_EQ(r.sent, 250u);
+    ASSERT_EQ(r.change, 700u);
+
+    // r must be non-zero (deterministic path engaged).
+    EXPECT_NE(r.txSecretKey, CryptoPQ::TxSecretKey{});
+
+    // Extract the on-chain outputs as a verifier sees them.
+    std::vector<CryptoPQ::ProofOutput> outs;
+    for (std::size_t i = 0; i < r.tx.outputs.size(); ++i) {
+        const PqOutput& po = boost::get<PqOutput>(r.tx.outputs[i].target);
+        CryptoPQ::ProofOutput o;
+        o.outputIndex = static_cast<uint32_t>(i);
+        o.amount = r.tx.outputs[i].amount;
+        std::memcpy(o.kemCt.data(), po.kemCt.data(), o.kemCt.size());
+        std::memcpy(o.spendCommit.data(), po.spendCommit.data, 32);
+        outs.push_back(o);
+    }
+
+    // Tx-key check (§5.B): recovers the recipient total and the change-to-self.
+    CryptoPQ::AddressReceipt toRecipient =
+        CryptoPQ::checkTxKey(r.txSecretKey, outs, to.viewPub, to.spendPub);
+    EXPECT_EQ(toRecipient.total, 250u);
+    ASSERT_FALSE(toRecipient.outputs.empty());
+
+    CryptoPQ::AddressReceipt toSelf =
+        CryptoPQ::checkTxKey(r.txSecretKey, outs, me.viewPub, me.spendPub);
+    EXPECT_EQ(toSelf.total, 700u);
+
+    // An unrelated address receives nothing.
+    PqWalletKeys stranger = derivePqWalletKeys(spendSecret(2, 2));
+    EXPECT_EQ(CryptoPQ::checkTxKey(r.txSecretKey, outs, stranger.viewPub, stranger.spendPub).total, 0u);
+
+    // Payment proof (§5.C) for one recipient output verifies against the recipient and
+    // is rejected for the stranger.
+    uint32_t j = toRecipient.outputs.front().first;
+    CryptoPQ::PaymentProof proof = CryptoPQ::makePaymentProofFromTxKey(r.txSecretKey, j);
+    auto amt = CryptoPQ::checkPaymentProof(proof, outs, to.spendPub);
+    ASSERT_TRUE(amt.has_value());
+    EXPECT_EQ(*amt, r.tx.outputs[j].amount);
+    EXPECT_FALSE(CryptoPQ::checkPaymentProof(proof, outs, stranger.spendPub).has_value());
+}
+
+// The front-end adapter (address strings + wire tx) end-to-end: re-derive the key,
+// check_tx_key, and a payment-proof make/check round trip, all as a CLI/RPC would.
+TEST(PqSender, ProofToolAdapterOnRealSend) {
+    PqWalletKeys me = derivePqWalletKeys(spendSecret(9, 1));
+    PqWalletKeys to = derivePqWalletKeys(spendSecret(7, 3));
+
+    std::vector<PqSpendInput> inputs = {mkInput(1000, 0x11)};
+    PqSendRequest req;
+    req.recipients.push_back(PqSendOutput{to.viewPub, to.spendPub, 250});
+    req.explicitFee = 50;  // change 700 to self
+    PqSendResult r = buildPqSend(inputs, me, req);
+
+    auto addrOf = [](const PqWalletKeys& k) {
+        return encodePqAddress(makePqAddress(0, k.viewPub, k.spendPub), pqBech32Hrp(false));
+    };
+    std::string toAddr = addrOf(to);
+    std::string myAddr = addrOf(me);
+
+    // Payer re-derives the same key from seed + wire tx (no stored state).
+    EXPECT_EQ(pqDeriveTxSecretKey(me.seedMaster, r.tx), r.txSecretKey);
+
+    // check_tx_key (hex) against recipient and self.
+    std::string keyHex = CryptoPQ::txSecretKeyToHex(r.txSecretKey);
+    PqCheckResult toRecip = pqCheckTxKey(r.tx, keyHex, toAddr, false);
+    EXPECT_TRUE(toRecip.ok);
+    EXPECT_EQ(toRecip.amount, 250u);
+    EXPECT_EQ(pqCheckTxKey(r.tx, keyHex, myAddr, false).amount, 700u);
+
+    // Malformed inputs are reported, not crashed.
+    EXPECT_FALSE(pqCheckTxKey(r.tx, "not-hex", toAddr, false).ok);
+    EXPECT_FALSE(pqCheckTxKey(r.tx, keyHex, "not-an-address", false).ok);
+
+    // Payment proof: make (payer) then check (public), plus wrong-address rejection.
+    PqMakeProofResult made = pqMakePaymentProof(me.seedMaster, r.tx, toAddr, false);
+    ASSERT_TRUE(made.ok);
+    EXPECT_EQ(made.amount, r.tx.outputs[made.outputIndex].amount);
+    PqCheckResult vproof = pqCheckPaymentProof(r.tx, made.encoded, toAddr, false);
+    EXPECT_TRUE(vproof.ok);
+    EXPECT_EQ(vproof.amount, made.amount);
+    EXPECT_EQ(pqCheckPaymentProof(r.tx, made.encoded, myAddr, false).amount, 0u);
 }
 
 TEST(PqSender, NoRecipientsThrows) {

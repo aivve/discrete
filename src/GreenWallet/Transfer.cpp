@@ -494,6 +494,12 @@ void doTransfer(std::string address, uint64_t amount, uint64_t fee,
                           << std::endl
                           << SuccessMsg("Hash: " +
                                         Common::podToHex(tx.hash))
+                          << std::endl
+                          // Proof-of-payment: the transaction secret key proves this
+                          // tx paid a given address (docs/PQ-TX-PROOFS.md). Save it now
+                          // — the wallet keeps no copy.
+                          << SuccessMsg("Transaction secret key: " +
+                                        Common::podToHex(txSecretKey))
                           << std::endl;
             }
         }
