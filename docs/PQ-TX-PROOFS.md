@@ -1,10 +1,12 @@
 # PQ Transaction Proofs (payment proof / tx secret key / receipt / view-key check)
 
-Status: **spec revised for safety — not yet re-implemented.** Proposed 2026-07-11;
-first implementation `7d2b0055`; **security review 2026-07-12 rejected that
-implementation** (see §12) and this document is the corrected design. The committed
-code still reflects the *old* approach on the points marked ⚠ CHANGED below and must
-be reworked to match this spec before it is wired toward any release.
+Status: **spec at revision 2 — not yet re-implemented.** Proposed 2026-07-11; first
+implementation `7d2b0055`; **security review round 1 (2026-07-12) rejected that
+implementation** and **round 2 (2026-07-12) accepted the payer-proof architecture but
+found further receipt / wire / encoding gaps** (see §12). This document is the corrected
+design after both rounds. The committed code still reflects the *original* approach and
+must be reworked to match this spec — and the spec still needs the external PQ/protocol
+review of §11 — before anything is wired toward a release.
 
 Scope: TX_PQ, Phase 1 transparent outputs. Wallet/tooling + one authenticated
 `tx_extra` field; **no change to the `PqOutput` layout or consensus validation**.
@@ -104,10 +106,32 @@ rho_j  = HKDF-SHA3-256(IKM = r, salt = 0, info = "discrete-pq-txkey-rho-v1" ‖ 
   it without invalidating the transaction.
 - **`m_j` uses explicit ML-KEM coins** — see §4.1. `rho_j` replaces the CSPRNG rho in
   the output builder.
-- Cost: **~34 bytes of `tx_extra` per tx** (a real, wire-observable addition — so the
-  earlier "zero wire change" claim is downgraded to "no change to the `PqOutput`
-  layout or consensus rules"). It fits the existing extra budget, incl. a paid
-  account registration (3137 B tag + 34 B ≤ the 3200 B free allowance).
+
+**⚠ CONSENSUS-ADJACENT — the salt tag is NOT a neutral, ignorable field.**
+`parseTransactionExtra` has no `default` case and no generic unknown-tag skip: an
+unrecognized tag byte is followed by re-reading its payload as further tags
+([`TransactionExtra.cpp:49`](../src/CryptoNoteCore/TransactionExtra.cpp)). A node that
+does not know `TX_EXTRA_TAG_PROOF_SALT` would misparse the 32 salt bytes as tags,
+which for a **paid account registration** can make `getPqAccountRegistrationFromExtra`
+return false and change whether the account is deemed registered
+([Blockchain.cpp:2625](../src/CryptoNoteCore/Blockchain.cpp)) — a node-vs-node split.
+Therefore the tag:
+- has an **exact fixed format: `tag(1) ‖ salt(32)` = 33 bytes** (no length prefix,
+  like the other fixed PQ tags);
+- must be added as a real `case` in `parseTransactionExtra`/serializer so every node
+  skips it identically;
+- must be listed in [`PQ-WIRE-FROZEN.md`](PQ-WIRE-FROZEN.md) and treated as a
+  wire/parser change. Introducing it **before genesis** (all nodes on the new parser)
+  is clean; introducing it post-launch is activation/hard-fork territory.
+- Ordering: it coexists with the registration tag in a paid-registration TX_PQ; it is
+  never added to a TX_FREE_REG (no payment, no proof), so the "PoW tag last" invariant
+  is untouched.
+
+Cost: **33 bytes of `tx_extra` per spending tx** — a real, wire-observable addition, so
+the earlier "zero wire change" claim is downgraded to "no change to the `PqOutput`
+layout or consensus *validation*." It fits the extra budget incl. a paid registration
+(3137 B tag + 33 B ≤ the 3200 B free allowance), but see §4.2 for the fee/size ordering
+requirement.
 
 Note on replacement transactions: fee-bump / RBF is **not a Discrete goal and is not
 implemented in the wallets**. The salt is not here to support it; it is here to make
@@ -132,7 +156,19 @@ The existing `kem_encaps_derand` is **not** acceptable for production:
 The explicit-coins path must land **before** any proof KAT vectors are treated as
 normative. FIPS 203 cautions that internal derandomised functions are for testing;
 building production proofs on recoverable encapsulation coins warrants specialist
-sign-off (§12).
+sign-off (§12). **We do not claim strict FIPS-203-conforming ML-KEM usage on the
+deterministic proof path pending that review.**
+
+### 4.2 Salt is inserted before all fee/size math  ⚠ CHANGED (was: builder adds it)
+
+The salt must be generated and appended to `tx_extra` in **`buildPqSend`**, at the very
+top, **before** the flat fee is computed from `extra.size()`
+([`PqSender.cpp:242`](../src/Wallet/PqSender.cpp)), before change calculation, output
+decomposition, and the `MAX_EXTRA_SIZE_PQ` / serialized-size checks. Adding it later
+(e.g. inside `buildPqTransaction`, as the first draft did) can push an extra near the
+3200 B surcharge boundary across it (under-fee tx) or an extra near the cap over it
+(invalid tx). `buildPqTransaction` then merely *derives* `r` from the salt already
+present in `extra`; it does not add bytes.
 
 ## 5. The proof modes
 
@@ -152,48 +188,82 @@ run the complete `scanMatch` (require `kem_ct` equality, AEAD authentication, re
 recipient + amount for every output incl. change — use 5.C for a single recipient.
 
 ### 5.C — payment proof (minimal, one output)  ⚠ CHANGED (reveal m_j, full scan)
-Proof object: `{ version, network/genesis_id, txid, j, m_j }`. Verify: `enc_derand(
-X.view_pub, m_j)` must reproduce `kem_ct_j` (delivery to X), then AEAD-decrypt
-`enc_payload_j` with the derived `ss` to recover `rho ‖ LE64(T)`, and check
-`spend_commit_j == SHA3(… ‖ X.spend_pub ‖ rho)`. Returns the on-chain amount. Reveals
-only output *j* (`m_j` is a one-way HKDF leaf; it discloses neither `r` nor any other
-output). This forces the delivery + authentication checks that bare `rho` skipped.
+**Artifact (serialized): `{ version, j, m_j }`** (§9). The **txid**, the **resolved
+recipient** (§6, `ResolvedRecipient`), and the **network/genesis_id** are *verification
+context* supplied separately — the verifier already needs the txid to fetch the tx and
+the address to know who is being proven to (exactly Karbo's "paste proof + txid +
+address" flow); serializing them into the artifact would be redundant and forgeable.
+Verify: `enc_derand(X.view_pub, m_j)` must reproduce the on-chain `kem_ct_j` (delivery
+to X's view key), then AEAD-decrypt `enc_payload_j` with the derived `ss` to recover
+`rho ‖ LE64(T)`, and check `spend_commit_j == SHA3(… ‖ X.spend_pub ‖ rho)`. Returns the
+on-chain amount. Reveals only output *j* (`m_j` is a one-way HKDF leaf; it discloses
+neither `r` nor any other output). This forces the delivery + authentication checks
+that bare `rho` skipped.
 
 > Bare `{ j, rho }` is retained only as a low-level **commitment opening** (it proves
 > `spend_commit` binds `rho` to a spend key) and is **not** a payment or receipt proof.
 
-### 5.D — payee receipt (payee proves they received)  ⚠ NEW
-For a payee to prove ownership (not just that a payment exists), X signs a challenge
-with **`X.spend_sk`** (ML-DSA-65) over a domain-separated transcript:
+### 5.D — payee receipt (payee proves ownership/spendability)  ⚠ CHANGED (bind rho + spend_commit)
+**Semantics (state this exactly):** this proves X *controls the spend key AND holds
+everything needed to spend output j*. It does **not** prove the output was delivered
+over the normal KEM/view-key path — proving delivery without revealing `view_sk` or the
+payer's `m_j` would require a KEM-relation NIZK, which is out of scope. It is an
+**ownership/spendability receipt**, not a delivery receipt.
+
+The earlier transcript (`… ‖ txid ‖ j ‖ address ‖ challenge`, signed by `X.spend_sk`)
+was unsound: it proved only that the signer controls X, with **nothing binding output j
+to X**. Any address owner could sign it for any unrelated output. The receipt must bind
+`rho` and check the commitment. The verifier requires:
 
 ```
-transcript = "discrete-pq-receipt-v1" ‖ genesis_id ‖ txid ‖ LE32(j) ‖ X.address ‖ challenge
+spend_commit_j == spendCommit(X.spend_pub, rho)            # output j is X's, X holds rho
+Verify(X.spend_pub, sig, H(transcript))                    # X authored it
+transcript = "discrete-pq-receipt-v1" ‖ LE8(version) ‖ genesis_id ‖ txid ‖ LE32(j)
+           ‖ canonical(X.view_pub, X.spend_pub, LE64(T)) ‖ rho
+           ‖ LE32(len(challenge)) ‖ challenge
 ```
 
-Only the holder of `spend_sk` for the key in X's address can produce it; `genesis_id`
-binds the network (blocks cross-network replay); `challenge` (verifier-supplied, or a
-fresh nonce for a transferable proof) blocks replay of a shown proof.
+Canonicalisation is mandatory: every field is fixed-size or length-prefixed and the
+signature is over `H(transcript)`, so variable-length fields cannot be re-segmented
+(raw `address ‖ challenge` concatenation is ambiguous). `genesis_id` binds the network.
+
+**Replay honesty:** a `challenge` supplied fresh by an interactive verifier prevents
+replay. A self-chosen nonce yields a *transferable* receipt, which is a bearer artifact
+and is **inherently replayable** by anyone who holds it — use the interactive form when
+replay must be excluded.
 
 ## 6. Surface to build
 
 - **crypto_pq `PqTxProof.{h,cpp}`** — the §4 derivations and the §5 verifiers, all
   performing the full §3 scan. `ProofOutput` **must carry `enc_payload`** (the old
-  struct omitted it, which is why the old check couldn't be sound).
-- **`tx_extra` tag** `TX_EXTRA_TAG_PROOF_SALT` (+ (de)serialization); the sender writes
-  a fresh salt; consensus ignores it (it is opaque authenticated data).
-- **Send path** — `buildPqTransaction` draws the salt, derives `r`, builds every output
-  from `m_j`/`rho_j` via explicit-coins encaps, **self-verifies each output (§8)**, and
-  returns `r`; `PqSender`/`WalletGreen::transfer` thread it through.
-- **Adapter `PqProofTool`** — split by trust: the **verify** half (`pqCheckTxKey` /
-  `pqCheckPaymentProof`, needing only `Transaction` + `decodePqAddress` + `crypto_pq`)
-  belongs in **CryptoNoteCore** so the daemon can call it with no `Wallet` dependency
-  (`decodePqAddress` already lives in CryptoPq). The **prove** half (needs the seed)
-  stays in `Wallet`.
-- **Daemon verify RPC** `check_tx_key` / `check_tx_proof` — read-only recompute; backs
-  the explorer. **No `check_view_key` RPC** (§5.A is local-only).
+  struct omitted it, which is why the old check couldn't be sound). The verifiers take a
+  **canonical `ResolvedRecipient { KemPublicKey viewPub; DsaPublicKey spendPub; uint64_t
+  subaddrIndexT; }`**, NOT an address string — because the T that the scan needs is not
+  always in the address (§ below).
+- **Recipient resolution is a separate, node-aware step.** `decodePqAddress` yields
+  `viewPub`/`spendPub` for a raw PQ address (T = 0, or an encoded subaddress index), but
+  **H-I-C / H-I-T-C account numbers resolve their keys *and* T through the node-side
+  registry.** So the caller (daemon/wallet) resolves the user-facing recipient into a
+  `ResolvedRecipient` first, then invokes the pure crypto verifier. Keeps the crypto
+  core node-independent.
+- **`tx_extra` tag** `TX_EXTRA_TAG_PROOF_SALT` — a **recognized, fixed-format (33 B)
+  parsed tag** added to `parseTransactionExtra`/serializer and to `PQ-WIRE-FROZEN.md`
+  (§4): every node must skip it identically. It is authenticated (in the signing
+  digest) but is **not** a consensus-ignorable field.
+- **Send path** — `buildPqSend` draws the salt and appends it to `extra` **first**
+  (§4.2), then `buildPqTransaction` derives `r`, builds every output from `m_j`/`rho_j`
+  via explicit-coins encaps, **self-verifies each output (§8)**, and returns `r`;
+  `PqSender`/`WalletGreen::transfer` thread it through.
+- **Adapter `PqProofTool`** — split by trust: the **verify** half (taking
+  `ResolvedRecipient` + `Transaction`, needing only `crypto_pq`) belongs in
+  **CryptoNoteCore** so the daemon can call it with no `Wallet` dependency. The
+  **prove** half (needs the seed) stays in `Wallet`.
+- **Daemon verify RPC** `check_tx_key` / `check_tx_proof` — resolves the recipient
+  (account number → `ResolvedRecipient`) then recomputes. **No `check_view_key` RPC**
+  (§5.A is local-only).
 - **Wallets** — `simplewallet`/`greenwallet` print the tx key (and a §5.C proof) after
   `transfer`; view-key and receipt proofs run locally.
-- **Explorer** (separate repo) — a "Prove payment" box taking `(address, { tx key |
+- **Explorer** (separate repo) — a "Prove payment" box taking `(recipient, { tx key |
   payment proof })` → daemon RPC. **No view-key field.**
 
 ## 7. Forward compatibility (Phase 2 / Phase 3)
@@ -239,14 +309,23 @@ fresh nonce for a transferable proof) blocks replay of a shown proof.
   `kem_ct` and `spend_commit` — expensive and unwarranted for transparent Phase 1.
   Explicitly deferred.
 
-## 9. Encoding  ⚠ CHANGED (versioned, network-tagged bech32m)
+## 9. Encoding  ⚠ CHANGED (bech32m for typos + type tag only; network binding is elsewhere)
 
-Both artifacts use versioned, checksummed, **network-tagged bech32m** (not raw hex /
-untagged base58), so a testnet artifact cannot be mistaken for or replayed on mainnet:
+Artifacts use versioned, checksummed, HRP-tagged **bech32m** — but only for **typo
+detection and a human-readable type/network *label***. Bech32m is **not** authentication:
+anyone can re-encode the same payload bytes under a different HRP (BIP-350). **Actual
+network binding comes from `genesis_id` inside the signed/verified data** (the §5.D
+receipt transcript) and from the verification context the caller supplies (txid,
+`ResolvedRecipient`, network) for the payer proofs — never from the checksum/HRP.
 
-- tx secret key: HRP `disctxk` / `tdisctxk`, payload `version ‖ r`.
-- payment proof: HRP `disctxp` / `tdisctxp`, payload `version ‖ LE32(j) ‖ m_j`.
-- receipt: HRP `disctxr` / `tdisctxr`, payload `version ‖ LE32(j) ‖ ML-DSA signature`.
+Artifact payloads (fields not listed are verification *context*, per §5.C/§6):
+
+- **tx secret key** — HRP `disctxk`/`tdisctxk`, payload `version ‖ r`.
+- **payment proof** — HRP `disctxp`/`tdisctxp`, payload `version ‖ LE32(j) ‖ m_j`.
+- **receipt** — HRP `disctxr`/`tdisctxr`, payload `version ‖ LE32(j) ‖ rho ‖
+  LE32(len(challenge)) ‖ challenge ‖ ML-DSA_signature`. (`rho` and `challenge` must be
+  carried so a verifier can reconstruct the §5.D transcript and check `spend_commit`;
+  `genesis_id`/`txid`/keys are context.)
 
 ## 10. Adversarial test matrix (required)
 
@@ -254,21 +333,29 @@ Malformed `enc_payload`; wrong `T`; `kem_ct` encapsulated to a foreign view key 
 spend commit (5.B/5.C must reject); mixed view/spend keys in a view-key check (5.A must
 reject); same-input different-output transactions (no AEAD key/nonce reuse — distinct
 salts ⇒ distinct `r`); cross-network replay of a proof/receipt; duplicate / out-of-range
-output indices; concurrent OQS operations during a deterministic encaps; and a sender
-self-check that fires on a deliberately corrupted output.
+output indices; concurrent OQS operations during a deterministic encaps; a sender
+self-check that fires on a deliberately corrupted output; **a §5.D receipt signed for an
+unrelated output must fail (the `spend_commit`/`rho` bind rejects it)**; **a
+transcript re-segmentation attempt (length-prefix canonicalisation) must fail**; **a
+salted paid-registration tx must parse identically on every node (salt tag skipped) and
+still register**; **fee/size correctness for an extra near the 3200 B / cap boundary
+after salt insertion**; **account-number (H-I-T-C) recipient resolves the correct T via
+`ResolvedRecipient` and verifies**.
 
 ## 11. Open items for external review
 
 1. Independent PQ/protocol review of the deterministic-encaps construction (recoverable
-   coins) and the salt-derivation, per §4.1 / FIPS 203.
-2. Final `tx_extra` salt tag number and size (32 B proposed) vs. the extra budget.
-3. Domain-string and encoding HRP freeze (must precede any normative KAT vectors).
+   coins) and the salt-derivation, per §4.1 / FIPS 203. No strict-FIPS claim until then.
+2. Assign the `TX_EXTRA_TAG_PROOF_SALT` tag number, freeze the 33 B format in
+   `PQ-WIRE-FROZEN.md`, and confirm before-genesis introduction (else it is a fork).
+3. Domain-string, transcript layout, and encoding HRP freeze (must precede any
+   normative KAT vectors).
+4. Future work (not blocking Phase 1): a KEM-relation NIZK would let a §5.D receipt also
+   prove *delivery* (not just ownership) without revealing `view_sk`/`m_j`.
 
-## 12. Why the first implementation (`7d2b0055`) was rejected
+## 12. Review history
 
-A security review found the initial code unsafe as written; this spec corrects each
-point. Summary (see the review for detail):
-
+### Round 1 (2026-07-12) — rejected the first implementation (`7d2b0055`)
 1. **Bare-`rho` / `kem_ct`-only checks are not payment proofs** — they certify outputs
    the recipient cannot detect or recognise. → §3 full-scan predicate; §5.C reveals
    `m_j`; `ProofOutput` carries `enc_payload`.
@@ -279,6 +366,26 @@ point. Summary (see the review for detail):
 4. **Deterministic encaps unfit for production** (non-reentrant global RNG; not real
    explicit coins) → §4.1 native `enc_derand`, a release prerequisite before KATs.
 
-Verdict adopted: fund-theft resistance was never weakened (spending needs `spend_sk`),
-but proof soundness and randomness hygiene were unsafe; after this redesign plus an
-external PQ/protocol pass, the approach is sound without changing the `PqOutput` layout.
+### Round 2 (2026-07-12) — accepted the payer-proof architecture; five further gaps
+1. **[High] Receipt proved address control, not receipt** — the transcript bound nothing
+   to output j, so any address owner could sign for any output. → §5.D now binds `rho`
+   and requires `spend_commit_j == spendCommit(X.spend_pub, rho)`; re-scoped as an
+   *ownership/spendability* receipt (delivery would need a KEM-relation NIZK, §11.4); and
+   replay honesty stated (only a fresh verifier challenge prevents it).
+2. **[High] The `tx_extra` salt tag is NOT consensus-neutral** — the extra parser has no
+   safe unknown-tag skip, so an unrecognised salt corrupts parsing and can flip paid-
+   registration outcomes. → §4 classifies it as a fixed 33 B parsed tag, added to every
+   node's parser and to `PQ-WIRE-FROZEN.md`, introduced before genesis.
+3. **[Medium] Salt must precede fee/size math** — the sender fees off `extra.size()`
+   before the builder ran. → §4.2 moves salt generation to the top of `buildPqSend`.
+4. **[Medium] Artifact vs. transcript field mismatch + bech32m over-claim** — §5.C/§5.D
+   listed fields the encodings didn't carry, and bech32m was treated as authentication.
+   → §9 fixes payloads (context vs. serialized) and states bech32m is typo/label only;
+   network binding is via signed `genesis_id`. §5.D transcript is length-prefixed.
+5. **[Medium] Verifier lacked T/account-number resolution** — `decodePqAddress` doesn't
+   cover account numbers (T via node registry). → §6 verifies against a
+   `ResolvedRecipient { viewPub, spendPub, subaddrIndexT }` resolved upstream.
+
+Verdict adopted: fund-theft resistance was never weakened (spending needs `spend_sk`);
+after the round-2 corrections above and the external PQ/protocol pass of §11, the
+approach is sound without changing the `PqOutput` layout.
