@@ -345,6 +345,9 @@ int CryptoNoteProtocolHandler::handle_notify_new_block(int command, NOTIFY_NEW_B
 
   block_verification_context bvc = boost::value_initialized<block_verification_context>();
   m_core.handle_incoming_block_blob(asBinaryArray(arg.b.block), bvc, true, false);
+  if (bvc.m_finality_fork) {
+    logFinalityFork(context);
+  }
   if (bvc.m_verification_failed) {
     logger(Logging::DEBUGGING) << context << "Block verification failed, dropping connection";
     m_p2p->drop_connection(context, true);
@@ -661,6 +664,9 @@ int CryptoNoteProtocolHandler::processObjects(CryptoNoteConnectionContext& conte
     block_verification_context bvc = boost::value_initialized<block_verification_context>();
     m_core.handle_incoming_block(block_entry.block, bvc, false, false);
 
+    if (bvc.m_finality_fork) {
+      logFinalityFork(context);
+    }
     if (bvc.m_verification_failed) {
       logger(Logging::DEBUGGING) << context << "Block verification failed, dropping connection";
       m_p2p->drop_connection(context, true);
@@ -839,6 +845,9 @@ int CryptoNoteProtocolHandler::doPushLiteBlock(NOTIFY_NEW_LITE_BLOCK::request ar
 
     block_verification_context bvc = boost::value_initialized<block_verification_context>();
     m_core.handle_incoming_block_blob(asBinaryArray(arg.block), bvc, true, false);
+    if (bvc.m_finality_fork) {
+      logFinalityFork(context);
+    }
     if (bvc.m_verification_failed) {
       logger(Logging::DEBUGGING) << context << "Lite block verification failed, dropping connection";
       m_p2p->drop_connection(context, true);
@@ -1236,6 +1245,38 @@ uint32_t CryptoNoteProtocolHandler::getObservedHeight() const {
   std::lock_guard<std::mutex> lock(m_observedHeightMutex);
   return m_observedHeight;
 };
+
+void CryptoNoteProtocolHandler::logFinalityFork(const CryptoNoteConnectionContext& context) {
+  const FinalityForkState fork = m_core.getFinalityForkState();
+  if (!fork.active) {
+    return;
+  }
+
+  // peer_split is a HUMAN heuristic, never an input to validity: how many of our
+  // peers advertise a chain at least as high as the competing tip we refused.
+  size_t peersOnCompeting = 0;
+  size_t peersTotal = 0;
+  m_p2p->for_each_connection([&](CryptoNoteConnectionContext& ctx, PeerIdType) {
+    if (ctx.m_state == CryptoNoteConnectionContext::state_normal ||
+        ctx.m_state == CryptoNoteConnectionContext::state_synchronizing) {
+      ++peersTotal;
+      if (ctx.m_remote_blockchain_height >= fork.competingTipHeight) {
+        ++peersOnCompeting;
+      }
+    }
+  });
+
+  logger(Logging::WARNING, Logging::BRIGHT_YELLOW)
+    << "FINALITY: ignored a deeper competing chain (depth " << fork.refusedDepth
+    << "; local tip " << fork.localTipHeight << ":" << fork.localTipHash
+    << ", offered tip " << fork.competingTipHeight << ":" << fork.competingTipHash
+    << ", seen from " << peersOnCompeting << "/" << peersTotal << " peers). "
+    << "Usually nothing to worry about - most likely this node briefly lost connectivity "
+    << "and ended up on a side chain, and funds are unaffected. Nothing to do if it is in "
+    << "sync; if it is behind, check the current tip on the official block explorer and run "
+    << "'resync_to_majority --confirm' to rejoin the main chain. "
+    << "See: https://docs.discrete.cash/#/operators/finality-recovery";
+}
 
 bool CryptoNoteProtocolHandler::addObserver(ICryptoNoteProtocolObserver* observer) {
   return m_observerManager.add(observer);

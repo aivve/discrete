@@ -1,19 +1,19 @@
-// Copyright (c) 2026, The Karbo developers
+// Copyright (c) 2026, The Discrete developers
 //
-// This file is part of Karbo.
+// This file is part of Discrete.
 //
-// Karbo is free software: you can redistribute it and/or modify
+// Discrete is free software: you can redistribute it and/or modify
 // it under the terms of the GNU Lesser General Public License as published by
 // the Free Software Foundation, either version 3 of the License, or
 // (at your option) any later version.
 //
-// Karbo is distributed in the hope that it will be useful,
+// Discrete is distributed in the hope that it will be useful,
 // but WITHOUT ANY WARRANTY; without even the implied warranty of
 // MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
 // GNU Lesser General Public License for more details.
 //
 // You should have received a copy of the GNU Lesser General Public License
-// along with Karbo.  If not, see <http://www.gnu.org/licenses/>.
+// along with Discrete.  If not, see <http://www.gnu.org/licenses/>.
 
 #pragma once
 
@@ -26,9 +26,10 @@
 #include "crypto_pq/PqDsa.h"
 #include "crypto_pq/PqDerive.h"
 #include "crypto_pq/PqHash.h"
+#include "crypto_pq/PqPaymentProof.h"
 
 // High-level builders for the PQ transaction family (spec §6/§8, ownership fix
-// in docs/PQ-OWNERSHIP-FIX.md). These assemble a fully-signed CryptoNote::
+// in https://docs.discrete.cash/#/reference/pq-ownership-model). These assemble a fully-signed CryptoNote::
 // Transaction the node will accept; tests previously hand-rolled this.
 //
 // This header covers TX_PQ (PQ inputs -> PQ outputs), which is node-independent,
@@ -80,6 +81,23 @@ struct PqSendOutput {
   uint64_t               unlockHeight = 0;   // per-output spend lock; 0 = none (e.g. change)
 };
 
+// A signed transaction and each output's independently generated rho opening.
+// The openings support a public spend-authority proof without exposing ML-KEM
+// internals or changing the wire transaction.
+struct PqTransactionBuildResult {
+  Transaction tx;
+  std::vector<CryptoPQ::Rho> outputRhos;
+
+  PqTransactionBuildResult() = default;
+  ~PqTransactionBuildResult();
+  PqTransactionBuildResult(const PqTransactionBuildResult&) = delete;
+  PqTransactionBuildResult& operator=(const PqTransactionBuildResult&) = delete;
+  PqTransactionBuildResult(PqTransactionBuildResult&& other) noexcept;
+  PqTransactionBuildResult& operator=(PqTransactionBuildResult&& other) noexcept;
+
+  void clearWitnesses() noexcept;
+};
+
 // The PQ "inputs hash" a wallet binds into every output's out_context. This is a
 // WALLET-SIDE convention (consensus never recomputes out_context); sender and
 // receiver MUST agree on it or outputs become undetectable, so it is part of the
@@ -114,6 +132,14 @@ Transaction buildPqTransaction(const std::vector<PqSpendInput>& inputs,
                                uint64_t unlockHeight = 0,
                                const std::vector<uint8_t>& extra = {});
 
+PqTransactionBuildResult buildPqTransactionWithProof(
+    const std::vector<PqSpendInput>& inputs,
+    const std::vector<PqSendOutput>& outputs,
+    const CryptoPQ::DsaPublicKey& spendPub,
+    const CryptoPQ::DsaSecretKey& spendSk,
+    uint64_t unlockHeight = 0,
+    const std::vector<uint8_t>& extra = {});
+
 // Per-input spend authority: inputAuth[i] authorizes inputs[i]. This is what lets a
 // single TX_PQ spend outputs owned by DIFFERENT spend keys — e.g. AggregatedMultikey
 // deposit outputs, each committing to its own per-deposit key. inputAuth.size() must
@@ -123,6 +149,18 @@ Transaction buildPqTransaction(const std::vector<PqSpendInput>& inputs,
                                const std::vector<PqInputAuth>& inputAuth,
                                uint64_t unlockHeight = 0,
                                const std::vector<uint8_t>& extra = {});
+
+PqTransactionBuildResult buildPqTransactionWithProof(
+    const std::vector<PqSpendInput>& inputs,
+    const std::vector<PqSendOutput>& outputs,
+    const std::vector<PqInputAuth>& inputAuth,
+    uint64_t unlockHeight = 0,
+    const std::vector<uint8_t>& extra = {});
+
+// Translate a final signed wire transaction into the pure payment-proof view,
+// including its canonical txid and inputs hash. Throws if any output is not a
+// well-sized PqOutput.
+PqPaymentProofTransaction makePqPaymentProofTransaction(const Transaction& tx);
 
 // --- v2 (hidden amounts, DRAFT) ----------------------------------------------
 
@@ -163,9 +201,9 @@ Transaction buildPqTransactionV2(const std::vector<PqSpendInput>& inputs,
 
 // Assemble a TX_FREE_REG (zero-fee account-number registration) given a PoW
 // solution: an empty-input/output v2 tx whose tx_extra is exactly the PQ
-// account-registration tag (viewPub) followed by the anti-spam PoW tag (which
+// account-registration tag (viewPub + spendPub) followed by the anti-spam PoW tag (which
 // must be last). The caller finds `nonce` such that checkFreeRegPow(viewPub,
-// refBlockHash, nonce) holds (see PqValidation.h). No signing — the PoW is the
+// spendPub, refBlockHash, nonce) holds (see PqValidation.h). No signing — the PoW is the
 // only authorization.
 Transaction buildFreeRegTransaction(const CryptoPQ::KemPublicKey& viewPub,
                                     const CryptoPQ::DsaPublicKey& spendPub,

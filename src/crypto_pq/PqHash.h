@@ -1,19 +1,19 @@
-// Copyright (c) 2026, The Karbo developers
+// Copyright (c) 2026, The Discrete developers
 //
-// This file is part of Karbo.
+// This file is part of Discrete.
 //
-// Karbo is free software: you can redistribute it and/or modify
+// Discrete is free software: you can redistribute it and/or modify
 // it under the terms of the GNU Lesser General Public License as published by
 // the Free Software Foundation, either version 3 of the License, or
 // (at your option) any later version.
 //
-// Karbo is distributed in the hope that it will be useful,
+// Discrete is distributed in the hope that it will be useful,
 // but WITHOUT ANY WARRANTY; without even the implied warranty of
 // MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
 // GNU Lesser General Public License for more details.
 //
 // You should have received a copy of the GNU Lesser General Public License
-// along with Karbo.  If not, see <http://www.gnu.org/licenses/>.
+// along with Discrete.  If not, see <http://www.gnu.org/licenses/>.
 
 #pragma once
 
@@ -33,6 +33,11 @@ namespace CryptoPQ {
 using Hash256 = std::array<uint8_t, 32>;
 
 Hash256 sha3_256(const void* data, std::size_t len) noexcept;
+
+// FIPS 202 SHAKE-256 with caller-selected output length. Used by the
+// DiscretePower consensus transcript around the yespower-discrete memory-hard core.
+void shake256(const void* data, std::size_t len,
+              void* out, std::size_t out_len) noexcept;
 
 // HMAC-SHA3-256 (NIST FIPS 198-1 + FIPS 202 / SP 800-224). Exposed publicly
 // because HKDF builds on it and tests want to KAT it directly against NIST

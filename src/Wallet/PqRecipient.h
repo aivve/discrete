@@ -1,19 +1,19 @@
-// Copyright (c) 2026, The Karbo developers
+// Copyright (c) 2026, The Discrete developers
 //
-// This file is part of Karbo.
+// This file is part of Discrete.
 //
-// Karbo is free software: you can redistribute it and/or modify
+// Discrete is free software: you can redistribute it and/or modify
 // it under the terms of the GNU Lesser General Public License as published by
 // the Free Software Foundation, either version 3 of the License, or
 // (at your option) any later version.
 //
-// Karbo is distributed in the hope that it will be useful,
+// Discrete is distributed in the hope that it will be useful,
 // but WITHOUT ANY WARRANTY; without even the implied warranty of
 // MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
 // GNU Lesser General Public License for more details.
 //
 // You should have received a copy of the GNU Lesser General Public License
-// along with Karbo.  If not, see <http://www.gnu.org/licenses/>.
+// along with Discrete.  If not, see <http://www.gnu.org/licenses/>.
 
 #pragma once
 
@@ -33,8 +33,8 @@ namespace CryptoNote {
 
 // Resolve `s` into recipient keys + subaddress index T. Accepts:
 //   - a raw bech32m PQ address — keys carried directly, T = 0;
-//   - an H-I-C account number — base account resolved via the node, T = 0;
-//   - an H-I-T-C deposit subaddress — same account resolved via the node, T = parsed.
+//   - an H-I-A-C account number — base account resolved via the node, T = 0;
+//   - an H-I-A-T-C deposit subaddress — same account resolved via the node, T = parsed.
 // Account-number forms block on `node` for the registry lookup. Returns false if `s`
 // is not a valid PQ recipient or the referenced account is not registered.
 //

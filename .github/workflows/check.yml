@@ -10,6 +10,38 @@ on:
   pull_request:
 
 jobs:
+  pow-kat-linux:
+    name: PoW KAT (Linux SIMD)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@master
+        with:
+          fetch-depth: 0
+          ref: ${{ github.ref }}
+
+      - name: Build and run the yespower-discrete PoW KAT (SIMD build)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake git libboost-all-dev libssl-dev pkg-config
+
+          # Consensus differential gate. Standard x86-64 gcc defines __SSE2__, so this
+          # compiles the SIMD yespower-discrete path. The frozen KAT vectors in
+          # test_pq_pow.cpp were generated on the scalar (MSVC/Windows) build; if the
+          # SIMD path yields a different PoW, Linux and Windows miners would reject each
+          # other's blocks and split the chain. This job proves the two paths agree.
+          cmake -S . -B build/powkat \
+            -D ARCH=default -D CMAKE_BUILD_TYPE=Release \
+            -D BUILD_TESTS=ON \
+            -D OQS_BUILD_ONLY_LIB=ON \
+            -D BOOST_IGNORE_SYSTEM_PATHS_DEFAULT=ON \
+            -D BOOST_ROOT=/usr
+
+          # Build ONLY the PoW KAT target (not the full test suite).
+          cmake --build build/powkat --config Release --target PqPowTests -- -j"$(nproc)"
+
+          # Run ONLY the PoW KAT.
+          ctest --test-dir build/powkat -C Release -R PqPowTests --output-on-failure
+
   build-windows:
     name: Windows
     runs-on: windows-2022
@@ -43,8 +75,8 @@ jobs:
         run: |
           $build_folder = "build"
           $sha = "${{ github.sha }}"
-          $krb_ver = $sha.SubString(0,7)
-          $release_name = "discrete-cli-win64-$krb_ver"
+          $disc_ver = $sha.SubString(0,7)
+          $release_name = "discrete-cli-win64-$disc_ver"
 
           mkdir "$build_folder"
           cd "$build_folder"
@@ -83,7 +115,7 @@ jobs:
           echo "sha256=${sha256}" >> $env:GITHUB_OUTPUT
           echo "release_name=${release_name}.zip" >> $env:GITHUB_OUTPUT
           echo "asset_path=${asset_path}" >> $env:GITHUB_OUTPUT
-          echo "krb_ver=${krb_ver}" >> $env:GITHUB_OUTPUT
+          echo "disc_ver=${disc_ver}" >> $env:GITHUB_OUTPUT
           echo "artifact_path=$asset_path" >> $env:GITHUB_OUTPUT
 
       - name: Upload To GH Artifacts
@@ -129,8 +161,8 @@ jobs:
         shell: powershell
         id: setup
         run: |
-          $krb_ver="${{ github.sha }}".SubString(0,7)
-          $release_name="discrete-cli-win64-mingw-$krb_ver"
+          $disc_ver="${{ github.sha }}".SubString(0,7)
+          $release_name="discrete-cli-win64-mingw-$disc_ver"
 
           echo "release_name=${release_name}" >> $env:GITHUB_OUTPUT
 
@@ -228,8 +260,8 @@ jobs:
           Boost_LIBRARY_DIR="$BOOST_ROOT/lib"
 
           build_folder="build"
-          krb_ver="${GITHUB_SHA::7}"
-          release_name="discrete-cli-macos-arm64-$krb_ver"
+          disc_ver="${GITHUB_SHA::7}"
+          release_name="discrete-cli-macos-arm64-$disc_ver"
 
           brew install openssl@3
           brew link openssl@3 --force
@@ -299,8 +331,8 @@ jobs:
           sudo apt-get install -y build-essential cmake git libboost-all-dev libssl-dev pkg-config
 
           build_folder="build/release"
-          krb_ver=${GITHUB_SHA::7}
-          release_name=discrete-cli-ubuntu24.04-"$krb_ver"
+          disc_ver=${GITHUB_SHA::7}
+          release_name=discrete-cli-ubuntu24.04-"$disc_ver"
 
           mkdir -p "$build_folder"
           cd "$build_folder"
@@ -374,8 +406,8 @@ jobs:
         id: build
         run: |
           build_folder="build/release"
-          krb_ver=$(echo $GITHUB_SHA | cut -c1-7)
-          release_name="discrete-cli-linux-universal-$krb_ver"
+          disc_ver=$(echo $GITHUB_SHA | cut -c1-7)
+          release_name="discrete-cli-linux-universal-$disc_ver"
 
           mkdir -p "$build_folder"
           cd "$build_folder"

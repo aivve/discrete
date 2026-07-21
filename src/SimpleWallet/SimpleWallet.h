@@ -131,12 +131,17 @@ namespace CryptoNote
     bool pq_address(const std::vector<std::string> &args = std::vector<std::string>());
     bool pq_balance(const std::vector<std::string> &args = std::vector<std::string>());
     bool pq_transfer(const std::vector<std::string> &args);
+    bool pq_prepare(const std::vector<std::string> &args);
+    bool payment_proof(const std::vector<std::string> &args);
+    bool export_payment_proof(const std::vector<std::string> &args);
+    bool import_payment_proof(const std::vector<std::string> &args);
+    bool delete_payment_proof(const std::vector<std::string> &args);
     bool pq_register(const std::vector<std::string> &args = std::vector<std::string>());
     bool pq_register_paid(const std::vector<std::string> &args = std::vector<std::string>());
     bool pq_account(const std::vector<std::string> &args = std::vector<std::string>());
-    // Resolve a recipient string (a raw PQ address OR an H-I-C account number) to
-    // its view + spend public keys. Accepts a raw PQ address, an H-I-C account
-    // number (base account, T=0), or an H-I-T-C deposit subaddress (T = the parsed
+    // Resolve a recipient string (a raw PQ address OR an H-I-A-C account number) to
+    // its view + spend public keys. Accepts a raw PQ address, an H-I-A-C account
+    // number (base account, T=0), or an H-I-A-T-C deposit subaddress (T = the parsed
     // index). `subaddrIndexT` receives that T (0 for the first two). Returns false
     // if no form resolves.
     bool resolvePqRecipient(const std::string& s, CryptoPQ::KemPublicKey& viewPub,

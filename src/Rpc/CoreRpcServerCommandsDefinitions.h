@@ -1,6 +1,7 @@
 // Copyright (c) 2012-2016, The CryptoNote developers, The Bytecoin developers
 // Copyright (c) 2016, The Forknote developers
 // Copyright (c) 2017-2026, The Karbo developers
+// Copyright (c) 2026, The Discrete developers
 //
 // This file is part of Karbo.
 //
@@ -347,6 +348,14 @@ struct COMMAND_RPC_GET_INFO {
     uint32_t max_reorg_depth;
     uint32_t finalized_height;
     std::string finalized_hash;
+    // First-seen-finality fork warning (operator messaging; peer_split and the
+    // minority-fork hint are human heuristics, never assertions of validity).
+    bool finality_fork_warning;
+    std::string local_tip;
+    std::string competing_tip;
+    std::string peer_split;
+    uint32_t divergence_height;
+    std::string finality_hint;
 
     void serialize(ISerializer &s) {
       KV_MEMBER(status)
@@ -377,6 +386,36 @@ struct COMMAND_RPC_GET_INFO {
       KV_MEMBER(max_reorg_depth)
       KV_MEMBER(finalized_height)
       KV_MEMBER(finalized_hash)
+      KV_MEMBER(finality_fork_warning)
+      KV_MEMBER(local_tip)
+      KV_MEMBER(competing_tip)
+      KV_MEMBER(peer_split)
+      KV_MEMBER(divergence_height)
+      KV_MEMBER(finality_hint)
+    }
+  };
+};
+
+//-----------------------------------------------
+// Operator-confirmed recovery from a first-seen-finality wedge. Refuses unless a
+// finality fork is currently flagged, and requires confirm=true — it can never be
+// used to force an ordinary deep reorg by hand, and never runs automatically.
+struct COMMAND_RPC_RESYNC_TO_MAJORITY {
+  struct request {
+    bool confirm = false;
+
+    void serialize(ISerializer& s) {
+      KV_MEMBER(confirm)
+    }
+  };
+
+  struct response {
+    std::string status;
+    uint32_t rolled_back_to;
+
+    void serialize(ISerializer& s) {
+      KV_MEMBER(status)
+      KV_MEMBER(rolled_back_to)
     }
   };
 };
@@ -1100,49 +1139,59 @@ struct COMMAND_RPC_GET_TRANSACTIONS_DETAILS_BY_HEIGHTS {
 
 //-----------------------------------------------
 
-struct tx_with_output_global_indexes {
+// Compact, contiguous chain data for non-custodial wallets. Discrete PQ inputs
+// spend explicit outpoints, so scanners need neither CryptoNote global output
+// indexes nor transaction signatures. This mirrors queryBlocksLite's payload in
+// browser-friendly JSON while retaining block linkage for reorg detection.
+struct wallet_sync_transaction {
   TransactionPrefix transaction;
   Crypto::Hash hash;
-  Crypto::Hash block_hash;
-  uint32_t height;
-  uint64_t fee;
-  uint64_t timestamp;
-  std::vector<uint32_t> output_indexes;
+  bool coinbase;
 
-  void serialize(ISerializer &s)
-  {
+  void serialize(ISerializer& s) {
     KV_MEMBER(transaction)
     KV_MEMBER(hash)
-    KV_MEMBER(block_hash)
-    KV_MEMBER(height)
-    KV_MEMBER(fee)
-    KV_MEMBER(timestamp)
-    KV_MEMBER(output_indexes)
+    KV_MEMBER(coinbase)
   }
 };
 
-struct COMMAND_RPC_GET_TRANSACTIONS_WITH_OUTPUT_GLOBAL_INDEXES_BY_HEIGHTS {
-  struct request {
-    std::vector<uint32_t> heights;
-    bool include_miner_txs = true;
-    bool range = false;
+struct wallet_sync_block {
+  uint32_t height;
+  Crypto::Hash hash;
+  Crypto::Hash previous_hash;
+  uint64_t timestamp;
+  std::vector<wallet_sync_transaction> transactions;
 
-    void serialize(ISerializer &s) {
-      KV_MEMBER(heights)
+  void serialize(ISerializer& s) {
+    KV_MEMBER(height)
+    KV_MEMBER(hash)
+    KV_MEMBER(previous_hash)
+    KV_MEMBER(timestamp)
+    KV_MEMBER(transactions)
+  }
+};
+
+struct COMMAND_RPC_GET_WALLET_SYNC_DATA {
+  struct request {
+    uint32_t start_height = 0;
+    uint32_t block_count = 100;
+    bool include_miner_txs = true;
+
+    void serialize(ISerializer& s) {
+      KV_MEMBER(start_height)
+      KV_MEMBER(block_count)
       KV_MEMBER(include_miner_txs)
-      KV_MEMBER(range)
-    };
+    }
   };
 
   struct response {
-    std::vector<tx_with_output_global_indexes> transactions;
-    std::list<std::string> missed_txs;
+    uint32_t top_height = 0;
+    std::vector<wallet_sync_block> blocks;
     std::string status;
 
-    void serialize(ISerializer &s)
-    {
-      KV_MEMBER(transactions)
-      KV_MEMBER(missed_txs)
+    void serialize(ISerializer& s) {
+      KV_MEMBER(top_height)
+      KV_MEMBER(blocks)
       KV_MEMBER(status)
     }
   };
@@ -1152,7 +1201,7 @@ struct COMMAND_RPC_GET_RAW_TRANSACTIONS_POOL {
   typedef EMPTY_STRUCT request;
 
   struct response {
-    std::vector<tx_with_output_global_indexes> transactions;
+    std::vector<wallet_sync_transaction> transactions;
     std::string status;
 
     void serialize(ISerializer &s) {
@@ -1176,9 +1225,12 @@ struct COMMAND_RPC_CHECK_TRANSACTION_PROOF {
   };
 
   struct response {
+    // Retained under the historical Karbo field name for RPC compatibility;
+    // in Discrete it reports validity of the PQ payment proof.
     bool signature_valid;
     uint64_t received_amount;
     std::vector<TransactionOutput> outputs;
+    std::vector<uint32_t> output_indices;
     uint32_t confirmations = 0;
     std::string status;
 
@@ -1186,6 +1238,7 @@ struct COMMAND_RPC_CHECK_TRANSACTION_PROOF {
       KV_MEMBER(signature_valid)
       KV_MEMBER(received_amount)
       KV_MEMBER(outputs)
+      KV_MEMBER(output_indices)
       KV_MEMBER(confirmations)
       KV_MEMBER(status)
     }
@@ -1258,26 +1311,6 @@ struct COMMAND_RPC_GET_STATS_BY_HEIGHTS_RANGE {
   };
 };
 
-struct COMMAND_RPC_RESOLVE_OPEN_ALIAS {
-  struct request {
-    std::string url;
-
-    void serialize(ISerializer& s) {
-      KV_MEMBER(url);
-    }
-  };
-
-  struct response {
-    std::string address;
-    std::string status;
-
-    void serialize(ISerializer& s) {
-      KV_MEMBER(address);
-      KV_MEMBER(status);
-    }
-  };
-};
-
 struct COMMAND_RPC_CHECK_PAYMENT_BY_PAYMENT_ID {
   struct request {
     std::string payment_id;
@@ -1311,7 +1344,7 @@ struct COMMAND_RPC_CHECK_PAYMENT_BY_PAYMENT_ID {
 // --- PQ account registry ---------------------------------------------------
 // Look up the on-chain registration coordinates (height, in-block tx index) of a
 // PQ identity by its full payable key pair (hex). The wallet renders the
-// human-readable H-I-C number from (height, tx_index).
+// human-readable H-I-A-C number from (height, tx_index).
 struct COMMAND_RPC_GET_PQ_ACCOUNT {
   struct request {
     std::string view_pub;  // hex of the 1184-byte ML-KEM-768 view public key
@@ -1327,12 +1360,14 @@ struct COMMAND_RPC_GET_PQ_ACCOUNT {
     bool registered;
     uint32_t block_height;
     uint32_t tx_index;
+    std::string account_number;  // full H-I-A-C string (fingerprint A over the request keys)
     std::string status;
 
     void serialize(ISerializer& s) {
       KV_MEMBER(registered)
       KV_MEMBER(block_height)
       KV_MEMBER(tx_index)
+      KV_MEMBER(account_number)
       KV_MEMBER(status)
     }
   };
@@ -1355,12 +1390,14 @@ struct COMMAND_RPC_RESOLVE_PQ_ACCOUNT {
     bool found;
     std::string view_pub;   // hex, 1184 bytes
     std::string spend_pub;  // hex, 1952 bytes
+    std::string account_number;  // full H-I-A-C string (fingerprint A over the resolved keys)
     std::string status;
 
     void serialize(ISerializer& s) {
       KV_MEMBER(found)
       KV_MEMBER(view_pub)
       KV_MEMBER(spend_pub)
+      KV_MEMBER(account_number)
       KV_MEMBER(status)
     }
   };

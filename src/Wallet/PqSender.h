@@ -1,19 +1,19 @@
-// Copyright (c) 2026, The Karbo developers
+// Copyright (c) 2026, The Discrete developers
 //
-// This file is part of Karbo.
+// This file is part of Discrete.
 //
-// Karbo is free software: you can redistribute it and/or modify
+// Discrete is free software: you can redistribute it and/or modify
 // it under the terms of the GNU Lesser General Public License as published by
 // the Free Software Foundation, either version 3 of the License, or
 // (at your option) any later version.
 //
-// Karbo is distributed in the hope that it will be useful,
+// Discrete is distributed in the hope that it will be useful,
 // but WITHOUT ANY WARRANTY; without even the implied warranty of
 // MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
 // GNU Lesser General Public License for more details.
 //
 // You should have received a copy of the GNU Lesser General Public License
-// along with Karbo.  If not, see <http://www.gnu.org/licenses/>.
+// along with Discrete.  If not, see <http://www.gnu.org/licenses/>.
 
 #pragma once
 
@@ -25,6 +25,7 @@
 #include "CryptoNote.h"
 #include "PqWallet.h"               // PqWalletKeys
 #include "PqTransactionBuilder.h"   // PqSpendInput, PqSendOutput
+#include "crypto_pq/PqPaymentProof.h"
 
 // The single, engine-agnostic PQ spend path shared by BOTH wallet engines
 // (WalletLegacy/simplewallet and WalletGreen/greenwallet/walletd). All deterministic
@@ -41,6 +42,7 @@ struct PqSendRequest {
   uint64_t explicitFee = 0;              // 0 = auto (two-pass measured fee)
   uint64_t unlockHeight = 0;             // legacy API tx-level lock; TX_PQ requires 0
   std::vector<uint8_t> extra;            // tx.extra (e.g. a PQ account registration tag)
+  CryptoPQ::Hash256 genesisId{};         // network binding embedded in every proof
 
   // Deposit scheme: decides each input's signing key. Under SingleKeyIndex the one
   // ML-DSA key authorizes every input; under AggregatedMultikey a deposit input is
@@ -68,6 +70,7 @@ struct PqSendResult {
   uint64_t                  sent = 0;     // sum of recipient amounts (excl. fee/change)
   uint64_t                  change = 0;
   std::vector<PqSpendInput> selected;     // inputs actually spent
+  std::vector<PqPaymentProof> proofs;     // exactly one per request recipient row
 };
 
 enum class PqSendErrorCode {

@@ -1,19 +1,19 @@
-// Copyright (c) 2026, The Karbo developers
+// Copyright (c) 2026, The Discrete developers
 //
-// This file is part of Karbo.
+// This file is part of Discrete.
 //
-// Karbo is free software: you can redistribute it and/or modify
+// Discrete is free software: you can redistribute it and/or modify
 // it under the terms of the GNU Lesser General Public License as published by
 // the Free Software Foundation, either version 3 of the License, or
 // (at your option) any later version.
 //
-// Karbo is distributed in the hope that it will be useful,
+// Discrete is distributed in the hope that it will be useful,
 // but WITHOUT ANY WARRANTY; without even the implied warranty of
 // MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
 // GNU Lesser General Public License for more details.
 //
 // You should have received a copy of the GNU Lesser General Public License
-// along with Karbo.  If not, see <http://www.gnu.org/licenses/>.
+// along with Discrete.  If not, see <http://www.gnu.org/licenses/>.
 
 #include "PqHash.h"
 
@@ -101,6 +101,12 @@ Hash256 sha3_256(const void* data, std::size_t len) noexcept {
   Hash256 out;
   OQS_SHA3_sha3_256(out.data(), static_cast<const uint8_t*>(data), len);
   return out;
+}
+
+void shake256(const void* data, std::size_t len,
+              void* out, std::size_t out_len) noexcept {
+  OQS_SHA3_shake256(static_cast<uint8_t*>(out), out_len,
+                    static_cast<const uint8_t*>(data), len);
 }
 
 Hash256 hmac_sha3_256(const void* key, std::size_t key_len,

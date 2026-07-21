@@ -1,19 +1,19 @@
-// Copyright (c) 2026, The Karbo developers
+// Copyright (c) 2026, The Discrete developers
 //
-// This file is part of Karbo.
+// This file is part of Discrete.
 //
-// Karbo is free software: you can redistribute it and/or modify
+// Discrete is free software: you can redistribute it and/or modify
 // it under the terms of the GNU Lesser General Public License as published by
 // the Free Software Foundation, either version 3 of the License, or
 // (at your option) any later version.
 //
-// Karbo is distributed in the hope that it will be useful,
+// Discrete is distributed in the hope that it will be useful,
 // but WITHOUT ANY WARRANTY; without even the implied warranty of
 // MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
 // GNU Lesser General Public License for more details.
 //
 // You should have received a copy of the GNU Lesser General Public License
-// along with Karbo.  If not, see <http://www.gnu.org/licenses/>.
+// along with Discrete.  If not, see <http://www.gnu.org/licenses/>.
 
 #pragma once
 
@@ -85,6 +85,7 @@ struct PqWalletTransaction {
   int64_t      netAmount = 0;    // + for net incoming; -(amount+fee) for our sends
   uint64_t     fee = 0;          // our outgoing txs only (0 for incoming)
   bool         outgoing = false; // true if this tx spends any owned output
+  bool         coinbase = false; // true if this row credits a mined (TX_COINBASE) output
   Crypto::Hash paymentId{};      // classic CryptoNote payment id from tx_extra (zero = none)
 };
 

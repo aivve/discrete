@@ -236,6 +236,9 @@ void WalletGreen::doShutdown() {
   m_nextDeterministicIndex = 0;
   m_pqTrackingKeys.reset();
   m_pqState.clear();
+  // Chain cache and payer-created proof records have different lifetimes. Drop the
+  // in-memory mirror when closing a wallet; its archive is reloaded on the next load.
+  m_sentPayments.clear();
   clearCaches(true, true);
 
   std::queue<WalletEvent> noEvents;
@@ -801,7 +804,7 @@ std::string WalletGreen::getAddress(size_t index) const {
   }
   uint32_t regH = 0, regI = 0;
   if (m_pqDepositScheme == PqDepositScheme::SingleKeyIndex && !pqRegistrationCoords(regH, regI)) {
-    // H-I-T-C needs the account's on-chain coords; surface that it isn't ready.
+    // H-I-A-T-C needs the account's on-chain coords; surface that it isn't ready.
     throw std::system_error(make_error_code(error::INTERNAL_WALLET_ERROR),
                             "single-key-index deposit address requires a confirmed registration");
   }
@@ -1271,50 +1274,47 @@ uint64_t WalletGreen::getActualBalance() const {
   throwIfNotInitialized();
   throwIfStopped();
 
-  // PQ is the native ledger. "Actual" = confirmed (total minus still-in-mempool).
-  if (!m_pqConsumer) {
-    return 0;
-  }
-  const auto& st = m_pqConsumer->state();
-  uint64_t total = st.balance();
-  uint64_t pending = st.pendingBalance();
-  return total >= pending ? total - pending : 0;
+  // IWallet's "actual" balance is the amount available to send now. Keep it
+  // identical to the input selector: confirmed and past every output lock.
+  return m_pqConsumer ? m_pqConsumer->state().spendableBalance() : 0;
 }
 
 uint64_t WalletGreen::getActualBalance(const std::string& address) const {
   throwIfNotInitialized();
   throwIfStopped();
 
-  // Map a PQ address to its bucket; "actual" = that bucket's confirmed balance
-  // (total minus its still-in-mempool pending). Unknown address -> 0.
+  // Map a PQ address to its bucket; "actual" means spendable now. Unknown -> 0.
   uint32_t bucket = 0;
   if (!pqResolveAddressBucket(address, bucket)) {
     return 0;
   }
-  const auto& st = m_pqConsumer->state();
-  uint64_t total = st.depositBalance(bucket);
-  uint64_t pending = st.depositPendingBalance(bucket);
-  return total >= pending ? total - pending : 0;
+  return m_pqConsumer->state().depositSpendableBalance(bucket);
 }
 
 uint64_t WalletGreen::getPendingBalance() const {
   throwIfNotInitialized();
   throwIfStopped();
 
-  return m_pqConsumer ? m_pqConsumer->state().pendingBalance() : 0;
+  if (!m_pqConsumer) {
+    return 0;
+  }
+  const uint64_t total = m_pqConsumer->state().balance();
+  const uint64_t available = m_pqConsumer->state().spendableBalance();
+  return total >= available ? total - available : 0;
 }
 
 uint64_t WalletGreen::getPendingBalance(const std::string& address) const {
   throwIfNotInitialized();
   throwIfStopped();
 
-  // Per-bucket pending: the unspent, still-in-mempool balance attributed to this
-  // address (primary or a deposit). Unknown address -> 0.
+  // Per-bucket pending/locked remainder: mempool plus immature/timelocked funds.
   uint32_t bucket = 0;
   if (!pqResolveAddressBucket(address, bucket)) {
     return 0;
   }
-  return m_pqConsumer->state().depositPendingBalance(bucket);
+  const uint64_t total = m_pqConsumer->state().depositBalance(bucket);
+  const uint64_t available = m_pqConsumer->state().depositSpendableBalance(bucket);
+  return total >= available ? total - available : 0;
 }
 
 size_t WalletGreen::getTransactionCount() const {
@@ -1399,8 +1399,13 @@ size_t WalletGreen::transfer(const TransactionParameters& transactionParameters,
   }
 
   std::vector<uint8_t> extra(transactionParameters.extra.begin(), transactionParameters.extra.end());
+  std::vector<std::string> recipientAddresses;
+  recipientAddresses.reserve(transactionParameters.destinations.size());
+  for (const auto& destination : transactionParameters.destinations)
+    recipientAddresses.push_back(destination.address);
   PqSendResult result = sendPqTransfer(recipients, transactionParameters.fee,
-                                       transactionParameters.unlockHeightstamp, extra);
+                                       transactionParameters.unlockHeightstamp, extra,
+                                       {}, {}, recipientAddresses);
   txSecretKey = NULL_SECRET_KEY;  // PQ transactions carry no per-tx secret key
 
   // The tx was registered in the ledger (as unconfirmed) by sendPqTransfer; return
@@ -1552,7 +1557,7 @@ bool WalletGreen::verifyMessage(const std::string &message, const std::string& a
 
   try {
     // The signer is identified by its PQ (ML-DSA) spend key. Accept a raw PQ
-    // address or an H-I-C / H-I-T-C account number (resolved via the node), the
+    // address or an H-I-A-C / H-I-A-T-C account number (resolved via the node), the
     // same surface simplewallet and greenwallet accept.
     CryptoPQ::KemPublicKey viewPub;
     CryptoPQ::DsaPublicKey spendPub;
@@ -1714,11 +1719,14 @@ void WalletGreen::initPqConsumer(const CryptoPQ::SeedMaster& seedMaster,
   }
   PqWalletKeys pqKeys = derivePqWalletKeys(seedMaster);
   m_pqConsumer.reset(new WalletLedgerConsumer(pqKeys, syncStart, m_logger.getLogger()));
-  m_pqConsumer->scanGenesisBlock(m_currency.genesisBlock().baseTransaction,
-                                 m_currency.genesisBlock().timestamp);
   m_blockchainSynchronizer.addConsumer(m_pqConsumer.get());
   m_pqConsumer->addObserver(this);  // m_blockchain (block list) is fed from here
   syncPqDepositConfigToState();
+  m_logger(INFO) << "PQ ledger initialized: mode full, sync height " << syncStart.height
+                 << ", sync timestamp " << syncStart.timestamp
+                 << ", deposit scheme "
+                 << (m_pqDepositScheme == PqDepositScheme::SingleKeyIndex ? "single-key-index" : "aggregated-multikey")
+                 << ", deposits " << m_pqDepositCount;
 }
 
 void WalletGreen::initPqConsumer(const PqTrackingKeys& pqTrackingKeys,
@@ -1727,11 +1735,14 @@ void WalletGreen::initPqConsumer(const PqTrackingKeys& pqTrackingKeys,
     return;
   }
   m_pqConsumer.reset(new WalletLedgerConsumer(pqTrackingKeys, syncStart, m_logger.getLogger()));
-  m_pqConsumer->scanGenesisBlock(m_currency.genesisBlock().baseTransaction,
-                                 m_currency.genesisBlock().timestamp);
   m_blockchainSynchronizer.addConsumer(m_pqConsumer.get());
   m_pqConsumer->addObserver(this);  // m_blockchain (block list) is fed from here
   syncPqDepositConfigToState();
+  m_logger(INFO) << "PQ ledger initialized: mode tracking, sync height " << syncStart.height
+                 << ", sync timestamp " << syncStart.timestamp
+                 << ", deposit scheme "
+                 << (m_pqDepositScheme == PqDepositScheme::SingleKeyIndex ? "single-key-index" : "aggregated-multikey")
+                 << ", deposits " << m_pqDepositCount;
 }
 
 void WalletGreen::initPqConsumerForPrimary() {
@@ -1793,8 +1804,21 @@ void WalletGreen::buildPqStateBlob() {
   }
   writeSection(depositBlob);
   writeSection(m_pqTrackingKeys ? encodePqTrackingKey(*m_pqTrackingKeys) : std::string());
+  std::string sentPayments;
+  if (!m_sentPayments.empty()) {
+    std::stringstream sent;
+    m_sentPayments.save(sent);
+    sentPayments = sent.str();
+  }
+  writeSection(sentPayments);
 
   m_pqState = out.str();
+  if (m_pqConsumer) {
+    m_logger(DEBUGGING) << "PQ ledger state serialized: bytes " << m_pqState.size()
+                        << ", height " << m_pqConsumer->state().lastScannedHeight()
+                        << ", owned outputs " << m_pqConsumer->state().ownedCount()
+                        << ", history rows " << m_pqConsumer->state().historyCount();
+  }
 }
 
 void WalletGreen::restorePqStateBlob() {
@@ -1811,7 +1835,7 @@ void WalletGreen::restorePqStateBlob() {
     if (len) in.read(&s[0], static_cast<std::streamsize>(len));
     return static_cast<bool>(in);
   };
-  std::string consumerBlob, stateBlob, depositBlob, trackingBlob;
+  std::string consumerBlob, stateBlob, depositBlob, trackingBlob, sentPaymentsBlob;
   try {
     if (!readSection(consumerBlob)) {
       initPqConsumerForPrimary();
@@ -1823,6 +1847,16 @@ void WalletGreen::restorePqStateBlob() {
       PqTrackingKeys trackingKeys;
       if (decodePqTrackingKey(trackingBlob, trackingKeys)) {
         m_pqTrackingKeys.reset(new PqTrackingKeys(trackingKeys));
+      }
+    }
+    if (readSection(sentPaymentsBlob) && !sentPaymentsBlob.empty()) {
+      std::stringstream sent(sentPaymentsBlob);
+      SentPaymentsStore cached;
+      cached.load(sent);
+      for (const auto& item : cached.records()) {
+        if (!m_sentPayments.recordChecked(item.first, item.second))
+          m_logger(WARNING) << "Conflicting cached payment-proof record ignored for "
+                            << Common::podToHex(item.first);
       }
     }
 
@@ -1860,6 +1894,13 @@ void WalletGreen::restorePqStateBlob() {
   // index from them at load); baseline the announce cursor so they are not
   // re-announced. Rows discovered during this session's sync fire TRANSACTION_CREATED.
   m_pqNotifiedTxCount = m_pqConsumer ? m_pqConsumer->state().historyCount() : 0;
+  if (m_pqConsumer) {
+    m_logger(INFO) << "PQ ledger restored: height " << m_pqConsumer->state().lastScannedHeight()
+                   << ", owned outputs " << m_pqConsumer->state().ownedCount()
+                   << ", unspent " << m_pqConsumer->state().unspentCount()
+                   << ", spendable inputs " << m_pqConsumer->state().spendableInputs().size()
+                   << ", history rows " << m_pqConsumer->state().historyCount();
+  }
 }
 
 uint64_t WalletGreen::pqActualBalance() const {
@@ -1947,7 +1988,8 @@ PqSendResult WalletGreen::sendPqTransfer(const std::vector<PqSendOutput>& recipi
                                          uint64_t fee, uint64_t unlockHeight,
                                          const std::vector<uint8_t>& extra,
                                          const std::vector<std::string>& sourceAddresses,
-                                         const std::string& changeAddress) {
+                                         const std::string& changeAddress,
+                                         const std::vector<std::string>& recipientAddresses) {
   throwIfNotInitialized();
   throwIfStopped();
   if (!pqEnabled()) {
@@ -1964,6 +2006,8 @@ PqSendResult WalletGreen::sendPqTransfer(const std::vector<PqSendOutput>& recipi
   req.explicitFee = fee;
   req.unlockHeight = unlockHeight;
   req.extra = extra;
+  std::memcpy(req.genesisId.data(), m_currency.genesisBlockHash().data,
+              req.genesisId.size());
   // The scheme drives per-input key selection inside buildPqSend (the one key vs a
   // per-deposit derived key for AggregatedMultikey deposit inputs).
   req.scheme = m_pqDepositScheme;
@@ -1996,12 +2040,66 @@ PqSendResult WalletGreen::sendPqTransfer(const std::vector<PqSendOutput>& recipi
   // them, mirroring the classical addUnconfirmedTransaction-before-relay.
   PqSendResult result;
   Crypto::Hash txid;
-  {
+  std::size_t availableInputCount = 0;
+  try {
     System::EventLock lk(m_readyEvent);
-    result = buildPqSend(m_pqConsumer->state().spendableInputs(), keys, req);
+    std::vector<PqSpendInput> spendable = m_pqConsumer->state().spendableInputs();
+    availableInputCount = spendable.size();
+    m_logger(INFO) << "Building PQ transaction: recipients " << recipients.size()
+                   << ", available inputs " << availableInputCount
+                   << ", source buckets " << req.sourceBuckets.size()
+                   << ", requested fee atomic units " << fee
+                   << ", extra bytes " << extra.size();
+    result = buildPqSend(spendable, keys, req);
     txid = getObjectHash(result.tx);
     auto reader = createTransactionPrefix(result.tx);
     m_pqConsumer->addUnconfirmedTransaction(*reader);
+  } catch (const PqSendError& e) {
+    m_logger(WARNING, BRIGHT_YELLOW) << "PQ transaction build rejected: " << e.what()
+                                    << ", available inputs " << availableInputCount;
+    throw;
+  }
+
+  m_logger(INFO) << "PQ transaction built and reserved: hash " << Common::podToHex(txid)
+                 << ", inputs " << result.tx.inputs.size()
+                 << ", outputs " << result.tx.outputs.size()
+                 << ", bytes " << toBinaryArray(result.tx).size()
+                 << ", sent atomic units " << result.sent
+                 << ", fee atomic units " << result.fee
+                 << ", change atomic units " << result.change;
+
+  try {
+    if (!recipientAddresses.empty() && recipientAddresses.size() != recipients.size())
+      throw std::runtime_error("payment-proof recipient label count mismatch");
+    PqPaymentProofTransaction proofTx = makePqPaymentProofTransaction(result.tx);
+    SentPaymentRecord sent;
+    sent.recipients.reserve(recipients.size());
+    for (std::size_t i = 0; i < recipients.size(); ++i) {
+      ResolvedRecipient recipient{recipients[i].recipientViewPub,
+                                  recipients[i].recipientSpendPub,
+                                  recipients[i].subaddrIndexT};
+      if (i >= result.proofs.size() ||
+          verifyPqPaymentProof(result.proofs[i], req.genesisId, proofTx, recipient) != recipients[i].amount)
+        throw std::runtime_error("payment-proof final verification failed");
+      std::string address;
+      if (!recipientAddresses.empty()) address = recipientAddresses[i];
+      else address = encodePqAddress(makePqAddress(
+          parameters::CRYPTONOTE_PUBLIC_ADDRESS_BASE58_PREFIX,
+          recipients[i].recipientViewPub, recipients[i].recipientSpendPub),
+          pqBech32Hrp(m_currency.isTestnet()));
+      sent.recipients.push_back(SentPaymentEntry{
+          std::move(address), recipients[i].amount,
+          encodePqPaymentProof(result.proofs[i], m_currency.isTestnet())});
+    }
+    {
+      System::EventLock lk(m_readyEvent);
+      if (!m_sentPayments.recordChecked(txid, sent))
+        throw std::runtime_error("conflicting in-wallet payment-proof record");
+    }
+  } catch (...) {
+    System::EventLock lk(m_readyEvent);
+    m_pqConsumer->removeUnconfirmedTransaction(txid);
+    throw;
   }
 
   // Relay OUTSIDE the lock: the network round-trip must not pin the wallet's event
@@ -2012,11 +2110,148 @@ PqSendResult WalletGreen::sendPqTransfer(const std::vector<PqSendOutput>& recipi
   m_node.relayTransaction(result.tx, [&promise](std::error_code ec) { promise.set_value(ec); });
   std::error_code ec = future.get();
   if (ec) {
+    m_logger(ERROR, BRIGHT_RED) << "PQ transaction relay failed: hash " << Common::podToHex(txid)
+                                << ", error " << ec.message() << " (" << ec.value()
+                                << "); rolling back ledger reservation";
     System::EventLock lk(m_readyEvent);
     m_pqConsumer->removeUnconfirmedTransaction(txid);
     throw std::system_error(ec, "failed to relay transaction");
   }
+  m_logger(INFO) << "PQ transaction relay accepted: " << Common::podToHex(txid);
   return result;
+}
+
+PqSendResult WalletGreen::preparePqTransfer(const std::vector<PqSendOutput>& recipients,
+                                            uint64_t fee, uint64_t unlockHeight,
+                                            const std::vector<uint8_t>& extra,
+                                            const std::vector<std::string>& sourceAddresses,
+                                            const std::string& changeAddress) {
+  throwIfNotInitialized();
+  throwIfStopped();
+  if (!pqEnabled()) {
+    throw std::runtime_error("Spending is unavailable for this wallet");
+  }
+  CryptoPQ::SeedMaster seed = primarySeedMaster();
+  if (seed == CryptoPQ::SeedMaster{}) {
+    throw std::runtime_error("tracking wallet cannot spend");
+  }
+  PqWalletKeys keys = derivePqWalletKeys(seed);
+
+  PqSendRequest req;
+  req.recipients = recipients;
+  req.explicitFee = fee;
+  req.unlockHeight = unlockHeight;
+  req.extra = extra;
+  std::memcpy(req.genesisId.data(), m_currency.genesisBlockHash().data,
+              req.genesisId.size());
+  req.scheme = m_pqDepositScheme;
+  for (const auto& address : sourceAddresses) {
+    uint32_t bucket = 0;
+    if (!pqResolveAddressBucket(address, bucket)) {
+      throw std::system_error(make_error_code(error::BAD_ADDRESS),
+                              "source address is not owned by this wallet: " + address);
+    }
+    req.sourceBuckets.push_back(bucket);
+  }
+  if (!changeAddress.empty()) {
+    uint32_t changeBucket = 0;
+    if (!pqResolveAddressBucket(changeAddress, changeBucket)) {
+      throw std::system_error(make_error_code(error::CHANGE_ADDRESS_NOT_FOUND),
+                              "change address is not owned by this wallet: " + changeAddress);
+    }
+    req.hasChangeDest = true;
+    req.changeDest = pqChangeTemplate(changeBucket);
+  }
+
+  PqSendResult result;
+  std::size_t availableInputCount = 0;
+  try {
+    System::EventLock lk(m_readyEvent);
+    std::vector<PqSpendInput> spendable = m_pqConsumer->state().spendableInputs();
+    availableInputCount = spendable.size();
+    m_logger(INFO) << "Preparing PQ transaction without relay: recipients " << recipients.size()
+                   << ", available inputs " << availableInputCount
+                   << ", source buckets " << req.sourceBuckets.size()
+                   << ", requested fee atomic units " << fee
+                   << ", extra bytes " << extra.size();
+    result = buildPqSend(spendable, keys, req);
+  } catch (const PqSendError& e) {
+    m_logger(WARNING, BRIGHT_YELLOW) << "PQ transaction preparation rejected: " << e.what()
+                                    << ", available inputs " << availableInputCount;
+    throw;
+  }
+
+  const Crypto::Hash txid = getObjectHash(result.tx);
+  m_logger(INFO) << "PQ transaction prepared without relay: hash " << Common::podToHex(txid)
+                 << ", bytes " << toBinaryArray(result.tx).size()
+                 << ", sent atomic units " << result.sent
+                 << ", fee atomic units " << result.fee;
+  return result;
+}
+
+const SentPaymentRecord* WalletGreen::getPaymentProofs(const Crypto::Hash& txid) const {
+  System::EventLock lk(m_readyEvent);
+  return m_sentPayments.find(txid);
+}
+
+bool WalletGreen::copyPaymentProofs(const Crypto::Hash& txid, SentPaymentRecord& record) const {
+  System::EventLock lk(m_readyEvent);
+  const SentPaymentRecord* found = m_sentPayments.find(txid);
+  if (!found) return false;
+  record = *found;
+  return true;
+}
+
+Crypto::Hash WalletGreen::importPaymentProofs(const std::string& bytes) {
+  Crypto::Hash genesis{}, txid{};
+  SentPaymentRecord record;
+  std::string why;
+  if (!PaymentProofArchive::decodeRecord(bytes, genesis, txid, record, &why) ||
+      std::memcmp(genesis.data, m_currency.genesisBlockHash().data, 32) != 0)
+    throw std::runtime_error("invalid payment-proof import record");
+  Transaction tx;
+  std::promise<std::error_code> promise;
+  auto future = promise.get_future();
+  m_node.getTransaction(txid, tx, [&promise](std::error_code ec) { promise.set_value(ec); });
+  const std::error_code ec = future.get();
+  if (ec) throw std::system_error(ec, "cannot fetch payment-proof transaction");
+  if (std::memcmp(getObjectHash(tx).data, txid.data, 32) != 0)
+    throw std::runtime_error("fetched transaction does not match payment-proof txid");
+  const PqPaymentProofTransaction proofTx = makePqPaymentProofTransaction(tx);
+  CryptoPQ::Hash256 expectedGenesis{};
+  std::memcpy(expectedGenesis.data(), genesis.data, expectedGenesis.size());
+  for (const auto& entry : record.recipients) {
+    CryptoPQ::KemPublicKey viewPub;
+    CryptoPQ::DsaPublicKey spendPub;
+    uint64_t subaddrT = 0;
+    if (!resolvePqRecipient(m_node, m_currency.isTestnet(), entry.address,
+                            viewPub, spendPub, subaddrT))
+      throw std::runtime_error("payment-proof recipient cannot be resolved");
+    PqPaymentProof proof;
+    if (!decodePqPaymentProof(entry.proof, m_currency.isTestnet(), proof) ||
+        verifyPqPaymentProof(proof, expectedGenesis, proofTx,
+                             ResolvedRecipient{viewPub, spendPub, subaddrT}) != entry.amount)
+      throw std::runtime_error("payment-proof import verification failed");
+  }
+  System::EventLock lk(m_readyEvent);
+  if (!m_sentPayments.recordChecked(txid, record))
+    throw std::runtime_error("conflicting in-wallet payment-proof record");
+  return txid;
+}
+
+bool WalletGreen::deletePaymentProofs(const Crypto::Hash& txid, std::size_t recipientIndex) {
+  System::EventLock lk(m_readyEvent);
+  const SentPaymentRecord* found = m_sentPayments.find(txid);
+  if (!found) return false;
+  if (recipientIndex != static_cast<std::size_t>(-1) && recipientIndex >= found->recipients.size())
+    throw std::runtime_error("payment-proof recipient index is out of range");
+  if (recipientIndex == static_cast<std::size_t>(-1) || found->recipients.size() == 1) {
+    return m_sentPayments.remove(txid);
+  }
+  SentPaymentRecord remaining = *found;
+  remaining.recipients.erase(remaining.recipients.begin() + recipientIndex);
+  m_sentPayments.record(txid, std::move(remaining));
+  return true;
 }
 
 size_t WalletGreen::pqHistoryIndex(const Crypto::Hash& txid) const {
@@ -2096,8 +2331,13 @@ std::string WalletGreen::pqDepositAddress(uint32_t index, uint32_t regBlockHeigh
   PqWalletKeys base = derivePqWalletKeys(seed);
 
   if (m_pqDepositScheme == PqDepositScheme::SingleKeyIndex) {
-    // Spec 2: one keypair; the deposit identity is the H-I-T-C account number.
-    return CryptoNote::AccountNumber{regBlockHeight, regTxIndex}.toStringWithIndex(index);
+    // Spec 2: one keypair; the deposit identity is the H-I-A-T-C account number.
+    const uint32_t fingerprint = CryptoNote::pqAccountFingerprint(
+        m_currency.isTestnet(),
+        base.spendPub.data(), base.spendPub.size(),
+        base.viewPub.data(), base.viewPub.size());
+    return CryptoNote::AccountNumber{regBlockHeight, regTxIndex}
+        .toStringWithIndex(index, fingerprint);
   }
 
   // Spec 1: shared view key + a per-deposit ML-DSA spend key. The address carries
@@ -2106,6 +2346,22 @@ std::string WalletGreen::pqDepositAddress(uint32_t index, uint32_t regBlockHeigh
   PqAddress addr = makePqAddress(CryptoNote::parameters::CRYPTONOTE_PUBLIC_ADDRESS_BASE58_PREFIX,
                                  base.viewPub, depositSpend.first);
   return encodePqAddress(addr, pqBech32Hrp(m_currency.isTestnet()));
+}
+
+uint32_t WalletGreen::pqAccountFingerprint() const {
+  throwIfNotInitialized();
+  throwIfStopped();
+  if (getAddressCount() == 0) {
+    return 0;
+  }
+  CryptoPQ::SeedMaster seed = primarySeedMaster();
+  if (seed == CryptoPQ::SeedMaster{}) {
+    return 0;  // tracking wallet: no spend authority, no own identity to fingerprint
+  }
+  PqWalletKeys base = derivePqWalletKeys(seed);
+  return CryptoNote::pqAccountFingerprint(m_currency.isTestnet(),
+                                          base.spendPub.data(), base.spendPub.size(),
+                                          base.viewPub.data(), base.viewPub.size());
 }
 
 PqSendOutput WalletGreen::pqChangeTemplate(uint32_t depositIndex) const {
@@ -2151,7 +2407,7 @@ Transaction WalletGreen::buildPqFreeRegTransaction(const Crypto::Hash& refBlockH
   }
   PqWalletKeys keys = derivePqWalletKeys(seed);
   // Shared anti-spam PoW grind (same helper simplewallet uses → same target).
-  uint64_t nonce = grindFreeRegPow(keys.viewPub, refBlockHash);
+  uint64_t nonce = grindFreeRegPow(keys.viewPub, keys.spendPub, refBlockHash);
   return buildFreeRegTransaction(keys.viewPub, keys.spendPub, refBlockHash, nonce);
 }
 

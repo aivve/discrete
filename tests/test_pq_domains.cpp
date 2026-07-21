@@ -18,6 +18,8 @@
 #include "crypto_pq/PqDerive.h"   // kDomain*, kReservedCtMask
 #include "crypto_pq/PqSeed.h"     // kDomainViewRoot, kDomainSpendRoot
 #include "crypto_pq/PqCt.h"       // Phase 2 draft: kDomainCt*, PQ_CT_* sizes
+#include "CryptoNoteCore/PqValidation.h" // FREE_REG_POW_DOMAIN
+#include "CryptoNoteCore/CryptoNoteFormatUtils.h" // DISCRETE_POWER_*_DOMAIN
 #include "CryptoNote.h"           // PQ_*_SIZE
 #include "CryptoNoteConfig.h"     // TRANSACTION_VERSION_1
 #include "PqTxType.h"             // TX_COINBASE, TX_PQ, TX_FREE_REG
@@ -103,6 +105,31 @@ TEST(PqDomains, SeedDomainStrings) {
     EXPECT_EQ(std::strlen(kDomainDepositSpendRoot), 28u);
 }
 
+TEST(PqDomains, FreeRegistrationPowDomain) {
+    // Consensus-critical anti-spam preimage prefix. The remaining preimage is
+    // viewPub || spendPub || refBlockHash || LE64(nonce).
+    EXPECT_STREQ(FREE_REG_POW_DOMAIN, "discrete-pq-free-reg-pow-v1");
+    EXPECT_EQ(std::strlen(FREE_REG_POW_DOMAIN), 27u);
+}
+
+TEST(PqDomains, DiscretePowerDomains) {
+    // DiscretePower (revision D) consensus domains. See
+    // https://docs.discrete.cash/#/consensus/pow and CryptoNoteFormatUtils.h.
+    EXPECT_STREQ(DISCRETE_POWER_HEADER_DOMAIN,   "DiscretePower/v2/header");
+    EXPECT_STREQ(DISCRETE_POWER_MEMORY_DOMAIN,   "DiscretePower/v2/memory");
+    EXPECT_STREQ(DISCRETE_POWER_SIGN_DOMAIN,     "DiscretePower/v2/sign");
+    EXPECT_STREQ(DISCRETE_POWER_FINAL_DOMAIN,    "DiscretePower/v2/final");
+    EXPECT_STREQ(DISCRETE_POWER_WITNESS_DOMAIN,  "DiscretePower/v2/witness");
+    EXPECT_STREQ(DISCRETE_POWER_BLOCK_ID_DOMAIN, "DiscretePower/v2/block-id");
+
+    EXPECT_EQ(std::strlen(DISCRETE_POWER_HEADER_DOMAIN),   23u);
+    EXPECT_EQ(std::strlen(DISCRETE_POWER_MEMORY_DOMAIN),   23u);
+    EXPECT_EQ(std::strlen(DISCRETE_POWER_SIGN_DOMAIN),     21u);
+    EXPECT_EQ(std::strlen(DISCRETE_POWER_FINAL_DOMAIN),    22u);
+    EXPECT_EQ(std::strlen(DISCRETE_POWER_WITNESS_DOMAIN),  24u);
+    EXPECT_EQ(std::strlen(DISCRETE_POWER_BLOCK_ID_DOMAIN), 25u);
+}
+
 TEST(PqDomains, ReservedCtMaskNotReused) {
     // kReservedCtMask was reserved through Phase 1 and is ACTIVATED by the
     // Phase 2 draft (PqCt: blindSeed derivation). It must never collide with
@@ -115,6 +142,10 @@ TEST(PqDomains, ReservedCtMaskNotReused) {
         kDomainInputsHash, kDomainOutContext, kDomainAeadKey,
         kDomainSpendCommit, kDomainNullifier, kDomainTxSign,
         kDomainCoinbaseRho, kDomainViewRoot, kDomainSpendRoot,
+        FREE_REG_POW_DOMAIN, DISCRETE_POWER_HEADER_DOMAIN,
+        DISCRETE_POWER_MEMORY_DOMAIN, DISCRETE_POWER_SIGN_DOMAIN,
+        DISCRETE_POWER_FINAL_DOMAIN, DISCRETE_POWER_WITNESS_DOMAIN,
+        DISCRETE_POWER_BLOCK_ID_DOMAIN,
     };
     for (const char* tag : phase1) {
         EXPECT_STRNE(tag, kReservedCtMask) << "collision with reserved tag: " << tag;
@@ -184,7 +215,11 @@ TEST(PqDomains, ReservedShieldedSerialNotReused) {
         kDomainInputsHash, kDomainOutContext, kDomainAeadKey,
         kDomainSpendCommit, kDomainNullifier, kDomainTxSign,
         kDomainCoinbaseRho, kDomainViewRoot, kDomainSpendRoot,
-        kDomainDepositSpendRoot, kReservedCtMask,
+        kDomainDepositSpendRoot, FREE_REG_POW_DOMAIN,
+        DISCRETE_POWER_HEADER_DOMAIN, DISCRETE_POWER_MEMORY_DOMAIN,
+        DISCRETE_POWER_SIGN_DOMAIN, DISCRETE_POWER_FINAL_DOMAIN,
+        DISCRETE_POWER_WITNESS_DOMAIN, DISCRETE_POWER_BLOCK_ID_DOMAIN,
+        kReservedCtMask,
     };
     for (const char* tag : phase12) {
         EXPECT_STRNE(tag, kReservedShieldedSerial)

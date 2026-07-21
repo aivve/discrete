@@ -1,6 +1,6 @@
-// Copyright (c) 2026, The Karbo developers
+// Copyright (c) 2026, The Discrete developers
 //
-// This file is part of Karbo.
+// This file is part of Discrete.
 //
 // Round-trip + tamper tests for the PQ Phase 1 wire format (transaction
 // version 2): PqInput / PqOutput variants, the txType prefix byte, and the
@@ -15,6 +15,7 @@
 #include "CryptoNoteCore/CryptoNoteFormatUtils.h"
 #include "CryptoNoteCore/CryptoNoteTools.h"
 #include "CryptoNoteCore/PqValidation.h"
+#include "Common/StringTools.h"
 
 #include <cstdint>
 #include <vector>
@@ -166,7 +167,7 @@ TEST(PqWire, TamperedByteChangesContent) {
 TEST(PqWire, SingleVersionAlwaysCarriesTxTypeByte) {
     // Discrete has no legacy dual-version wire format: version 1 IS the PQ
     // version, so every transaction carries a txType byte on the wire and it
-    // round-trips. (Coinbase shape: BaseInput + a single PqOutput.)
+    // round-trips.
     Transaction tx;
     tx.version = TRANSACTION_VERSION_1;  // == 1
     tx.txType = TX_PQ;
@@ -186,30 +187,91 @@ TEST(PqWire, SingleVersionAlwaysCarriesTxTypeByte) {
     EXPECT_EQ(tx2.txType, TX_PQ);  // read back from wire, not defaulted
 }
 
-TEST(PqWire, BlockIdExcludesSignatureButPowBlobIncludesSignatureHash) {
+TEST(PqWire, CoinbaseOutputRoundTrips) {
+    // CoinbaseOutput (tag 0x11): only carries spendCommit (32 B), no kemCt/encPayload.
+    // Verify serialization round-trips the correct type and data.
+    CoinbaseOutput co;
+    for (size_t i = 0; i < sizeof(co.spendCommit.data); ++i)
+        co.spendCommit.data[i] = static_cast<uint8_t>(i * 3 + 7);
+
+    Transaction tx;
+    tx.version = TRANSACTION_VERSION_1;
+    tx.txType = TX_COINBASE;
+    tx.unlockHeight = 0;
+    BaseInput bi; bi.blockIndex = 100;
+    tx.inputs.push_back(bi);
+    TransactionOutput out; out.amount = 1000000; out.target = co;
+    tx.outputs.push_back(out);
+
+    BinaryArray ba = toBinaryArray(tx);
+    Transaction tx2;
+    ASSERT_TRUE(fromBinaryArray(tx2, ba));
+    ASSERT_EQ(tx2.outputs.size(), 1u);
+    ASSERT_EQ(tx2.outputs[0].target.type(), typeid(CoinbaseOutput));
+    const CoinbaseOutput& co2 = boost::get<CoinbaseOutput>(tx2.outputs[0].target);
+    EXPECT_EQ(std::memcmp(co2.spendCommit.data, co.spendCommit.data, 32), 0);
+    EXPECT_EQ(tx2.outputs[0].amount, 1000000u);
+    EXPECT_EQ(tx2.txType, TX_COINBASE);
+}
+
+TEST(PqWire, BlockSignatureWitnessKat) {
+    Block b = makePqBlock();
+    EXPECT_EQ(Common::podToHex(get_block_signature_witness(b.signature)),
+              "42d793bf8916e049c9d4efdd827dca0fd7e9b039015124ab8143b16b1d7212bf");
+}
+
+TEST(PqWire, BlockIdCommitsToSignatureViaWitness) {
+    // DiscretePower: the hashing blob C_B excludes the signature, but the block ID
+    // folds in a 32-byte witness over it. Two blocks that share a header but carry
+    // different valid-length signatures therefore have the SAME hashing blob yet
+    // DISTINCT block IDs (and DISTINCT PoW). This eliminates same-ID proof
+    // aliasing: an alternate signature can no longer masquerade under the same
+    // block ID or cross-poison a block-ID keyed cache.
     Block a = makePqBlock();
     Block b = a;
-    b.signature = blob(PQ_SIGNATURE_SIZE, 13, 7);
-
-    Crypto::Hash idA;
-    Crypto::Hash idB;
-    ASSERT_TRUE(get_block_hash(a, idA));
-    ASSERT_TRUE(get_block_hash(b, idB));
-    EXPECT_EQ(idA, idB);
+    b.signature = blob(PQ_SIGNATURE_SIZE, 13, 7);  // differs from makePqBlock()'s (11,3)
 
     BinaryArray unsignedA;
     BinaryArray unsignedB;
     ASSERT_TRUE(get_block_hashing_blob(a, unsignedA));
     ASSERT_TRUE(get_block_hashing_blob(b, unsignedB));
-    EXPECT_EQ(unsignedA, unsignedB);
+    EXPECT_EQ(unsignedA, unsignedB);  // hashing blob C_B still excludes the signature
 
-    BinaryArray signedA;
-    BinaryArray signedB;
-    ASSERT_TRUE(get_signed_block_hashing_blob(a, signedA));
-    ASSERT_TRUE(get_signed_block_hashing_blob(b, signedB));
-    EXPECT_EQ(signedA.size(), unsignedA.size() + 32);
-    EXPECT_EQ(signedB.size(), unsignedB.size() + 32);
-    EXPECT_NE(signedA, signedB);
+    Crypto::Hash idA{};
+    Crypto::Hash idB{};
+    ASSERT_TRUE(get_block_hash(a, idA));
+    ASSERT_TRUE(get_block_hash(b, idB));
+    EXPECT_NE(idA, idB);  // block ID commits to the signature via the witness
+
+    Crypto::Hash powA{};
+    Crypto::Hash powB{};
+    ASSERT_TRUE(get_block_longhash(a, powA));
+    ASSERT_TRUE(get_block_longhash(b, powB));
+    EXPECT_NE(powA, powB);  // the raw signature bytes drive the memory-hard core
+}
+
+TEST(PqWire, BlockIdDeterministicAndHeaderSensitive) {
+    // The ID is a pure function of (C_B, signature): recomputing it for the same
+    // block agrees, changing a header field (nonce) changes it, and changing the
+    // signature changes it — the three properties the witness commitment must have.
+    Block a = makePqBlock();
+    Crypto::Hash id1{};
+    Crypto::Hash id2{};
+    ASSERT_TRUE(get_block_hash(a, id1));
+    ASSERT_TRUE(get_block_hash(a, id2));
+    EXPECT_EQ(id1, id2);  // deterministic
+
+    Block hdr = a;
+    hdr.nonce = a.nonce + 1;
+    Crypto::Hash idHdr{};
+    ASSERT_TRUE(get_block_hash(hdr, idHdr));
+    EXPECT_NE(id1, idHdr);  // C_B change flows into the ID
+
+    Block sig = a;
+    sig.signature = blob(PQ_SIGNATURE_SIZE, 2, 5);
+    Crypto::Hash idSig{};
+    ASSERT_TRUE(get_block_hash(sig, idSig));
+    EXPECT_NE(id1, idSig);  // signature change flows into the ID via the witness
 }
 
 int main(int argc, char** argv) {

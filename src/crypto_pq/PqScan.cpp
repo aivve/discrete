@@ -1,19 +1,19 @@
-// Copyright (c) 2026, The Karbo developers
+// Copyright (c) 2026, The Discrete developers
 //
-// This file is part of Karbo.
+// This file is part of Discrete.
 //
-// Karbo is free software: you can redistribute it and/or modify
+// Discrete is free software: you can redistribute it and/or modify
 // it under the terms of the GNU Lesser General Public License as published by
 // the Free Software Foundation, either version 3 of the License, or
 // (at your option) any later version.
 //
-// Karbo is distributed in the hope that it will be useful,
+// Discrete is distributed in the hope that it will be useful,
 // but WITHOUT ANY WARRANTY; without even the implied warranty of
 // MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
 // GNU Lesser General Public License for more details.
 //
 // You should have received a copy of the GNU Lesser General Public License
-// along with Karbo.  If not, see <http://www.gnu.org/licenses/>.
+// along with Discrete.  If not, see <http://www.gnu.org/licenses/>.
 
 #include "PqScan.h"
 
@@ -21,6 +21,7 @@
 #include <cstring>
 
 #include "PqAead.h"
+#include "Common/SecureMemory.h"
 
 namespace CryptoPQ {
 
@@ -29,7 +30,7 @@ namespace {
 // Recognition steps for one candidate T, given the already-recovered KEM shared
 // secret (kem_decaps is T-independent, so callers trying several T do it once).
 std::optional<PqOwnedOutput> tryOwnedWithT(const KemShared& ss,
-                                           const PqScanKeys& keys,
+                                           const DsaPublicKey& spendPub,
                                            const Hash256& inputsHash,
                                            const PqScanOutput& out,
                                            uint64_t subaddrIndexT) {
@@ -68,7 +69,7 @@ std::optional<PqOwnedOutput> tryOwnedWithT(const KemShared& ss,
   // 3. Final ownership gate: recompute spend_commit with OUR long-term spend
   //    public key. A garbage output that decrypts under our key but binds a
   //    different spend key is discarded here.
-  if (spendCommit(keys.spendPub, rho) != out.spendCommit) {
+  if (spendCommit(spendPub, rho) != out.spendCommit) {
     return std::nullopt;
   }
 
@@ -83,6 +84,15 @@ std::optional<PqOwnedOutput> tryOwnedWithT(const KemShared& ss,
 
 }  // namespace
 
+std::optional<PqOwnedOutput> scanPqOutputWithSharedSecret(
+    const KemShared& sharedSecret,
+    const DsaPublicKey& recipientSpendPub,
+    const Hash256& inputsHash,
+    const PqScanOutput& out,
+    uint64_t subaddrIndexT) {
+  return tryOwnedWithT(sharedSecret, recipientSpendPub, inputsHash, out, subaddrIndexT);
+}
+
 std::optional<PqOwnedOutput> scanPqOutput(const PqScanKeys& keys,
                                           const Hash256& inputsHash,
                                           const PqScanOutput& out,
@@ -91,7 +101,8 @@ std::optional<PqOwnedOutput> scanPqOutput(const PqScanKeys& keys,
   // or malformed ciphertext it returns a pseudorandom secret, so the AEAD
   // tag inside tryOwnedWithT is the real ownership filter.
   KemShared ss = kem_decaps(keys.viewSk, out.kemCt);
-  return tryOwnedWithT(ss, keys, inputsHash, out, subaddrIndexT);
+  Tools::SecretLock sharedSecretLock(ss.data(), ss.size());
+  return scanPqOutputWithSharedSecret(ss, keys.spendPub, inputsHash, out, subaddrIndexT);
 }
 
 std::optional<PqOwnedOutput> scanPqOutputTWindow(const PqScanKeys& keys,
@@ -99,8 +110,9 @@ std::optional<PqOwnedOutput> scanPqOutputTWindow(const PqScanKeys& keys,
                                                  const PqScanOutput& out,
                                                  uint64_t maxT) {
   KemShared ss = kem_decaps(keys.viewSk, out.kemCt);
+  Tools::SecretLock sharedSecretLock(ss.data(), ss.size());
   for (uint64_t t = 0; t < maxT; ++t) {
-    if (auto owned = tryOwnedWithT(ss, keys, inputsHash, out, t)) {
+    if (auto owned = scanPqOutputWithSharedSecret(ss, keys.spendPub, inputsHash, out, t)) {
       return owned;
     }
   }
@@ -133,6 +145,7 @@ std::optional<PqAggregateOwned> scanPqOutputAggregate(
   // So: decapsulate once, derive the AEAD key at T=0, decrypt once, then test
   // spendCommit against each deposit spend key to find the matching deposit.
   KemShared ss = kem_decaps(viewSk, out.kemCt);
+  Tools::SecretLock sharedSecretLock(ss.data(), ss.size());
 
   const uint64_t T = 0;
   Hash256 oc = outContext(inputsHash, out.kemCt, out.outputIndex, T);

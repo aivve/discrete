@@ -1,6 +1,6 @@
-// Copyright (c) 2026, The Karbo developers
+// Copyright (c) 2026, The Discrete developers
 //
-// This file is part of Karbo.
+// This file is part of Discrete.
 //
 // Tests for the high-level TX_PQ builder (src/Wallet/PqTransactionBuilder).
 // A transaction built here must satisfy the SAME consensus checks the node runs
@@ -195,6 +195,36 @@ TEST(PqTxBuilder, RecipientCanScanTheOutput) {
     EXPECT_FALSE(CryptoPQ::scanPqOutput(pqScanKeys(sender), ih, so).has_value());
 }
 
+TEST(PqTxBuilder, ProofBuildOwnsOneMatchingRhoPerOutput) {
+    PqWalletKeys sender = derivePqWalletKeys(spendSecret(7, 3));
+    PqWalletKeys r1 = derivePqWalletKeys(spendSecret(9, 1));
+    PqWalletKeys r2 = derivePqWalletKeys(spendSecret(5, 4));
+    PqResolvedInput resolved;
+    PqSpendInput in = fund(sender, 1000000, 0x51, 0, resolved);
+    std::vector<PqSendOutput> outputs = {
+        {r1.viewPub, r1.spendPub, 400000},
+        {r2.viewPub, r2.spendPub, 500000}};
+
+    PqTransactionBuildResult built = buildPqTransactionWithProof(
+        {in}, outputs, sender.spendPub, sender.spendSk);
+    ASSERT_EQ(built.outputRhos.size(), built.tx.outputs.size());
+    ASSERT_EQ(built.outputRhos.size(), 2u);
+    PqPaymentProofTransaction proofTx = makePqPaymentProofTransaction(built.tx);
+    CryptoPQ::Hash256 genesis{};
+    genesis[0] = 0x99;
+    for (std::size_t i = 0; i < outputs.size(); ++i) {
+        ResolvedRecipient recipient{
+            outputs[i].recipientViewPub,
+            outputs[i].recipientSpendPub,
+            outputs[i].subaddrIndexT};
+        PqPaymentProof proof = makePqPaymentProof(
+            genesis, proofTx.txid, recipient,
+            {{static_cast<uint32_t>(i), built.outputRhos[i]}});
+        EXPECT_EQ(verifyPqPaymentProof(proof, genesis, proofTx, recipient),
+                  outputs[i].amount);
+    }
+}
+
 TEST(PqTxBuilder, TamperedSignatureRejected) {
     PqWalletKeys sender = derivePqWalletKeys(spendSecret(7, 3));
     PqWalletKeys recip  = derivePqWalletKeys(spendSecret(9, 1));
@@ -262,9 +292,11 @@ TEST(PqFreeReg, BuildsValidRegistration) {
     // and walletd call). Use a lenient test target so grinding stays instant —
     // the production parameters::FREE_REG_POW_TARGET is deliberately strong.
     constexpr uint64_t kTestFreeRegPowTarget = UINT64_C(0x0FFFFFFFFFFFFFFF);
-    uint64_t nonce = CryptoNote::grindFreeRegPow(me.viewPub, ref, kTestFreeRegPowTarget);
+    uint64_t nonce = CryptoNote::grindFreeRegPow(me.viewPub, me.spendPub, ref,
+                                                 kTestFreeRegPowTarget);
     // The helper must return a nonce that actually satisfies the predicate.
-    EXPECT_TRUE(CryptoNote::checkFreeRegPow(me.viewPub, ref, nonce, kTestFreeRegPowTarget));
+    EXPECT_TRUE(CryptoNote::checkFreeRegPow(me.viewPub, me.spendPub, ref, nonce,
+                                            kTestFreeRegPowTarget));
 
     Transaction tx = buildFreeRegTransaction(me.viewPub, me.spendPub, ref, nonce);
     EXPECT_EQ(tx.version, TRANSACTION_VERSION_1);

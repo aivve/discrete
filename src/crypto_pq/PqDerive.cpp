@@ -1,19 +1,19 @@
-// Copyright (c) 2026, The Karbo developers
+// Copyright (c) 2026, The Discrete developers
 //
-// This file is part of Karbo.
+// This file is part of Discrete.
 //
-// Karbo is free software: you can redistribute it and/or modify
+// Discrete is free software: you can redistribute it and/or modify
 // it under the terms of the GNU Lesser General Public License as published by
 // the Free Software Foundation, either version 3 of the License, or
 // (at your option) any later version.
 //
-// Karbo is distributed in the hope that it will be useful,
+// Discrete is distributed in the hope that it will be useful,
 // but WITHOUT ANY WARRANTY; without even the implied warranty of
 // MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
 // GNU Lesser General Public License for more details.
 //
 // You should have received a copy of the GNU Lesser General Public License
-// along with Karbo.  If not, see <http://www.gnu.org/licenses/>.
+// along with Discrete.  If not, see <http://www.gnu.org/licenses/>.
 
 #include "PqDerive.h"
 
@@ -104,12 +104,14 @@ Hash256 nullifier(const DsaPublicKey& spendPub, const Rho& rho,
   return sha3_256(buf.data(), buf.size());
 }
 
-Rho coinbaseRho(const DsaPublicKey& spendPub, uint32_t height) noexcept {
+Rho coinbaseRho(const DsaPublicKey& spendPub, uint32_t height,
+                uint32_t outputIndex) noexcept {
   std::vector<uint8_t> buf;
-  buf.reserve(sizeof(kDomainCoinbaseRho) + spendPub.size() + 4);
+  buf.reserve(sizeof(kDomainCoinbaseRho) + spendPub.size() + 4 + 4);
   appendDomain(buf, kDomainCoinbaseRho);
   appendBytes(buf, spendPub.data(), spendPub.size());
   appendLe32(buf, height);
+  appendLe32(buf, outputIndex);
   return sha3_256(buf.data(), buf.size());
 }
 

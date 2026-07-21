@@ -1,27 +1,30 @@
-// Copyright (c) 2026, The Karbo developers
+// Copyright (c) 2026, The Discrete developers
 //
-// This file is part of Karbo.
+// This file is part of Discrete.
 //
-// Karbo is free software: you can redistribute it and/or modify
+// Discrete is free software: you can redistribute it and/or modify
 // it under the terms of the GNU Lesser General Public License as published by
 // the Free Software Foundation, either version 3 of the License, or
 // (at your option) any later version.
 //
-// Karbo is distributed in the hope that it will be useful,
+// Discrete is distributed in the hope that it will be useful,
 // but WITHOUT ANY WARRANTY; without even the implied warranty of
 // MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
 // GNU Lesser General Public License for more details.
 //
 // You should have received a copy of the GNU Lesser General Public License
-// along with Karbo.  If not, see <http://www.gnu.org/licenses/>.
+// along with Discrete.  If not, see <http://www.gnu.org/licenses/>.
 
 #include "PqOutputBuilder.h"
 
 #include <array>
 #include <cstring>
+#include <stdexcept>
 
 #include "PqAead.h"
 #include "PqRandom.h"
+#include "PqScan.h"
+#include "Common/SecureMemory.h"
 
 namespace CryptoPQ {
 
@@ -82,11 +85,29 @@ PqBuiltOutput buildPqOutput(const KemPublicKey& recipientViewPub,
                             uint32_t outputIndex,
                             uint64_t amount,
                             uint64_t subaddrIndexT) {
-  std::pair<KemCiphertext, KemShared> enc = kem_encaps(recipientViewPub);
-  Rho rho;
+  auto encapsulation = kem_encaps(recipientViewPub);
+  Tools::SecretLock sharedLock(encapsulation.second.data(), encapsulation.second.size());
+
+  Rho rho{};
   secure_random_bytes(rho.data(), rho.size());
-  return buildPqOutput(enc.first, enc.second, recipientSpendPub,
-                       inputsHash, outputIndex, amount, rho, subaddrIndexT);
+  PqBuiltOutput output = buildPqOutput(
+      encapsulation.first, encapsulation.second, recipientSpendPub,
+      inputsHash, outputIndex, amount, rho, subaddrIndexT);
+
+  // Sender self-check is exactly the receiver scan predicate after shared-secret
+  // recovery: out_context/T, amount-bound AEAD, rho, and spend commitment.
+  PqScanOutput scan;
+  scan.outputIndex = outputIndex;
+  scan.amount = amount;
+  scan.kemCt = output.kemCt;
+  scan.encPayload = output.encPayload;
+  scan.spendCommit = output.spendCommit;
+  if (!scanPqOutputWithSharedSecret(
+          encapsulation.second, recipientSpendPub, inputsHash, scan,
+          subaddrIndexT)) {
+    throw std::runtime_error("buildPqOutput: sender self-check failed");
+  }
+  return output;
 }
 
 }  // namespace CryptoPQ

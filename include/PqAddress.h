@@ -1,23 +1,24 @@
-// Copyright (c) 2026, The Karbo developers
+// Copyright (c) 2026, The Discrete developers
 //
-// This file is part of Karbo.
+// This file is part of Discrete.
 //
-// Karbo is free software: you can redistribute it and/or modify
+// Discrete is free software: you can redistribute it and/or modify
 // it under the terms of the GNU Lesser General Public License as published by
 // the Free Software Foundation, either version 3 of the License, or
 // (at your option) any later version.
 //
-// Karbo is distributed in the hope that it will be useful,
+// Discrete is distributed in the hope that it will be useful,
 // but WITHOUT ANY WARRANTY; without even the implied warranty of
 // MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
 // GNU Lesser General Public License for more details.
 //
 // You should have received a copy of the GNU Lesser General Public License
-// along with Karbo.  If not, see <http://www.gnu.org/licenses/>.
+// along with Discrete.  If not, see <http://www.gnu.org/licenses/>.
 
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
@@ -25,14 +26,16 @@
 #include "crypto_pq/PqDsa.h"
 
 // PQ address (spec §3, amended). CEMENTED v2 surface — the layout and checksum
-// never change. The string encoding is bech32m (BIP-350): it is the sole,
-// canonical encoding. Its human-readable part also identifies the network
+// never change. The string encoding uses the Bech32m checksum and alphabet but
+// deliberately exceeds BIP-173's 90-character profile because PQ public keys
+// make the payload ~3.1 KiB. It is therefore an extended Bech32m-derived
+// transport, not a BIP-350 Bitcoin address. Its human-readable part identifies the network
 // (mainnet "disc", testnet "tdisc"), so addresses are self-describing.
 //
 // The address carries TWO public keys:
 //   * viewPub  (ML-KEM-768, 1184 B) — stealth delivery / scanning.
 //   * spendPub (ML-DSA-65,  1952 B) — spending authority. Added by the
-//     ownership-model fix (docs/PQ-OWNERSHIP-FIX.md): only the holder of the
+//     ownership-model fix (https://docs.discrete.cash/#/reference/pq-ownership-model): only the holder of the
 //     matching spend secret can spend, so the sender cannot claw payments back.
 //
 // Wire layout fed to the encoder:
@@ -68,7 +71,7 @@ inline const char* pqBech32Hrp(bool testnet) {
   return testnet ? kPqBech32HrpTestnet : kPqBech32HrpMainnet;
 }
 
-// Encode to a bech32m string under the given HRP. The stored checksum is ignored
+// Encode to an extended Bech32m-derived string under the given HRP. The stored checksum is ignored
 // and recomputed so callers can't accidentally emit a stale checksum.
 std::string encodePqAddress(const PqAddress& addr,
                             const std::string& hrp = kPqBech32HrpMainnet);
@@ -89,5 +92,21 @@ bool decodePqAddress(const std::string& str, PqAddress& out);
 // its bech32m checksum is valid — this is what stops a mainnet wallet from
 // paying a testnet "tdisc1…" address (and vice versa).
 bool decodePqAddress(const std::string& str, bool testnet, PqAddress& out);
+
+// 20-bit account fingerprint 'A' — the reorg failsafe embedded in a human-readable
+// account number (H-I-A-C, see AccountNumber.h). It binds the short (H,I) pointer
+// to the actual public keys: a resolver recomputes it from the on-chain keys and
+// refuses the number on mismatch. Definition (cross-language, keep byte-exact):
+//
+//   preimage = "DISCRETE-ACCT-FP-v1" || net_byte || spendPub || viewPub
+//   net_byte = 0x00 mainnet, 0x01 testnet
+//   digest   = SHA3-256(preimage)                       (FIPS 202)
+//   fp20     = (digest[0] << 12) | (digest[1] << 4) | (digest[2] >> 4)   (top 20 bits)
+//
+// Keys are passed as raw bytes so the many call-sites (typed arrays, tx_extra
+// arrays, hex-decoded buffers) can all reach it without type juggling.
+uint32_t pqAccountFingerprint(bool testnet,
+                              const uint8_t* spendPub, std::size_t spendLen,
+                              const uint8_t* viewPub, std::size_t viewLen);
 
 }  // namespace CryptoNote

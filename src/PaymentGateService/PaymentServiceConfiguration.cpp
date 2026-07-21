@@ -66,8 +66,8 @@ void Configuration::initOptions(po::options_description& desc) {
       ("bind-address", po::value<std::string>()->default_value("127.0.0.1"), "payment service bind address")
       ("bind-port", po::value<uint16_t>()->default_value((uint16_t) CryptoNote::GATE_RPC_DEFAULT_PORT), "payment service bind port")
       ("bind-port-ssl", po::value<uint16_t>()->default_value((uint16_t) CryptoNote::GATE_RPC_DEFAULT_SSL_PORT), "payment service bind port ssl")
-      ("rpc-user", po::value<std::string>(), "Username to use with the RPC server. If empty, no server authorization will be done")
-      ("rpc-password", po::value<std::string>(), "Password to use with the RPC server. If empty, no server authorization will be done")
+      ("rpc-user", po::value<std::string>(), "Optional Basic Auth username for the wallet RPC server; authentication is disabled when both RPC credentials are empty")
+      ("rpc-password", po::value<std::string>(), "Optional Basic Auth password for the wallet RPC server; authentication is disabled when both RPC credentials are empty")
       ("rpc-ssl-enable", po::bool_switch(), "Enable SSL for RPC service")
       ("rpc-chain-file", po::value<std::string>()->default_value(std::string(CryptoNote::RPC_DEFAULT_CHAIN_FILE)), "SSL chain file")
       ("rpc-key-file", po::value<std::string>()->default_value(std::string(CryptoNote::RPC_DEFAULT_KEY_FILE)), "SSL key file")
@@ -90,7 +90,7 @@ void Configuration::initOptions(po::options_description& desc) {
       ("log-level", po::value<size_t>(), "log level")
       ("scan-height", po::value<uint32_t>(), "The height to begin scanning a wallet from")
       ("aggregated-multikey", "deposit-wallet scheme = Spec 1 (custodial web-wallet): one shared ML-KEM view key plus a separate ML-DSA spend key per deposit, giving per-deposit spend isolation. DEFAULT. Valid only with --generate-container; immutable after creation. Mutually exclusive with --single-key-index.")
-      ("single-key-index", "deposit-wallet scheme = Spec 2 / H-I-T-C (exchange): one view + one spend key; deposits are distinguished by an integer subaddress index (no per-deposit key, no per-deposit registration). NO per-deposit spend isolation — a spend-key compromise exposes every deposit. Valid only with --generate-container; immutable after creation. Mutually exclusive with --aggregated-multikey.")
+      ("single-key-index", "deposit-wallet scheme = Spec 2 / H-I-A-T-C (exchange): one view + one spend key; deposits are distinguished by an integer subaddress index (no per-deposit key, no per-deposit registration). NO per-deposit spend isolation — a spend-key compromise exposes every deposit. Valid only with --generate-container; immutable after creation. Mutually exclusive with --aggregated-multikey.")
       ("address", "print wallet addresses and exit");
 }
 

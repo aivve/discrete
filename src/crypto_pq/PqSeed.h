@@ -1,19 +1,19 @@
-// Copyright (c) 2026, The Karbo developers
+// Copyright (c) 2026, The Discrete developers
 //
-// This file is part of Karbo.
+// This file is part of Discrete.
 //
-// Karbo is free software: you can redistribute it and/or modify
+// Discrete is free software: you can redistribute it and/or modify
 // it under the terms of the GNU Lesser General Public License as published by
 // the Free Software Foundation, either version 3 of the License, or
 // (at your option) any later version.
 //
-// Karbo is distributed in the hope that it will be useful,
+// Discrete is distributed in the hope that it will be useful,
 // but WITHOUT ANY WARRANTY; without even the implied warranty of
 // MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
 // GNU Lesser General Public License for more details.
 //
 // You should have received a copy of the GNU Lesser General Public License
-// along with Karbo.  If not, see <http://www.gnu.org/licenses/>.
+// along with Discrete.  If not, see <http://www.gnu.org/licenses/>.
 
 #pragma once
 
@@ -28,7 +28,8 @@
 // Wallet seed -> key derivation chain for the Discrete PQ transaction family.
 // CEMENTED v2 surface: recovery from a seed must always produce the same keys.
 //
-//   seed_master  (32 bytes, BIP39 or CSPRNG)
+//   seed_master  (32 CSPRNG bytes; reference wallets render it as a
+//                 25-word Electrum-style mnemonic)
 //
 //   view branch (scanning / stealth delivery):
 //     view_seed  = HKDF-SHA3-256(seed_master, salt=0, info="discrete-pq-view-root-v1", L=64)
@@ -44,7 +45,7 @@
 // the spend key and spend the output it sent — every payment was clawable. We
 // fix this by giving each identity a LONG-TERM ML-DSA-65 spend keypair (this
 // "spend branch", formerly reserved). The spend public key lives in the address;
-// only the holder of spend_sk can sign a spend. See docs/PQ-OWNERSHIP-FIX.md.
+// only the holder of spend_sk can sign a spend. See https://docs.discrete.cash/#/reference/pq-ownership-model.
 //
 // L note: ML-DSA.KeyGen takes a 32-byte xi (FIPS 204), so the spend branch uses
 // L=32 directly. The view branch uses L=64 because FIPS 203 ML-KEM.KeyGen

@@ -1,6 +1,6 @@
-// Copyright (c) 2026, The Karbo developers
+// Copyright (c) 2026, The Discrete developers
 //
-// This file is part of Karbo.
+// This file is part of Discrete.
 //
 // End-to-end integration test through the real Core/Blockchain:
 //   * drives a synthetic chain across the v6 (PQ) activation using the V5+
@@ -34,7 +34,6 @@
 #include "Wallet/WalletLedger.h"
 #include "crypto_pq/PqCt.h"
 #include "crypto_pq/PqOutputBuilder.h"
-#include "crypto_pq/PqScan.h"
 #include "crypto_pq/PqSeed.h"
 #include "crypto_pq/PqDerive.h"
 #include "crypto_pq/PqDsa.h"
@@ -65,12 +64,12 @@ template <std::size_t N> std::vector<uint8_t> toVec(const std::array<uint8_t, N>
 }
 
 bool signBlockForTest(CryptoNote::Block& blk, const CryptoNote::AccountBase& miner) {
-  CryptoNote::BinaryArray hb;
-  if (!CryptoNote::get_block_hashing_blob(blk, hb)) {
+  std::array<uint8_t, 64> H{};
+  if (!CryptoNote::get_block_pow_header_hash(blk, H)) {
     return false;
   }
-  Crypto::Hash hh = Crypto::cn_fast_hash(hb.data(), hb.size());
-  CryptoPQ::DsaSignature sig = CryptoPQ::dsa_sign(miner.pqSpendSk(), hh.data, sizeof(hh.data));
+  std::array<uint8_t, 64> m = CryptoNote::discrete_power_sign_message(H);
+  CryptoPQ::DsaSignature sig = CryptoPQ::dsa_sign(miner.pqSpendSk(), m.data(), m.size());
   blk.signature.assign(sig.begin(), sig.end());
   return true;
 }
@@ -105,7 +104,7 @@ bool mineBlock(CryptoNote::Core& core, const CryptoNote::Currency& currency,
 
   CryptoNote::Difficulty diff = core.getNextBlockDifficulty();
   if (diff > 1) {
-    // Discrete PoW commits to SHA3(ML-DSA signature), so the block must be
+    // DiscretePower binds PoW to the ML-DSA signature, so the block must be
     // re-signed after every nonce change. Use the signing fillNonce overload.
     fillNonce(blk, diff, &core.get_blockchain_storage(), miner);
   }
@@ -230,7 +229,7 @@ bool run() {
   std::filesystem::create_directories(dataDir, ec);
 
   System::Dispatcher dispatcher;
-  CryptoNote::Core core(currency, nullptr, logger, dispatcher, 0, false);
+  CryptoNote::Core core(currency, nullptr, logger, dispatcher);
   CryptoNote::CoreConfig coreConfig;
   coreConfig.configFolder = dataDir.string();
   CryptoNote::MinerConfig minerConfig;
@@ -289,8 +288,8 @@ CryptoNote::PqWalletKeys pqKeysFromPattern(uint8_t a, uint8_t b) {
 // Funded happy-path lifecycle through the LIVE Core:
 //   mine PQ coinbase -> mature -> scan with miner PQ keys -> spend via TX_PQ
 //   (accepted by consensus); a second spend of the same output (same nullifier)
-//   is rejected. Discrete has no legacy chain, so the coinbase PqOutput is the
-//   sole funds source (spendable once matured).
+//   is rejected. Discrete has no legacy chain, so the coinbase CoinbaseOutput is
+//   the sole funds source (spendable once matured).
 bool runFunded() {
   using namespace CryptoNote;
   Logging::ConsoleLogger logger(Logging::ERROR);
@@ -309,7 +308,7 @@ bool runFunded() {
   std::filesystem::create_directories(dataDir, ec);
 
   System::Dispatcher dispatcher;
-  Core core(currency, nullptr, logger, dispatcher, 0, false);
+  Core core(currency, nullptr, logger, dispatcher);
   CoreConfig coreConfig; coreConfig.configFolder = dataDir.string();
   MinerConfig minerConfig;
   if (!expect(core.init(coreConfig, minerConfig, false), "funded: core.init")) return false;
@@ -337,39 +336,35 @@ bool runFunded() {
 
   bool ok = true;
 
-  // Pull block-1's coinbase: a single PqOutput addressed to the miner's PQ keys.
+  // Pull block-1's coinbase: a single CoinbaseOutput addressed to the miner's PQ keys.
   Block blk1;
   ok &= expect(core.getBlockByHash(core.getBlockIdByHeight(1), blk1), "funded: load block 1");
   const Transaction& cb = blk1.baseTransaction;
   Crypto::Hash cbHash = getObjectHash(cb);
-  ok &= expect(cb.outputs.size() == 1, "funded: coinbase has one PQ output");
-  ok &= expect(cb.outputs[0].target.type() == typeid(PqOutput), "funded: coinbase output is PqOutput");
+  ok &= expect(cb.outputs.size() == 1, "funded: coinbase has one CoinbaseOutput");
+  ok &= expect(cb.outputs[0].target.type() == typeid(CoinbaseOutput),
+               "funded: coinbase output is CoinbaseOutput");
   if (!ok) { core.deinit(); std::filesystem::remove_all(dataDir, ec); return false; }
 
   uint64_t inAmount = cb.outputs[0].amount;
-  const PqOutput& cbOut = boost::get<PqOutput>(cb.outputs[0].target);
+  const CoinbaseOutput& cbOut = boost::get<CoinbaseOutput>(cb.outputs[0].target);
 
-  // Scan the coinbase with the miner's PQ scan keys (viewSk decapsulates, spendPub
-  // recomputes the ownership commitment). inputsHash is zeros for a coinbase.
-  CryptoPQ::PqScanKeys scan{miner.pqViewSk(), miner.pqSpendPk()};
-  CryptoPQ::Hash256 cbIh = pqTransactionInputsHash(cb);
-  CryptoPQ::PqScanOutput so;
-  so.outputIndex = 0;
-  so.amount = inAmount;
-  std::memcpy(so.kemCt.data(), cbOut.kemCt.data(), so.kemCt.size());
-  so.encPayload = cbOut.encPayload;
-  std::memcpy(so.spendCommit.data(), cbOut.spendCommit.data, 32);
-  auto owned = CryptoPQ::scanPqOutput(scan, cbIh, so);
-  ok &= expect(static_cast<bool>(owned), "funded: miner scans its own coinbase PQ output");
-  ok &= expect(owned && owned->amount == inAmount, "funded: scanned amount matches coinbase reward");
+  // Scan the CoinbaseOutput via coinbaseRho (no KEM): recompute the commitment
+  // and compare. The miner's spendPub + the block height determine ownership.
+  CryptoPQ::DsaPublicKey minerSpendPub1 = miner.pqSpendPk();
+  CryptoPQ::Rho cbRho = CryptoPQ::coinbaseRho(minerSpendPub1, /*height=*/1, /*outputIndex=*/0);
+  CryptoPQ::Hash256 expectedSc = CryptoPQ::spendCommit(minerSpendPub1, cbRho);
+  bool coinbaseOwned = (std::memcmp(expectedSc.data(), cbOut.spendCommit.data, 32) == 0);
+  ok &= expect(coinbaseOwned, "funded: miner scans its own coinbase CoinbaseOutput");
+  ok &= expect(inAmount > 0, "funded: coinbase reward non-zero");
   if (!ok) { core.deinit(); std::filesystem::remove_all(dataDir, ec); return false; }
 
-  // Build the spendable input descriptor from the scanned record.
+  // Build the spendable input descriptor.
   std::vector<PqSpendInput> spendIns(1);
   spendIns[0].prevTxid = cbHash;
   spendIns[0].prevOutIndex = 0;
   spendIns[0].amount = inAmount;
-  spendIns[0].rho = owned->rho;
+  spendIns[0].rho = cbRho;
 
   // Spend the matured coinbase PQ output via TX_PQ through the live consensus
   // dispatch. The spender is the miner (its long-term ML-DSA spend keypair).
@@ -427,7 +422,7 @@ bool runFunded() {
     tamperIns[0].prevTxid = cb2Hash;     // wrong outpoint (different real output)
     tamperIns[0].prevOutIndex = 0;
     tamperIns[0].amount = inAmount;
-    tamperIns[0].rho = owned->rho;       // but reveal block-1's rho
+    tamperIns[0].rho = cbRho;             // but reveal block-1's rho
     PqWalletKeys recip4 = pqKeysFromPattern(6, 6);
     Transaction tamper = buildPqTransaction(
         tamperIns, {PqSendOutput{recip4.viewPub, recip4.spendPub, inAmount - pqFee}},
@@ -448,7 +443,7 @@ bool runFunded() {
     tamperIns[0].prevTxid = cbHash;      // real coinbase tx
     tamperIns[0].prevOutIndex = 1;       // but it has only output 0
     tamperIns[0].amount = inAmount;
-    tamperIns[0].rho = owned->rho;
+    tamperIns[0].rho = cbRho;
     PqWalletKeys recip5 = pqKeysFromPattern(7, 7);
     Transaction tamper = buildPqTransaction(
         tamperIns, {PqSendOutput{recip5.viewPub, recip5.spendPub, inAmount - pqFee}},
@@ -546,7 +541,7 @@ bool runFreeRegCap() {
   std::filesystem::create_directories(dataDir, ec);
 
   System::Dispatcher dispatcher;
-  Core core(currency, nullptr, logger, dispatcher, 0, false);
+  Core core(currency, nullptr, logger, dispatcher);
   CoreConfig coreConfig; coreConfig.configFolder = dataDir.string();
   MinerConfig minerConfig;
   if (!expect(core.init(coreConfig, minerConfig, false), "cap: core.init")) return false;
@@ -646,7 +641,7 @@ bool runEmission() {
   std::filesystem::create_directories(dataDir, ec);
 
   System::Dispatcher dispatcher;
-  Core core(currency, nullptr, logger, dispatcher, 0, false);
+  Core core(currency, nullptr, logger, dispatcher);
   CoreConfig coreConfig; coreConfig.configFolder = dataDir.string();
   MinerConfig minerConfig;
   if (!expect(core.init(coreConfig, minerConfig, false), "emission: core.init")) return false;
@@ -695,29 +690,25 @@ bool runEmission() {
   ok &= expect(core.getBlockByHash(core.getBlockIdByHeight(6), blk6), "emission: load block 6");
   const Transaction& cb6 = blk6.baseTransaction;
   Crypto::Hash cb6Hash = getObjectHash(cb6);
-  ok &= expect(!cb6.outputs.empty() && cb6.outputs[0].target.type() == typeid(PqOutput),
-               "emission: block-6 coinbase has PqOutput");
+  ok &= expect(!cb6.outputs.empty() && cb6.outputs[0].target.type() == typeid(CoinbaseOutput),
+               "emission: block-6 coinbase has CoinbaseOutput");
   if (!ok) { core.deinit(); std::filesystem::remove_all(dataDir, ec); return false; }
 
   uint64_t inAmount = cb6.outputs[0].amount;
-  const PqOutput& cbOut = boost::get<PqOutput>(cb6.outputs[0].target);
+  const CoinbaseOutput& cbOut6 = boost::get<CoinbaseOutput>(cb6.outputs[0].target);
 
-  CryptoPQ::PqScanKeys scan{miner.pqViewSk(), miner.pqSpendPk()};
-  CryptoPQ::Hash256 cbIh = pqTransactionInputsHash(cb6);
-  CryptoPQ::PqScanOutput so;
-  so.outputIndex = 0; so.amount = inAmount;
-  std::memcpy(so.kemCt.data(), cbOut.kemCt.data(), so.kemCt.size());
-  so.encPayload = cbOut.encPayload;
-  std::memcpy(so.spendCommit.data(), cbOut.spendCommit.data, 32);
-  auto owned = CryptoPQ::scanPqOutput(scan, cbIh, so);
-  ok &= expect(static_cast<bool>(owned), "emission: miner scans block-6 coinbase");
+  CryptoPQ::DsaPublicKey minerSpendPub6 = miner.pqSpendPk();
+  CryptoPQ::Rho cbRho6 = CryptoPQ::coinbaseRho(minerSpendPub6, /*height=*/6, /*outputIndex=*/0);
+  CryptoPQ::Hash256 expectedSc6 = CryptoPQ::spendCommit(minerSpendPub6, cbRho6);
+  bool coinbaseOwned6 = (std::memcmp(expectedSc6.data(), cbOut6.spendCommit.data, 32) == 0);
+  ok &= expect(coinbaseOwned6, "emission: miner scans block-6 coinbase");
   if (!ok) { core.deinit(); std::filesystem::remove_all(dataDir, ec); return false; }
 
   std::vector<PqSpendInput> spendIns(1);
   spendIns[0].prevTxid = cb6Hash;
   spendIns[0].prevOutIndex = 0;
   spendIns[0].amount = inAmount;
-  spendIns[0].rho = owned->rho;
+  spendIns[0].rho = cbRho6;
 
   PqWalletKeys recip = pqKeysFromPattern(7, 3);
   const uint64_t pqFee = 50;  // well above the per-4000-bytes floor
@@ -787,7 +778,7 @@ bool runMinerBinding() {
   std::filesystem::create_directories(dataDir, ec);
 
   System::Dispatcher dispatcher;
-  Core core(currency, nullptr, logger, dispatcher, 0, false);
+  Core core(currency, nullptr, logger, dispatcher);
   CoreConfig coreConfig; coreConfig.configFolder = dataDir.string();
   MinerConfig minerConfig;
   if (!expect(core.init(coreConfig, minerConfig, false), "binding: core.init")) return false;
@@ -858,6 +849,108 @@ bool runMinerBinding() {
   return ok;
 }
 
+// Regression for randomized ML-DSA block proofs. Two signatures over the same
+// unsigned candidate must have different block IDs, and admitting one proof must
+// not make a second proof hit the already-exists path. An invalid third witness
+// must still reach signature verification and fail independently.
+bool runBlockWitnessIsolation() {
+  using namespace CryptoNote;
+  Logging::ConsoleLogger logger(Logging::ERROR);
+  const Currency currency = CurrencyBuilder(logger).testnet(true).currency();
+
+  std::filesystem::path dataDir("pq_block_witness_test_data");
+  std::error_code ec;
+  std::filesystem::remove_all(dataDir, ec);
+  std::filesystem::create_directories(dataDir, ec);
+
+  System::Dispatcher dispatcher;
+  Core core(currency, nullptr, logger, dispatcher);
+  CoreConfig coreConfig; coreConfig.configFolder = dataDir.string();
+  MinerConfig minerConfig;
+  if (!expect(core.init(coreConfig, minerConfig, false), "witness: core.init")) return false;
+
+  test_generator gen(currency);
+  gen.setBlockchain(&core.get_blockchain_storage());
+  AccountBase miner; miner.generate();
+
+  Crypto::Hash genesisHash = core.getBlockIdByHeight(0);
+  Block genesis;
+  if (!expect(core.getBlockByHash(genesisHash, genesis), "witness: load genesis")) {
+    core.deinit(); return false;
+  }
+  std::vector<size_t> emptySizes;
+  gen.addBlock(genesis, 0, 0, emptySizes, 0);
+
+  const uint32_t height = core.getCurrentBlockchainHeight();
+  const Crypto::Hash tail = core.get_tail_id();
+  uint64_t generated = 0;
+  if (!expect(core.getAlreadyGeneratedCoins(tail, generated), "witness: generated coins")) {
+    core.deinit(); return false;
+  }
+  std::vector<size_t> sizes;
+  if (!expect(core.getBackwardBlocksSizes(height - 1, sizes, currency.rewardBlocksWindow()),
+              "witness: block sizes")) {
+    core.deinit(); return false;
+  }
+
+  gen.defaultMajorVersion = core.getBlockMajorVersionForHeight(height);
+  Block first;
+  std::list<Transaction> txs;
+  const uint64_t timestamp = static_cast<uint64_t>(std::time(nullptr));
+  if (!expect(gen.constructBlock(first, height, tail, miner, timestamp, generated, sizes, txs),
+              "witness: construct candidate")) {
+    core.deinit(); return false;
+  }
+  if (!expect(signBlockForTest(first, miner), "witness: sign first proof")) {
+    core.deinit(); return false;
+  }
+
+  Block second = first;
+  for (unsigned attempt = 0; attempt < 4 && second.signature == first.signature; ++attempt) {
+    if (!expect(signBlockForTest(second, miner), "witness: sign alternate proof")) {
+      core.deinit(); return false;
+    }
+  }
+
+  bool ok = true;
+  ok &= expect(first.signature != second.signature,
+               "witness: randomized signatures over one candidate are distinct");
+  BinaryArray firstBlob;
+  BinaryArray secondBlob;
+  ok &= expect(get_block_hashing_blob(first, firstBlob) &&
+               get_block_hashing_blob(second, secondBlob) && firstBlob == secondBlob,
+               "witness: alternate proofs share the unsigned candidate blob");
+
+  const Crypto::Hash firstId = get_block_hash(first);
+  const Crypto::Hash secondId = get_block_hash(second);
+  ok &= expect(firstId != secondId,
+               "witness: alternate valid signatures have distinct block IDs");
+
+  block_verification_context firstBvc{};
+  core.handle_incoming_block(first, firstBvc, false, false);
+  ok &= expect(firstBvc.m_added_to_main_chain && !firstBvc.m_verification_failed,
+               "witness: first proof accepted on the main chain");
+
+  block_verification_context secondBvc{};
+  core.handle_incoming_block(second, secondBvc, false, false);
+  ok &= expect(!secondBvc.m_already_exists && !secondBvc.m_verification_failed,
+               "witness: second valid proof independently admitted as an alternative block");
+
+  Block invalid = first;
+  invalid.signature[0] ^= 0x01;
+  const Crypto::Hash invalidId = get_block_hash(invalid);
+  ok &= expect(invalidId != firstId && invalidId != secondId,
+               "witness: invalid signature variant also has its own ID");
+  block_verification_context invalidBvc{};
+  core.handle_incoming_block(invalid, invalidBvc, false, false);
+  ok &= expect(!invalidBvc.m_already_exists && invalidBvc.m_verification_failed,
+               "witness: known candidate content cannot bypass validation for a new witness");
+
+  core.deinit();
+  std::filesystem::remove_all(dataDir, ec);
+  return ok;
+}
+
 }  // namespace
 
 // Shielded-supply accounting through the LIVE Core block-connect path:
@@ -881,7 +974,7 @@ bool runShieldedSupply() {
   std::filesystem::create_directories(dataDir, ec);
 
   System::Dispatcher dispatcher;
-  Core core(currency, nullptr, logger, dispatcher, 0, false);
+  Core core(currency, nullptr, logger, dispatcher);
   CoreConfig coreConfig; coreConfig.configFolder = dataDir.string();
   MinerConfig minerConfig;
   if (!expect(core.init(coreConfig, minerConfig, false), "shielded: core.init")) return false;
@@ -909,22 +1002,21 @@ bool runShieldedSupply() {
   Blockchain& bc = core.get_blockchain_storage();
   ok &= expect(bc.getShieldedSupply() == 0, "shielded: pool starts empty");
 
-  // Matured block-1 coinbase, scanned with the miner's PQ keys.
+  // Matured block-1 coinbase: a single lean CoinbaseOutput addressed to the
+  // miner. Recover its rho via coinbaseRho (no KEM) and confirm ownership by
+  // recomputing the spend commitment — same path as the plain funded test.
   Block blk1;
   ok &= expect(core.getBlockByHash(core.getBlockIdByHeight(1), blk1), "shielded: load block 1");
   const Transaction& cb = blk1.baseTransaction;
   Crypto::Hash cbHash = getObjectHash(cb);
-  if (!ok || cb.outputs[0].target.type() != typeid(PqOutput)) { core.deinit(); std::filesystem::remove_all(dataDir, ec); return false; }
+  if (!ok || cb.outputs[0].target.type() != typeid(CoinbaseOutput)) { core.deinit(); std::filesystem::remove_all(dataDir, ec); return false; }
   uint64_t inAmount = cb.outputs[0].amount;
-  const PqOutput& cbOut = boost::get<PqOutput>(cb.outputs[0].target);
-  CryptoPQ::PqScanKeys scan{miner.pqViewSk(), miner.pqSpendPk()};
-  CryptoPQ::PqScanOutput so;
-  so.outputIndex = 0; so.amount = inAmount;
-  std::memcpy(so.kemCt.data(), cbOut.kemCt.data(), so.kemCt.size());
-  so.encPayload = cbOut.encPayload;
-  std::memcpy(so.spendCommit.data(), cbOut.spendCommit.data, 32);
-  auto owned = CryptoPQ::scanPqOutput(scan, pqTransactionInputsHash(cb), so);
-  if (!expect(static_cast<bool>(owned), "shielded: miner scans coinbase")) { core.deinit(); std::filesystem::remove_all(dataDir, ec); return false; }
+  const CoinbaseOutput& cbOut = boost::get<CoinbaseOutput>(cb.outputs[0].target);
+  CryptoPQ::DsaPublicKey minerSpendPub = miner.pqSpendPk();
+  CryptoPQ::Rho cbRho = CryptoPQ::coinbaseRho(minerSpendPub, /*height=*/1, /*outputIndex=*/0);
+  CryptoPQ::Hash256 expectedSc = CryptoPQ::spendCommit(minerSpendPub, cbRho);
+  bool coinbaseOwned = (std::memcmp(expectedSc.data(), cbOut.spendCommit.data, 32) == 0);
+  if (!expect(coinbaseOwned && inAmount > 0, "shielded: miner scans coinbase")) { core.deinit(); std::filesystem::remove_all(dataDir, ec); return false; }
 
   // SHIELD: coinbase (plain) -> hidden 1000 au to `recip` + plain change to
   // `change`, fee 100. Pool delta = +1000 (the value entering the hidden tier).
@@ -939,7 +1031,7 @@ bool runShieldedSupply() {
   shieldIns[0].prevTxid = cbHash;
   shieldIns[0].prevOutIndex = 0;
   shieldIns[0].amount = inAmount;
-  shieldIns[0].rho = owned->rho;  // plain input (hidden defaults to false)
+  shieldIns[0].rho = cbRho;  // plain input (hidden defaults to false)
 
   PqHiddenSendOutput hOut{recip.viewPub, recip.spendPub, kDenom1000, 0, 0};
   PqSendOutput plainChange{change.viewPub, change.spendPub, inAmount - shieldAmt - shieldFee};
@@ -1091,6 +1183,10 @@ int main() {
   }
   if (!runShieldedSupply()) {
     std::cerr << "[FAIL] PQ shielded-supply accounting test" << std::endl;
+    return 1;
+  }
+  if (!runBlockWitnessIsolation()) {
+    std::cerr << "[FAIL] PQ block-witness isolation test" << std::endl;
     return 1;
   }
   std::cout << "[PASS] PQ chain integration test" << std::endl;

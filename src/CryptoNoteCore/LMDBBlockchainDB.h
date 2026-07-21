@@ -61,6 +61,12 @@ struct DbBlockMeta {
 #pragma pack(pop)
 static_assert(sizeof(DbBlockMeta) == 108, "DbBlockMeta must be 108 bytes");
 
+struct DbWalletSyncBlock {
+  DbBlockMeta meta{};
+  std::vector<uint8_t> blockData;
+  std::vector<std::vector<uint8_t>> transactionEntries;
+};
+
 // ─── Exception thrown when LMDB map is full ────────────────────────────────
 class LMDBMapFullException : public std::runtime_error {
 public:
@@ -92,6 +98,12 @@ public:
   // Chain height  (= number of blocks stored = last_height + 1)
   uint32_t getChainHeight() const;
 
+  // Reads a contiguous wallet synchronization snapshot using one LMDB read
+  // transaction. `endHeight` is exclusive and is clamped to the snapshot tip.
+  bool getWalletSyncRange(uint32_t startHeight, uint32_t endHeight,
+                          uint32_t& chainHeight,
+                          std::vector<DbWalletSyncBlock>& blocks) const;
+
   // ── block_meta ────────────────────────────────────────────────────────────
   bool putBlockMeta(uint32_t height, const DbBlockMeta& meta);
   bool getBlockMeta(uint32_t height, DbBlockMeta& meta) const;
@@ -121,11 +133,6 @@ public:
   bool getHashHeight(const Crypto::Hash& hash, uint32_t& height) const;
   bool removeHashHeight(const Crypto::Hash& hash);
 
-  // ── hashing_blobs ─────────────────────────────────────────────────────────
-  bool putHashingBlob(uint32_t height, const uint8_t* data, size_t size);
-  bool getHashingBlob(uint32_t height, std::vector<uint8_t>& out) const;
-  bool removeHashingBlob(uint32_t height);
-
   // ── spent_keys ────────────────────────────────────────────────────────────
   bool putSpentKey(const Crypto::KeyImage& ki, uint32_t blockHeight);
   bool hasSpentKey(const Crypto::KeyImage& ki) const;
@@ -152,7 +159,7 @@ public:
   // PQ account-number registry (first-registration-wins). Key:
   // SHA3-256(viewPub) (32B — the full 1184B viewPub stays in the registration
   // tx, read on demand). Value: BE32(height) || BE32(txIndex). The (height,
-  // txIndex) pair renders to the human account number (H-I-C).
+  // txIndex) pair renders to the human account number (H-I-A-C).
   bool putPqAcctReg(const Crypto::Hash& accountId, uint32_t blockHeight,
                     uint32_t txIndex);
   bool hasPqAcctReg(const Crypto::Hash& accountId) const;
@@ -243,7 +250,6 @@ private:
   MDB_dbi m_dbiBlockData;
   MDB_dbi m_dbiTxEntries;
   MDB_dbi m_dbiHashToHeight;
-  MDB_dbi m_dbiHashingBlobs;
   MDB_dbi m_dbiSpentKeys;
   MDB_dbi m_dbiPqAcctReg;
   MDB_dbi m_dbiTxIndices;

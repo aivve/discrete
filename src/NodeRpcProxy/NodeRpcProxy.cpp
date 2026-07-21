@@ -39,6 +39,7 @@
 #include <CryptoNoteCore/CryptoNoteFormatUtils.h>
 #include <CryptoNoteCore/CryptoNoteTools.h>
 #include <Rpc/CoreRpcServerCommandsDefinitions.h>
+#include <Rpc/CoreRpcServerErrorCodes.h>
 #include <Rpc/JsonRpc.h>
 #include <Serialization/SerializationTools.h>
 
@@ -91,6 +92,7 @@ NodeRpcProxy::NodeRpcProxy(const std::string& nodeHost, unsigned short nodePort,
     m_rpcConnectionsCount(0),
     m_whitePeerlistSize(0),
     m_greyPeerlistSize(0),
+    m_finalityForkWarning(false),
     m_node_url((m_daemon_ssl ? "https://" : "http://") + m_nodeHost + ":" + std::to_string(m_nodePort))
 {
   resetInternalState();
@@ -335,6 +337,7 @@ void NodeRpcProxy::updateBlockchainStatus() {
     m_rpcConnectionsCount.store(getInfoResp.rpc_connections_count, std::memory_order_relaxed);
     m_whitePeerlistSize.store(getInfoResp.white_peerlist_size, std::memory_order_relaxed);
     m_greyPeerlistSize.store(getInfoResp.grey_peerlist_size, std::memory_order_relaxed);
+    m_finalityForkWarning.store(getInfoResp.finality_fork_warning, std::memory_order_relaxed);
     m_nodeVersion = getInfoResp.version;
     uint64_t alreadyGenCoins;
     if (Common::Format::parseAmount(boost::lexical_cast<std::string>(getInfoResp.already_generated_coins), alreadyGenCoins)) {
@@ -454,6 +457,10 @@ uint64_t NodeRpcProxy::getTransactionsPoolSize() const {
 
 uint64_t NodeRpcProxy::getAltBlocksCount() const {
   return m_altBlocksCount.load(std::memory_order_relaxed);
+}
+
+bool NodeRpcProxy::getFinalityForkActive() const {
+  return m_finalityForkWarning.load(std::memory_order_relaxed);
 }
 
 uint64_t NodeRpcProxy::getOutConnectionsCount() const {
@@ -760,6 +767,15 @@ std::error_code NodeRpcProxy::doQueryBlocksLite(const std::vector<Crypto::Hash>&
     return ec;
   }
 
+  // The daemon replies HTTP 200 even when the query itself failed (e.g. our sparse
+  // history ends in a genesis it doesn't recognize because this wallet holds a stale
+  // chain). Surface that as an error instead of treating it as an empty, successful
+  // sync, which would leave the synchronizer spinning without progress.
+  if (rsp.status != CORE_RPC_STATUS_OK) {
+    return rsp.status == CORE_RPC_STATUS_BUSY ? make_error_code(error::NODE_BUSY)
+                                              : make_error_code(error::INTERNAL_NODE_ERROR);
+  }
+
   startHeight = static_cast<uint32_t>(rsp.startHeight);
 
   for (auto& item: rsp.items) {
@@ -988,19 +1004,38 @@ std::error_code NodeRpcProxy::jsonCommand(const std::string& comm, const Request
 
 template <typename Request, typename Response>
 std::error_code NodeRpcProxy::jsonRpcCommand(const std::string& method, const Request& req, Response& res) {
-  std::error_code ec;
-  try {
-    EventLock eventLock(*m_httpEvent);
-    JsonRpc::invokeJsonRpcCommand(*m_httpClient, method, req, res);
-    ec = std::error_code();  // Success
+  // These are all idempotent read queries. The HttpClient keeps the socket alive
+  // between calls, so if the daemon was restarted the first request on the now-dead
+  // socket throws and the client disconnects; retrying once reconnects and recovers
+  // instead of surfacing a spurious "Network error" (e.g. an unregistered-account
+  // lookup would wrongly look like a failure rather than reporting "not registered").
+  for (int attempt = 0; ; ++attempt) {
+    try {
+      EventLock eventLock(*m_httpEvent);
+      JsonRpc::invokeJsonRpcCommand(*m_httpClient, method, req, res);
+      return std::error_code();  // Success
+    }
+    catch (const JsonRpc::JsonRpcError& e) {
+      // The daemon answered with an application-level error; retrying will not help.
+      // Map its code to a specific condition so the user gets an actionable message
+      // (e.g. an old daemon that lacks this method) instead of a generic error.
+      switch (e.code) {
+      case JsonRpc::errMethodNotFound:      return make_error_code(error::METHOD_NOT_FOUND);
+      case CORE_RPC_ERROR_CODE_CORE_BUSY:   return make_error_code(error::NODE_BUSY);
+      case CORE_RPC_ERROR_CODE_WRONG_PARAM: return make_error_code(error::REQUEST_ERROR);
+      default:                              return make_error_code(error::INTERNAL_NODE_ERROR);
+      }
+    }
+    catch (const ConnectException&) {
+      return make_error_code(error::CONNECT_ERROR);
+    }
+    catch (const std::exception&) {
+      if (attempt == 0) {
+        continue;  // stale/dropped connection: reconnect and retry once
+      }
+      return make_error_code(error::NETWORK_ERROR);
+    }
   }
-  catch (const ConnectException&) {
-    ec = make_error_code(error::CONNECT_ERROR);
-  }
-  catch (const std::exception&) {
-    ec = make_error_code(error::NETWORK_ERROR);
-  }
-  return ec;
 }
 
 void NodeRpcProxy::getPqAccount(const std::string& viewPubHex, const std::string& spendPubHex, bool& registered,
@@ -1020,12 +1055,18 @@ std::error_code NodeRpcProxy::doGetPqAccount(const std::string& viewPubHex, cons
   COMMAND_RPC_GET_PQ_ACCOUNT::response rsp = AUTO_VAL_INIT(rsp);
   req.view_pub = viewPubHex;
   req.spend_pub = spendPubHex;
-  std::error_code ec = jsonRpcCommand("getpqaccount", req, rsp);
-  if (!ec) {
-    registered = rsp.registered;
-    blockHeight = rsp.block_height;
-    txIndex = rsp.tx_index;
+  std::error_code ec = jsonRpcCommand("getaccountnumber", req, rsp);
+  if (ec) {
+    return ec;
   }
+  // Only trust the result on an explicit OK; otherwise "registered = false" would be
+  // a false negative and the user might needlessly re-register (and pay a second fee).
+  if (rsp.status != CORE_RPC_STATUS_OK) {
+    return make_error_code(error::INTERNAL_NODE_ERROR);
+  }
+  registered = rsp.registered;
+  blockHeight = rsp.block_height;
+  txIndex = rsp.tx_index;
   return ec;
 }
 
@@ -1046,12 +1087,17 @@ std::error_code NodeRpcProxy::doResolvePqAccount(uint32_t blockHeight, uint32_t 
   COMMAND_RPC_RESOLVE_PQ_ACCOUNT::response rsp = AUTO_VAL_INIT(rsp);
   req.block_height = blockHeight;
   req.tx_index = txIndex;
-  std::error_code ec = jsonRpcCommand("resolvepqaccount", req, rsp);
-  if (!ec) {
-    found = rsp.found;
-    viewPubHex = rsp.view_pub;
-    spendPubHex = rsp.spend_pub;
+  std::error_code ec = jsonRpcCommand("resolveaccountnumber", req, rsp);
+  if (ec) {
+    return ec;
   }
+  // Guard against a non-OK body being read as "not found" (see doGetPqAccount).
+  if (rsp.status != CORE_RPC_STATUS_OK) {
+    return make_error_code(error::INTERNAL_NODE_ERROR);
+  }
+  found = rsp.found;
+  viewPubHex = rsp.view_pub;
+  spendPubHex = rsp.spend_pub;
   return ec;
 }
 

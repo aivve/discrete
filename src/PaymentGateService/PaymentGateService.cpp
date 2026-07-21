@@ -199,7 +199,7 @@ void PaymentGateService::runInProcess(Logging::LoggerRef& log) {
   log(Logging::INFO) << "Starting Payment Gate with local node";
 
   CryptoNote::Currency currency = currencyBuilder.currency();
-  CryptoNote::Core core(currency, NULL, logger, *dispatcher, false);
+  CryptoNote::Core core(currency, NULL, logger, *dispatcher);
 
   CryptoNote::CryptoNoteProtocolHandler protocol(currency, *dispatcher, core, NULL, logger);
   CryptoNote::NodeServer p2pNode(*dispatcher, protocol, logger);
@@ -208,7 +208,7 @@ void PaymentGateService::runInProcess(Logging::LoggerRef& log) {
   for (const auto& cp : CryptoNote::CHECKPOINTS) {
     checkpoints.add_checkpoint(cp.height, cp.blockId);
   }
-  checkpoints.load_checkpoints_from_dns();
+  checkpoints.load_checkpoints_from_dns(currency.genesisBlockHash());
   if (!config.gateConfiguration.testnet) {
     core.set_checkpoints(std::move(checkpoints));
   }
@@ -302,6 +302,12 @@ void PaymentGateService::runWalletServiceOr(const CryptoNote::Currency& currency
 }
 
 void PaymentGateService::runWalletService(const CryptoNote::Currency& currency, CryptoNote::INode& node) {
+  const std::string& bind = config.gateConfiguration.m_bind_address;
+  if (bind != "127.0.0.1" && bind != "::1" && bind != "localhost") {
+    Logging::LoggerRef(logger, "PaymentGateService")(Logging::ERROR, Logging::BRIGHT_RED)
+        << "walletd RPC must bind to loopback; use an authenticated TLS tunnel or reverse proxy for remote access";
+    return;
+  }
   PaymentService::WalletConfiguration walletConfiguration{
     config.gateConfiguration.containerFile,
     config.gateConfiguration.containerPassword

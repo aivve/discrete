@@ -21,7 +21,9 @@
 #include <chrono>
 #include <fstream>
 #include <numeric>
+#include <sstream>
 #include <system_error>
+#include <thread>
 #include <tuple>
 
 #include "Common/StringTools.h"
@@ -42,9 +44,11 @@
 #include "Wallet/WalletSerializationV2.h"
 #include "Wallet/WalletUtils.h"
 #include "WalletLegacy/WalletLegacy.h"  // simplewallet engine smoke test
+#include "WalletLegacy/WalletHelper.h"
 #include "PqAddress.h"
 #include "AccountNumber.h"
 #include "CryptoNoteCore/CryptoNoteFormatUtils.h"  // verifyMessagePq
+#include "CryptoNoteCore/TransactionExtra.h"  // createTxExtraWithPaymentId / getPaymentIdFromTxExtra
 #include "CryptoNoteCore/CryptoNoteTools.h"  // getObjectHash
 #include "WalletLegacy/WalletUserTransactionsCache.h"
 #include "WalletLegacy/WalletLegacySerializer.h"
@@ -148,7 +152,8 @@ namespace {
 CryptoNote::Transaction makePqPayTo(const CryptoNote::PqWalletKeys& from,
                                     const CryptoNote::PqWalletKeys& to,
                                     uint64_t inAmount, uint64_t payAmount, uint8_t seed,
-                                    uint64_t subaddrT = 0, uint64_t outUnlockHeight = 0) {
+                                    uint64_t subaddrT = 0, uint64_t outUnlockHeight = 0,
+                                    const std::vector<uint8_t>& extra = {}) {
   std::vector<CryptoPQ::InputRef> refs(1);
   for (auto& b : refs[0].prevTxid) b = seed;
   refs[0].prevOutIndex = 1;
@@ -163,7 +168,8 @@ CryptoNote::Transaction makePqPayTo(const CryptoNote::PqWalletKeys& from,
   CryptoNote::PqSendOutput out{to.viewPub, to.spendPub, payAmount};
   out.subaddrIndexT = subaddrT;       // SingleKeyIndex deposit routing (0 = base address)
   out.unlockHeight = outUnlockHeight;  // per-output spend lock (0 = none); 0 != coinbase maturity
-  return CryptoNote::buildPqTransaction({in}, {out}, from.spendPub, from.spendSk);
+  return CryptoNote::buildPqTransaction({in}, {out}, from.spendPub, from.spendSk,
+                                        /*unlockHeight=*/0, extra);
 }
 // Pump wallet events until `pred` holds or the timeout elapses.
 void pumpUntil(System::Dispatcher& dispatcher, CryptoNote::WalletGreen& wallet,
@@ -295,6 +301,92 @@ TEST(PqWalletIntegration, BalanceSurvivesSaveAndReload) {
     EXPECT_EQ(reloaded.getActualBalance(), 800000u);
     ASSERT_EQ(reloaded.getTransactionCount(), 1u);
     EXPECT_EQ(reloaded.getTransaction(0).hash, txHash);
+    reloaded.shutdown();
+  }
+
+  boost::filesystem::remove(path);
+}
+
+// Classic payment ids are RETAINED alongside H-I-A-T-C for exchange integrations
+// (kept out of the Qt GUI deliberately; simplewallet `transfer -p` and walletd
+// sendTransaction.paymentId are the entry points). This is the PQ round trip: a
+// TX_PQ whose tx_extra carries the classic payment-id nonce must (1) embed it on
+// the wire, (2) surface it in the receiving wallet's history row — WalletLedger
+// captures it at scan time and WalletGreen re-encodes it as the classic extra
+// nonce — and (3) keep it across save/reload (ledger v6+ persists the field).
+TEST(PqWalletIntegration, PaymentIdRoundTrip) {
+  System::Dispatcher dispatcher;
+  Logging::ConsoleLogger logger(Logging::ERROR);
+  CryptoNote::Currency currency = CryptoNote::CurrencyBuilder(logger)
+      .testnet(true)
+      .upgradeHeightV2(1).upgradeHeightV3(1).upgradeHeightV4(1)
+      .upgradeHeightV5(1000000).upgradeHeightV6(1000000)
+      .currency();
+  TestBlockchainGenerator generator(currency);
+  INodeTrivialRefreshStub node(generator);
+
+  const std::string path = "pq_payment_id.wallet";
+  boost::filesystem::remove(path);
+
+  const std::string paymentIdHex =
+      "f00dfaceb00c00010203040506070809f00dfaceb00c00010203040506070809";
+  Crypto::Hash txHash;
+  {
+    CryptoNote::WalletGreen wallet(dispatcher, currency, node, logger);
+    wallet.initialize(path, "pass");
+    wallet.createAddress();
+    Crypto::SecretKey spend = wallet.getAddressSpendKey(0).secretKey;
+    CryptoNote::PqWalletKeys mine = pqKeysFromWalletSeed(spend);
+
+    Crypto::SecretKey otherSecret;
+    for (std::size_t i = 0; i < sizeof(otherSecret.data); ++i)
+      otherSecret.data[i] = static_cast<uint8_t>(i * 7 + 3);
+    CryptoNote::PqWalletKeys them = CryptoNote::derivePqWalletKeys(otherSecret);
+
+    // Sender side: the same helper simplewallet -p / walletd paymentId use.
+    std::vector<uint8_t> extra;
+    ASSERT_TRUE(CryptoNote::createTxExtraWithPaymentId(paymentIdHex, extra));
+
+    CryptoNote::Transaction pqTx =
+        makePqPayTo(them, mine, 1000000, 800000, 0x66, 0, 0, extra);
+
+    // (1) The id is embedded in the signed wire transaction.
+    Crypto::Hash embedded;
+    ASSERT_TRUE(CryptoNote::getPaymentIdFromTxExtra(pqTx.extra, embedded));
+    EXPECT_EQ(Common::podToHex(embedded), paymentIdHex);
+
+    txHash = CryptoNote::getObjectHash(pqTx);
+    generator.setTxFee(txHash, 1000000 - 800000);
+    generator.addTxToBlockchain(pqTx);
+    node.updateObservers();
+
+    pumpUntil(dispatcher, wallet, [&wallet]() { return wallet.getActualBalance() == 800000u; });
+
+    // (2) The receiving wallet's history row carries the id, re-encoded as the
+    // classic extra nonce (what walletd listings/filters parse).
+    ASSERT_EQ(wallet.getTransactionCount(), 1u);
+    CryptoNote::WalletTransaction tx0 = wallet.getTransaction(0);
+    EXPECT_EQ(tx0.hash, txHash);
+    Crypto::Hash received;
+    ASSERT_TRUE(CryptoNote::getPaymentIdFromTxExtra(
+        Common::asBinaryArray(tx0.extra), received));
+    EXPECT_EQ(Common::podToHex(received), paymentIdHex);
+
+    wallet.save();
+    wallet.shutdown();
+  }
+
+  // (3) Persistence: the id survives save/reload straight from the ledger blob.
+  {
+    CryptoNote::WalletGreen reloaded(dispatcher, currency, node, logger);
+    ASSERT_NO_THROW(reloaded.load(path, "pass"));
+    ASSERT_EQ(reloaded.getTransactionCount(), 1u);
+    CryptoNote::WalletTransaction tx0 = reloaded.getTransaction(0);
+    EXPECT_EQ(tx0.hash, txHash);
+    Crypto::Hash persisted;
+    ASSERT_TRUE(CryptoNote::getPaymentIdFromTxExtra(
+        Common::asBinaryArray(tx0.extra), persisted));
+    EXPECT_EQ(Common::podToHex(persisted), paymentIdHex);
     reloaded.shutdown();
   }
 
@@ -487,9 +579,9 @@ TEST(PqWalletIntegration, RestoreFromSeedNeedsDepositCountToRecoverDepositFunds)
   EXPECT_EQ(restoreAndSync("pq_restore_dep.wallet", 1), 800000u);
 }
 
-// SingleKeyIndex (H-I-T-C) differentiator: every deposit shares the ONE spend key and is
+// SingleKeyIndex (H-I-A-T-C) differentiator: every deposit shares the ONE spend key and is
 // distinguished only by the subaddress index T carried in the output. The scanner must
-// attribute each output to the bucket whose T it scans under. (The H-I-T-C address
+// attribute each output to the bucket whose T it scans under. (The H-I-A-T-C address
 // string + registration are a separate concern needing node-side account resolution.)
 TEST(PqWalletIntegration, SingleKeyIndexAttributesDepositsByT) {
   System::Dispatcher dispatcher;
@@ -630,8 +722,21 @@ TEST(PqWalletIntegration, RelayFailureRollsBackReservation) {
   CryptoNote::PqSendResult r =
       wallet.sendPqTransfer({ CryptoNote::PqSendOutput{ them.viewPub, them.spendPub, 300000 } });
   EXPECT_EQ(r.sent, 300000u);
+  const Crypto::Hash successfulTxid = CryptoNote::getObjectHash(r.tx);
 
+  // Payment proofs are wallet-cache metadata: they survive a reload once saved.
+  wallet.save();
   wallet.shutdown();
+  {
+    CryptoNote::WalletGreen reloaded(dispatcher, currency, node, logger);
+    ASSERT_NO_THROW(reloaded.load(path, "pass"));
+    CryptoNote::SentPaymentRecord saved;
+    ASSERT_TRUE(reloaded.copyPaymentProofs(successfulTxid, saved));
+    ASSERT_EQ(saved.recipients.size(), 1u);
+    EXPECT_EQ(saved.recipients[0].amount, 300000u);
+    EXPECT_FALSE(saved.recipients[0].proof.empty());
+    reloaded.shutdown();
+  }
   boost::filesystem::remove(path);
 }
 
@@ -766,10 +871,13 @@ TEST(PqWalletIntegration, LockedOutputNotSpendableUntilUnlockHeight) {
   generator.setTxFee(CryptoNote::getObjectHash(pqTx), 1000000 - 800000);
   generator.addTxToBlockchain(pqTx);
   node.updateObservers();
-  pumpUntil(dispatcher, wallet, [&wallet]() { return wallet.getActualBalance() == 800000u; });
+  pumpUntil(dispatcher, wallet, [&wallet]() { return wallet.getPendingBalance() == 800000u; });
 
-  // Counted in the balance, but locked: a spend can't draw on it yet.
-  EXPECT_EQ(wallet.getActualBalance(), 800000u);
+  // Counted in total ownership, but locked: the public Available/Locked split must
+  // agree with the send path rather than advertising funds it cannot select.
+  EXPECT_EQ(wallet.pqActualBalance(), 800000u);
+  EXPECT_EQ(wallet.getActualBalance(), 0u);
+  EXPECT_EQ(wallet.getPendingBalance(), 800000u);
   EXPECT_THROW(wallet.sendPqTransfer({ CryptoNote::PqSendOutput{ them.viewPub, them.spendPub, 300000 } }),
                std::exception);
 
@@ -779,7 +887,9 @@ TEST(PqWalletIntegration, LockedOutputNotSpendableUntilUnlockHeight) {
   node.updateObservers();
   pumpUntil(dispatcher, wallet, [&wallet, tip]() { return wallet.pqSyncedHeight() >= tip; });
 
-  // Now spendable.
+  // Now spendable and reported as available rather than locked.
+  EXPECT_EQ(wallet.getActualBalance(), 800000u);
+  EXPECT_EQ(wallet.getPendingBalance(), 0u);
   node.setNextTransactionToPool();
   CryptoNote::PqSendResult r =
       wallet.sendPqTransfer({ CryptoNote::PqSendOutput{ them.viewPub, them.spendPub, 300000 } });
@@ -871,8 +981,103 @@ TEST(WalletLegacySmoke, PqIdentityAndSigning) {
   wallet.shutdown();
 }
 
-// Full Index (H-I-T-C) receive + spend addressed by the account-number STRING: register,
-// issue an H-I-T-C deposit, receive to it, read its balance by the H-I-T-C string, and
+// DiscreteWallet uses WalletLegacy rather than WalletGreen. Exercise the exact
+// GUI send/history backend and prove that its original recipient label and
+// payment proof survive a full cache-backed wallet save and reload.
+TEST(WalletLegacySmoke, StoredRecipientAndPaymentProofSurviveCacheReload) {
+  System::Dispatcher dispatcher;
+  (void)dispatcher;  // WalletLegacy manages its own threads
+  Logging::ConsoleLogger logger(Logging::ERROR);
+  CryptoNote::Currency currency = CryptoNote::CurrencyBuilder(logger)
+      .testnet(true)
+      .upgradeHeightV2(1).upgradeHeightV3(1).upgradeHeightV4(1)
+      .upgradeHeightV5(1000000).upgradeHeightV6(1000000)
+      .currency();
+  TestBlockchainGenerator generator(currency);
+  INodeTrivialRefreshStub node(generator);
+
+  CryptoNote::WalletLegacy wallet(currency, node, logger);
+  wallet.initAndGenerate("pass");
+
+  CryptoNote::AccountKeys accountKeys;
+  wallet.getAccountKeys(accountKeys);
+  CryptoNote::PqWalletKeys mine = CryptoNote::derivePqWalletKeys(accountKeys.spendSecretKey);
+
+  Crypto::SecretKey otherSecret;
+  for (std::size_t i = 0; i < sizeof(otherSecret.data); ++i)
+    otherSecret.data[i] = static_cast<uint8_t>(i * 7 + 3);
+  CryptoNote::PqWalletKeys them = CryptoNote::derivePqWalletKeys(otherSecret);
+
+  CryptoNote::Transaction funding = makePqPayTo(them, mine, 1000000, 800000, 0x55);
+  generator.setTxFee(CryptoNote::getObjectHash(funding), 200000);
+  generator.addTxToBlockchain(funding);
+  node.updateObservers();
+
+  const auto syncDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (wallet.actualBalance() != 800000u && std::chrono::steady_clock::now() < syncDeadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  ASSERT_EQ(wallet.actualBalance(), 800000u);
+
+  const std::string recipient = CryptoNote::encodePqAddress(
+      CryptoNote::makePqAddress(currency.publicAddressBase58Prefix(), them.viewPub, them.spendPub),
+      CryptoNote::pqBech32Hrp(currency.isTestnet()));
+  node.setNextTransactionToPool();
+  const CryptoNote::TransactionId transactionId = wallet.sendTransaction(
+      CryptoNote::WalletLegacyTransfer{recipient, 300000}, 0, "", 0, 0);
+  ASSERT_NE(transactionId, CryptoNote::WALLET_LEGACY_INVALID_TRANSACTION_ID);
+
+  CryptoNote::WalletLegacyTransaction transaction;
+  ASSERT_TRUE(wallet.getTransaction(transactionId, transaction));
+  ASSERT_EQ(transaction.transferCount, 1u);
+
+  CryptoNote::SentPaymentRecord stored;
+  ASSERT_TRUE(wallet.copyPaymentProofs(transaction.hash, stored));
+  ASSERT_EQ(stored.recipients.size(), 1u);
+  EXPECT_EQ(stored.recipients[0].address, recipient);
+  EXPECT_EQ(stored.recipients[0].amount, 300000u);
+  ASSERT_FALSE(stored.recipients[0].proof.empty());
+
+  std::stringstream serialized;
+  CryptoNote::WalletHelper::SaveWalletResultObserver saveObserver;
+  {
+    CryptoNote::WalletHelper::IWalletRemoveObserverGuard guard(wallet, saveObserver);
+    std::future<std::error_code> saved = saveObserver.saveResult.get_future();
+    wallet.save(serialized, true, true);
+    ASSERT_FALSE(saved.get());
+  }
+  wallet.shutdown();
+
+  serialized.seekg(0);
+  CryptoNote::WalletLegacy reloaded(currency, node, logger);
+  CryptoNote::WalletHelper::InitWalletResultObserver initObserver;
+  {
+    CryptoNote::WalletHelper::IWalletRemoveObserverGuard guard(reloaded, initObserver);
+    std::future<std::error_code> loaded = initObserver.initResult.get_future();
+    reloaded.initAndLoad(serialized, "pass");
+    ASSERT_FALSE(loaded.get());
+  }
+
+  CryptoNote::SentPaymentRecord restored;
+  ASSERT_TRUE(reloaded.copyPaymentProofs(transaction.hash, restored));
+  ASSERT_EQ(restored.recipients.size(), 1u);
+  EXPECT_EQ(restored.recipients[0].address, recipient);
+  EXPECT_EQ(restored.recipients[0].amount, 300000u);
+  EXPECT_EQ(restored.recipients[0].proof, stored.recipients[0].proof);
+
+  CryptoNote::WalletLegacyTransaction restoredTransaction;
+  ASSERT_TRUE(reloaded.getTransaction(transactionId, restoredTransaction));
+  ASSERT_EQ(restoredTransaction.transferCount, 1u);
+  CryptoNote::WalletLegacyTransfer restoredTransfer;
+  ASSERT_TRUE(reloaded.getTransfer(restoredTransaction.firstTransferId, restoredTransfer));
+  EXPECT_EQ(restoredTransfer.address, recipient);
+  EXPECT_EQ(restoredTransfer.amount, 300000);
+
+  reloaded.shutdown();
+}
+
+// Full Index (H-I-A-T-C) receive + spend addressed by the account-number STRING: register,
+// issue an H-I-A-T-C deposit, receive to it, read its balance by the H-I-A-T-C string, and
 // spend restricted to it by that same string.
 TEST(PqWalletIntegration, IndexHITCReceiveAndSpendByAddressString) {
   System::Dispatcher dispatcher;
@@ -895,12 +1100,12 @@ TEST(PqWalletIntegration, IndexHITCReceiveAndSpendByAddressString) {
   Crypto::SecretKey spend = wallet.getAddressSpendKey(0).secretKey;
   CryptoNote::PqWalletKeys mine = pqKeysFromWalletSeed(spend);
 
-  // Register the base account on-chain so H-I-T-C addresses can be formed.
+  // Register the base account on-chain so H-I-A-T-C addresses can be formed.
   Crypto::Hash refHash = node.getLastLocalBlockHeaderInfo().hash;
   CryptoNote::Transaction regTx = wallet.buildPqFreeRegTransaction(refHash);
   generator.addTxToBlockchain(regTx);
 
-  // Reserve two deposits and address deposit #1 (T=1) by its H-I-T-C string.
+  // Reserve two deposits and address deposit #1 (T=1) by its H-I-A-T-C string.
   ASSERT_EQ(wallet.reservePqDepositIndex(), 0u);
   ASSERT_EQ(wallet.reservePqDepositIndex(), 1u);
   const std::string hitc = wallet.getAddress(2);  // deposit index 1 -> T=1
@@ -920,10 +1125,10 @@ TEST(PqWalletIntegration, IndexHITCReceiveAndSpendByAddressString) {
   node.updateObservers();
   pumpUntil(dispatcher, wallet, [&wallet]() { return wallet.getActualBalance() == 800000u; });
 
-  // Balance read BY THE H-I-T-C STRING resolves to that deposit bucket.
+  // Balance read BY THE H-I-A-T-C STRING resolves to that deposit bucket.
   EXPECT_EQ(wallet.getActualBalance(hitc), 800000u);
 
-  // Spend restricted to that deposit BY THE H-I-T-C STRING (SingleKeyIndex -> one key).
+  // Spend restricted to that deposit BY THE H-I-A-T-C STRING (SingleKeyIndex -> one key).
   node.setNextTransactionToPool();
   CryptoNote::PqSendResult r = wallet.sendPqTransfer(
       { CryptoNote::PqSendOutput{ them.viewPub, them.spendPub, 300000 } },

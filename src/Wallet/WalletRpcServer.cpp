@@ -59,9 +59,9 @@ const command_line::arg_descriptor<std::string> wallet_rpc_server::arg_rpc_bind_
 const command_line::arg_descriptor<bool>    wallet_rpc_server::arg_rpc_bind_ssl_enable =
   { "rpc-bind-ssl-enable", "Enable SSL for RPC service", false, true };
 const command_line::arg_descriptor<std::string> wallet_rpc_server::arg_rpc_user = 
-  { "rpc-user"     , "Username to use with the RPC server. If empty, no server authorization will be done.", "" };
+  { "rpc-user"     , "Optional Basic Auth username for the RPC server. Authentication is disabled when both RPC credentials are empty.", "" };
 const command_line::arg_descriptor<std::string> wallet_rpc_server::arg_rpc_password = 
-  { "rpc-password" , "Password to use with the RPC server. If empty, no server authorization will be done.", "" };
+  { "rpc-password" , "Optional Basic Auth password for the RPC server. Authentication is disabled when both RPC credentials are empty.", "" };
 const command_line::arg_descriptor<std::string> wallet_rpc_server::arg_chain_file =
   { "rpc-chain-file" , "SSL chain file", RPC_DEFAULT_CHAIN_FILE };
 const command_line::arg_descriptor<std::string> wallet_rpc_server::arg_key_file =
@@ -680,7 +680,7 @@ bool wallet_rpc_server::on_validate_address(const wallet_rpc::COMMAND_RPC_VALIDA
   wallet_rpc::COMMAND_RPC_VALIDATE_ADDRESS::response& res)
 {
   // Discrete is PQ-only: a bech32m PQ address (this network's HRP) or an
-  // H-I-C / H-I-T-C account number. The classical base58 ECC form is never valid.
+  // H-I-A-C / H-I-A-T-C account number. The classical base58 ECC form is never valid.
   CryptoNote::PqAddress pq;
   CryptoNote::AccountNumber acct;
   uint32_t subaddrIndex = 0;
@@ -790,8 +790,11 @@ bool wallet_rpc_server::on_register_pq_account(const wallet_rpc::COMMAND_RPC_REG
     }
     if (registered) {
       CryptoNote::AccountNumber acct{blockHeight, txIndex};
+      uint32_t fp = CryptoNote::pqAccountFingerprint(
+          m_currency.isTestnet(), pq.spendPub.data(), pq.spendPub.size(),
+          pq.viewPub.data(), pq.viewPub.size());
       throw JsonRpc::JsonRpcError(WALLET_RPC_ERROR_CODE_GENERIC_TRANSFER_ERROR,
-        "This identity already has account number: " + acct.toString());
+        "This identity already has account number: " + acct.toString(fp));
     }
   }
 

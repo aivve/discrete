@@ -41,6 +41,10 @@
 #include "crypto_pq/PqHash.h"
 #include "crypto_pq/PqSeed.h"
 #include "crypto_pq/PqDsa.h"
+#include "crypto/yespower.h"
+
+#include <array>
+#include <cstring>
 
 using namespace Logging;
 using namespace Crypto;
@@ -132,16 +136,29 @@ bool check_inputs_types_supported(const TransactionPrefix& tx) {
 
 bool check_outs_valid(const TransactionPrefix& tx, std::string* error) {
   for (const TransactionOutput& out : tx.outputs) {
-    if (tx.version >= TRANSACTION_VERSION_1 && out.target.type() == typeid(PqOutput)) {
-      if (tx.txType != TX_PQ) {
-        if (error) *error = "PQ output is not allowed for this tx type";
-        return false;
+    if (tx.version >= TRANSACTION_VERSION_1) {
+      if (out.target.type() == typeid(PqOutput)) {
+        if (tx.txType != TX_PQ) {
+          if (error) *error = "PqOutput is not allowed for this tx type";
+          return false;
+        }
+        if (out.amount == 0) {
+          if (error) *error = "Zero amount output";
+          return false;
+        }
+        continue;
       }
-      if (out.amount == 0) {
-        if (error) *error = "Zero amount output";
-        return false;
+      if (out.target.type() == typeid(CoinbaseOutput)) {
+        if (tx.txType != TX_COINBASE) {
+          if (error) *error = "CoinbaseOutput is not allowed outside coinbase transactions";
+          return false;
+        }
+        if (out.amount == 0) {
+          if (error) *error = "Zero amount coinbase output";
+          return false;
+        }
+        continue;
       }
-      continue;
     }
 
     // v2 hidden-amount output: the on-chain amount MUST be zero (the value
@@ -223,25 +240,187 @@ bool get_block_hashing_blob(const Block& b, BinaryArray& ba) {
   return true;
 }
 
-bool get_signed_block_hashing_blob(const Block& b, BinaryArray& ba) {
-  if (!get_block_hashing_blob(b, ba)) {
+namespace {
+
+void appendBytes(BinaryArray& out, const void* data, size_t size) {
+  const auto* bytes = static_cast<const uint8_t*>(data);
+  out.insert(out.end(), bytes, bytes + size);
+}
+
+Crypto::Hash shake256Hash(const BinaryArray& input) {
+  Crypto::Hash result{};
+  CryptoPQ::shake256(input.data(), input.size(), result.data, sizeof(result.data));
+  return result;
+}
+
+// Witness-commitment block identity (DiscretePower). cB is the unsigned
+// block-hashing blob C_B. The signature is bound through a separable 32-byte
+// witness:
+//   W  = SHAKE256(witness-domain  || signature, 32)
+//   ID = SHAKE256(block-id-domain || LE64(|C_B|) || C_B || W, 32)
+Crypto::Hash discretePowerBlockId(const BinaryArray& cB,
+                                  const std::vector<uint8_t>& signature) {
+  const Crypto::Hash witness = get_block_signature_witness(signature);
+  uint8_t lenLE[8];
+  const uint64_t n = static_cast<uint64_t>(cB.size());
+  for (int i = 0; i < 8; ++i) lenLE[i] = static_cast<uint8_t>((n >> (8 * i)) & 0xFFu);
+  BinaryArray t;
+  t.reserve(sizeof(DISCRETE_POWER_BLOCK_ID_DOMAIN) - 1 + sizeof(lenLE) + cB.size() + sizeof(witness.data));
+  appendBytes(t, DISCRETE_POWER_BLOCK_ID_DOMAIN, sizeof(DISCRETE_POWER_BLOCK_ID_DOMAIN) - 1);
+  appendBytes(t, lenLE, sizeof(lenLE));
+  appendBytes(t, cB.data(), cB.size());
+  appendBytes(t, witness.data, sizeof(witness.data));
+  return shake256Hash(t);
+}
+
+}  // namespace
+
+Crypto::Hash get_block_signature_witness(const std::vector<uint8_t>& signature) {
+  BinaryArray transcript;
+  transcript.reserve(sizeof(DISCRETE_POWER_WITNESS_DOMAIN) - 1 + signature.size());
+  appendBytes(transcript, DISCRETE_POWER_WITNESS_DOMAIN,
+              sizeof(DISCRETE_POWER_WITNESS_DOMAIN) - 1);
+  if (!signature.empty()) {
+    appendBytes(transcript, signature.data(), signature.size());
+  }
+  return shake256Hash(transcript);
+}
+
+namespace {
+
+// DiscretePower compile-time bindings (https://docs.discrete.cash/#/consensus/pow §4).
+static_assert(parameters::DISCRETE_POWER_SIG_LEN == CryptoPQ::kDsaSignatureBytes,
+              "DISCRETE_POWER_SIG_LEN must equal the liboqs ML-DSA-65 signature length");
+static_assert(parameters::DISCRETE_POWER_SIG_LEN == PQ_SIGNATURE_SIZE,
+              "DISCRETE_POWER_SIG_LEN must equal PQ_SIGNATURE_SIZE");
+static_assert(parameters::DISCRETE_POWER_TAPE_LEN == parameters::DISCRETE_POWER_SIG_LEN + 3,
+              "DiscretePower tape is the signature plus the 3-byte 0x80 00 00 delimiter");
+static_assert(parameters::DISCRETE_POWER_TAPE_WORDS * 8 == parameters::DISCRETE_POWER_TAPE_LEN,
+              "DiscretePower tape must be an integral number of 8-byte words");
+
+// H = SHAKE256("DiscretePower/v2/header" || blob, 64).
+std::array<uint8_t, 64> discretePowerHeaderFromBlob(const BinaryArray& blob) {
+  BinaryArray t;
+  t.reserve(sizeof(DISCRETE_POWER_HEADER_DOMAIN) - 1 + blob.size());
+  appendBytes(t, DISCRETE_POWER_HEADER_DOMAIN, sizeof(DISCRETE_POWER_HEADER_DOMAIN) - 1);
+  t.insert(t.end(), blob.begin(), blob.end());
+  std::array<uint8_t, 64> H{};
+  CryptoPQ::shake256(t.data(), t.size(), H.data(), H.size());
+  return H;
+}
+
+// Spec §5/§9 steps 4-6: build the 3312-byte tape from the raw signature bytes,
+// run one yespower-discrete execution, and finalize. Returns false only on a
+// yespower-discrete allocation failure (never on a mere hash mismatch).
+bool discretePowerMemoryAndFinal(const std::array<uint8_t, 64>& H,
+                       const uint8_t* sig /* DISCRETE_POWER_SIG_LEN bytes */,
+                       Crypto::Hash& powHash) {
+  std::array<uint8_t, parameters::DISCRETE_POWER_TAPE_LEN> tape{};
+  std::memcpy(tape.data(), sig, parameters::DISCRETE_POWER_SIG_LEN);
+  tape[parameters::DISCRETE_POWER_SIG_LEN + 0] = 0x80;   // §5.1 fixed delimiter
+  tape[parameters::DISCRETE_POWER_SIG_LEN + 1] = 0x00;
+  tape[parameters::DISCRETE_POWER_SIG_LEN + 2] = 0x00;
+
+  const std::array<uint8_t, 32>& P = discrete_power_memory_personalization();
+  yespower_params_t yp{ parameters::DISCRETE_POWER_N, parameters::DISCRETE_POWER_R, P.data(), P.size() };
+  yespower_binary_t y{};
+  if (yespower_discrete_tls(H.data(), H.size(), &yp, tape.data(), &y) != 0) {
     return false;
   }
-  // Append SHA3-256(ML-DSA-65 block signature) — binds the PoW to the miner's
-  // signed commitment without including 3309 B in every PoW input blob.
-  if (!b.signature.empty()) {
-    Hash sigHash = cn_fast_hash(b.signature.data(), b.signature.size());
-    ba.insert(ba.end(), sigHash.data, sigHash.data + 32);
-  } else {
-    // Signature not yet computed (template construction): use zero hash.
-    ba.insert(ba.end(), 32, 0);
-  }
+
+  BinaryArray t;
+  t.reserve(sizeof(DISCRETE_POWER_FINAL_DOMAIN) - 1 + H.size() + sizeof(y.uc));
+  appendBytes(t, DISCRETE_POWER_FINAL_DOMAIN, sizeof(DISCRETE_POWER_FINAL_DOMAIN) - 1);
+  appendBytes(t, H.data(), H.size());
+  appendBytes(t, y.uc, sizeof(y.uc));
+  powHash = shake256Hash(t);
   return true;
+}
+
+}  // namespace
+
+const std::array<uint8_t, 32>& discrete_power_memory_personalization() {
+  static const std::array<uint8_t, 32> P = [] {
+    std::array<uint8_t, 32> p{};
+    CryptoPQ::shake256(DISCRETE_POWER_MEMORY_DOMAIN,
+                       sizeof(DISCRETE_POWER_MEMORY_DOMAIN) - 1,
+                       p.data(), p.size());
+    return p;
+  }();
+  return P;
+}
+
+std::array<uint8_t, 64> discrete_power_sign_message(const std::array<uint8_t, 64>& H) {
+  BinaryArray t;
+  t.reserve(sizeof(DISCRETE_POWER_SIGN_DOMAIN) - 1 + H.size());
+  appendBytes(t, DISCRETE_POWER_SIGN_DOMAIN, sizeof(DISCRETE_POWER_SIGN_DOMAIN) - 1);
+  appendBytes(t, H.data(), H.size());
+  std::array<uint8_t, 64> m{};
+  CryptoPQ::shake256(t.data(), t.size(), m.data(), m.size());
+  return m;
+}
+
+bool get_block_pow_header_hash(const Block& b, std::array<uint8_t, 64>& H) {
+  BinaryArray blob;
+  if (!get_block_hashing_blob(b, blob)) {
+    return false;
+  }
+  H = discretePowerHeaderFromBlob(blob);
+  return true;
+}
+
+bool discrete_power_prove(const BinaryArray& blob, const CryptoPQ::DsaSecretKey& sk,
+               std::vector<uint8_t>& signature, Crypto::Hash& powHash) {
+  std::array<uint8_t, 64> H = discretePowerHeaderFromBlob(blob);
+  std::array<uint8_t, 64> m = discrete_power_sign_message(H);
+  CryptoPQ::DsaSignature sig = CryptoPQ::dsa_sign(sk, m.data(), m.size());
+  signature.assign(sig.begin(), sig.end());
+  return discretePowerMemoryAndFinal(H, sig.data(), powHash);
+}
+
+bool discrete_power_verify(const BinaryArray& blob, const CryptoPQ::DsaPublicKey& pk,
+                const std::vector<uint8_t>& signature, Crypto::Hash& powHash,
+                DiscretePowerReject* reason) {
+  if (reason) *reason = DiscretePowerReject::None;
+  // §9 step 1: exact signature length, cheaply, before touching anything else.
+  if (signature.size() != parameters::DISCRETE_POWER_SIG_LEN) {
+    if (reason) *reason = DiscretePowerReject::BadLength;
+    return false;
+  }
+  // step 2: recompute H and m from the candidate template.
+  std::array<uint8_t, 64> H = discretePowerHeaderFromBlob(blob);
+  std::array<uint8_t, 64> m = discrete_power_sign_message(H);
+  // step 3: ML-DSA-65 Verify BEFORE any yespower-discrete work — this is the DoS bound.
+  CryptoPQ::DsaSignature sig{};
+  std::copy(signature.begin(), signature.end(), sig.begin());
+  if (!CryptoPQ::dsa_verify(pk, m.data(), m.size(), sig)) {
+    if (reason) *reason = DiscretePowerReject::BadSignature;
+    return false;
+  }
+  // steps 4-6: reconstruct the tape, run one yespower-discrete, and finalize.
+  return discretePowerMemoryAndFinal(H, sig.data(), powHash);
 }
 
 bool get_parent_block_hashing_blob(const Block& b, BinaryArray& blob) {
   auto serializer = makeParentBlockSerializer(b, true, true);
   return toBinaryArray(serializer, blob);
+}
+
+// DiscretePower (https://docs.discrete.cash/#/consensus/pow): PoW hash of an ALREADY-signed
+// block. Recomputes H from the hashing blob and runs the signature-tape
+// yespower-discrete chain over b.signature, then finalizes. It does NOT verify the
+// signature — consensus uses discrete_power_verify (verify-before-yespower); this entry is
+// for self-built blocks (miner/tests/Core) and is a pure function of the block.
+bool get_block_longhash(const Block& b, Crypto::Hash& res) {
+  if (b.signature.size() != parameters::DISCRETE_POWER_SIG_LEN) {
+    return false;
+  }
+  BinaryArray blob;
+  if (!get_block_hashing_blob(b, blob)) {
+    return false;
+  }
+  std::array<uint8_t, 64> H = discretePowerHeaderFromBlob(blob);
+  return discretePowerMemoryAndFinal(H, b.signature.data(), res);
 }
 
 bool get_block_hash(const Block& b, Hash& res) {
@@ -250,10 +429,6 @@ bool get_block_hash(const Block& b, Hash& res) {
     return false;
   }
 
-  // Consensus block IDs intentionally remain the unsigned header/tree hash.
-  // Discrete binds ML-DSA miner signatures into PoW via
-  // get_signed_block_hashing_blob(); changing block IDs to include signatures
-  // would require a hard fork with regenerated genesis/checkpoint hashes.
   // The header of block version 1 differs from headers of blocks starting from v.2
   if (BLOCK_MAJOR_VERSION_2 == b.majorVersion || BLOCK_MAJOR_VERSION_3 == b.majorVersion) {
     BinaryArray parent_blob;
@@ -264,7 +439,17 @@ bool get_block_hash(const Block& b, Hash& res) {
     ba.insert(ba.end(), parent_blob.begin(), parent_blob.end());
   }
 
-  return getObjectHash(ba, res);
+  // Witness-commitment block ID: ba is the unsigned block-hashing blob C_B
+  // (header + transaction-tree commitment). The ID commits to b.signature through
+  // a 32-byte witness (discretePowerBlockId), so distinct valid signatures over
+  // one header yield distinct IDs — eliminating same-ID proof aliasing — and a
+  // checkpoint pin transitively commits to every signature below it. Non-circular:
+  // the signature signs C_B; the ID is computed afterward. The block ID is an
+  // identifier only; consensus admission still verifies new IDs. A cache hit can
+  // safely deduplicate the exact proof-bearing ID because another signature has
+  // a different witness and therefore a different ID (up to SHAKE-256 collision).
+  res = discretePowerBlockId(ba, b.signature);
+  return true;
 }
 
 Hash get_block_hash(const Block& b) {

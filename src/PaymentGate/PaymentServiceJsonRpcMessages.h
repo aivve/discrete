@@ -292,7 +292,7 @@ struct RegisterPqAccountPaid {
 };
 
 // Poll the registration status of this wallet's PQ identity against the node's
-// PQ account registry. `accountNumber` (H-I-C) is set only once `registered`.
+// PQ account registry. `accountNumber` (H-I-A-C) is set only once `registered`.
 struct GetPqAccountStatus {
   struct Request {
     void serialize(CryptoNote::ISerializer& serializer);
@@ -300,7 +300,7 @@ struct GetPqAccountStatus {
 
   struct Response {
     bool registered;
-    std::string accountNumber;  // H-I-C; empty until registered
+    std::string accountNumber;  // H-I-A-C; empty until registered
     uint32_t blockHeight;
     uint32_t txIndex;
 
@@ -309,7 +309,7 @@ struct GetPqAccountStatus {
 };
 
 // The container's deposit-wallet scheme (fixed at creation): "aggregated-multikey"
-// (Spec 1) or "single-key-index" (Spec 2). See docs/WALLETD-PQ.md.
+// (Spec 1) or "single-key-index" (Spec 2). See https://docs.discrete.cash/#/wallets/walletd-rpc.
 struct GetPqDepositScheme {
   struct Request {
     void serialize(CryptoNote::ISerializer& serializer);
@@ -324,8 +324,8 @@ struct GetPqDepositScheme {
 };
 
 // Create a new deposit address (the familiar exchange surface). In
-// aggregated-multikey mode `address` is a base58 PQ address with its own spend
-// key; in single-key-index mode it is the H-I-T-C account number. `index` is the
+// aggregated-multikey mode `address` is a Bech32m PQ address with its own spend
+// key; in single-key-index mode it is the H-I-A-T-C account number. `index` is the
 // deposit index (the subaddress T in single-key-index mode).
 struct CreatePqDepositAddress {
   struct Request {
@@ -512,6 +512,43 @@ struct WalletRpcOrder {
   void serialize(CryptoNote::ISerializer& serializer);
 };
 
+struct PaymentProofRpcEntry {
+  std::string address;
+  uint64_t amount = 0;
+  std::string proof;
+  std::string state;
+  void serialize(CryptoNote::ISerializer& serializer);
+};
+
+struct GetPaymentProofs {
+  struct Request { std::string transactionHash; void serialize(CryptoNote::ISerializer& serializer); };
+  struct Response { std::vector<PaymentProofRpcEntry> entries; void serialize(CryptoNote::ISerializer& serializer); };
+};
+
+struct DeletePaymentProof {
+  struct Request {
+    std::string transactionHash;
+    uint32_t recipientIndex = std::numeric_limits<uint32_t>::max();
+    bool confirm = false;
+    void serialize(CryptoNote::ISerializer& serializer);
+  };
+  struct Response { bool deleted = false; void serialize(CryptoNote::ISerializer& serializer); };
+};
+
+struct ExportPaymentProof {
+  struct Request {
+    std::string transactionHash;
+    uint32_t recipientIndex = std::numeric_limits<uint32_t>::max();
+    void serialize(CryptoNote::ISerializer& serializer);
+  };
+  struct Response { std::string recordHex; void serialize(CryptoNote::ISerializer& serializer); };
+};
+
+struct ImportPaymentProof {
+  struct Request { std::string recordHex; void serialize(CryptoNote::ISerializer& serializer); };
+  struct Response { std::string transactionHash; void serialize(CryptoNote::ISerializer& serializer); };
+};
+
 struct SendTransaction {
   struct Request {
     std::vector<std::string> sourceAddresses;
@@ -527,6 +564,19 @@ struct SendTransaction {
 
   struct Response {
     std::string transactionHash;
+    std::vector<std::string> paymentProofs;
+
+    void serialize(CryptoNote::ISerializer& serializer);
+  };
+};
+
+struct PrepareTransaction {
+  using Request = SendTransaction::Request;
+
+  struct Response {
+    std::string transactionHash;
+    std::string transactionHex;
+    std::vector<std::string> paymentProofs;
 
     void serialize(CryptoNote::ISerializer& serializer);
   };

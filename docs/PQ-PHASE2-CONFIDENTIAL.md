@@ -205,10 +205,11 @@ consensus.
 
 - `txType` must be `TX_PQ`. Coinbase and `TX_FREE_REG` stay v1.
 - v1 stays valid forever (deposits and any amount-transparent use keep it).
-- Outputs may MIX plain `PqOutput` (0x10) and hidden `PqHiddenOutput` (0x11);
+- Outputs may MIX plain `PqOutput` (0x10) and hidden `PqHiddenOutput` (0x12);
   at least one hidden output is required (otherwise use v1). This one rule set
   covers shield (plain in → hidden out), hidden transfer, and unshield
-  (hidden in → plain out).
+  (hidden in → plain out). (Wire tag 0x11 is the lean `CoinbaseOutput`; the
+  hidden output was moved to 0x12 when the coinbase type was frozen.)
 - Inputs are unchanged `PqInput`s (explicit outpoint + ML-DSA); they may
   reference plain or hidden outputs.
 - The prefix carries an EXPLICIT `fee` field (varint, after `extra`) — with
@@ -217,14 +218,14 @@ consensus.
   enforced at parse):
   - `pqBalanceProof` — serialized zero-opening proof on the balance residual.
   - `pqMembershipProofs` — one serialized log-N proof per hidden output, in
-    output order (count = number of 0x11 outputs; derived, not transmitted).
+    output order (count = number of 0x12 outputs; derived, not transmitted).
 
-### `PqHiddenOutput` (variant tag 0x11)
+### `PqHiddenOutput` (variant tag 0x12)
 
 ```
 LE64(amount = 0)              ||   // consensus: MUST be 0 on hidden outputs
 LE64(unlockHeight)            ||   // same per-output lock semantics as 0x10
-0x11                          ||
+0x12                          ||
 kemCt (1088)                  ||   // ML-KEM-768, unchanged
 encPayload (57)               ||   // ChaCha20-Poly1305: 41 ct + 16 tag
 spendCommit (32)              ||   // binds ownership AND value commitment
@@ -269,6 +270,12 @@ SHA3-256(
   LE32(extra_len) || extra || LE64(fee)
 )
 ```
+
+> NOTE: the signing-digest `type` byte is an INTERNAL discriminator of this
+> digest domain — `0x10` plain, `0x11` hidden — and is deliberately independent
+> of the on-wire output variant tag (`PqOutput` 0x10, `CoinbaseOutput` 0x11,
+> `PqHiddenOutput` 0x12). The digest only needs plain vs hidden to be distinct;
+> both builder and verifier set it by hand, so it never touches serialization.
 
 The digest binds commitments through their roots (statements). The PROOFS are
 witness data: not signed, but each proof's Fiat–Shamir transcript binds this
@@ -324,7 +331,7 @@ the hidden tier is solvent. Exposed via `getShieldedSupply()` (RPC `getinfo`
 2. Semantic (context-free): counts within `MAX_PQ_INPUTS_PER_TX` /
    `MAX_PQ_OUTPUTS_PER_TX`, hidden outputs ≤ `MAX_PQ_HIDDEN_OUTPUTS_PER_TX`,
    serialized size ≤ `MAX_PQ_TX_SIZE_V2`, exact blob lengths (incl. 6144-byte
-   commitment and exact proof sizes), `amount == 0` on every 0x11 and ≠ 0 on
+   commitment and exact proof sizes), `amount == 0` on every 0x12 and ≠ 0 on
    every 0x10, ≥ 1 hidden output, `unlockHeight == 0` (per-tx), signature
    count == input count. Size checks precede all proof verification (DoS).
 3. Input binding: per input, referenced output resolved from chain; plain ref →

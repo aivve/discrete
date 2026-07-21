@@ -66,9 +66,21 @@ struct PqOutput {
 };
 
 // ---------------------------------------------------------------------------
+// Coinbase output (miner reward / genesis Treasury Reserve batch).
+// Stripped form: only the spend commitment, no KEM ciphertext or AEAD payload.
+// The rho is publicly derivable as coinbaseRho(spendPub, height, outputIndex),
+// so the recipient doesn't need an encrypted delivery — they recompute it.
+// Wire tag: 0x11 (distinct from PqOutput 0x10).
+// ---------------------------------------------------------------------------
+struct CoinbaseOutput {
+  Crypto::Hash spendCommit;  // SHA3-256(kDomainSpendCommit || spendPub || rho)
+};
+
+// ---------------------------------------------------------------------------
 // Phase 2 hidden-amount output (TRANSACTION_VERSION_2, DRAFT — not frozen).
 // The on-chain amount is 0; the value lives in a lattice commitment to ONE
-// canonical denomination (include/Denominations.h). See
+// canonical denomination (include/Denominations.h). Wire tag: 0x12 (0x11 is
+// taken by the frozen lean CoinbaseOutput above). See
 // docs/PQ-PHASE2-CONFIDENTIAL.md §"Draft wire design" and src/crypto_pq/PqCt.h.
 // ---------------------------------------------------------------------------
 // Hidden-output payload: ChaCha20-Poly1305(rho(32) || LE64(T) || denomIdx(1)).
@@ -86,14 +98,6 @@ struct PqHiddenOutput {
 };
 
 // ---------------------------------------------------------------------------
-// Coinbase output (miner reward to a PQ address).
-// For v6+ coinbase: BaseInput + one or more CoinbaseOutput (= PqOutput with
-// the miner's kemCt/encPayload/spendCommit constructed from their PQ address).
-// We alias PqOutput here for clarity; the serializer treats them identically.
-// ---------------------------------------------------------------------------
-using CoinbaseOutput = PqOutput;
-
-// ---------------------------------------------------------------------------
 // Transaction input/output variant types.
 // KeyInput is removed — the consensus layer rejects any transaction carrying it.
 // KeyOutput is kept in the variant so existing visitor code compiles, but the
@@ -101,9 +105,10 @@ using CoinbaseOutput = PqOutput;
 // Blockchain::checkTransactionInputs rejects any tx whose outputs aren't PqOutput.
 // ---------------------------------------------------------------------------
 typedef boost::variant<BaseInput, PqInput> TransactionInput;
-// Output tags on the wire: 0x10 = PqOutput (plain), 0x11 = PqHiddenOutput
-// (v2 hidden amount). KeyOutput (0x2) is rejected by the serializer.
-typedef boost::variant<KeyOutput, PqOutput, PqHiddenOutput> TransactionOutputTarget;
+// Output tags on the wire: 0x10 = PqOutput (plain), 0x11 = CoinbaseOutput
+// (stripped miner/treasury reward), 0x12 = PqHiddenOutput (v2 hidden amount,
+// DRAFT). KeyOutput (0x2) is rejected by the serializer.
+typedef boost::variant<KeyOutput, PqOutput, CoinbaseOutput, PqHiddenOutput> TransactionOutputTarget;
 
 struct TransactionOutput {
   uint64_t amount;
@@ -174,8 +179,14 @@ struct BlockHeader {
 struct Block : public BlockHeader {
   ParentBlock parentBlock;
   Transaction baseTransaction;
-  // PQ block signature: ML-DSA-65 signature (3309 bytes).
-  // The miner signs SHA3-256(get_block_hashing_blob) with their spend secret key.
+  // DiscretePower PoW signature: exactly one ML-DSA-65 signature (DISCRETE_POWER_SIG_LEN =
+  // 3309 bytes), serialized OUTSIDE the hashing blob. The block-v1 ID commits to
+  // it through a 32-byte SHAKE-256 witness, while admission independently verifies
+  // the signature-bound PoW for every new proof-bearing ID. The miner signs
+  // m = SHAKE256("DiscretePower/v2/sign" || H) every attempt;
+  // this same signature is the tape injected into yespower-discrete AND the reward
+  // binding (there is no separate reward signature). See
+  // https://docs.discrete.cash/#/consensus/pow.
   std::vector<uint8_t> signature;
   std::vector<Crypto::Hash> transactionHashes;
 };

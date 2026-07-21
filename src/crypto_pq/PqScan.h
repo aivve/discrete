@@ -1,19 +1,19 @@
-// Copyright (c) 2026, The Karbo developers
+// Copyright (c) 2026, The Discrete developers
 //
-// This file is part of Karbo.
+// This file is part of Discrete.
 //
-// Karbo is free software: you can redistribute it and/or modify
+// Discrete is free software: you can redistribute it and/or modify
 // it under the terms of the GNU Lesser General Public License as published by
 // the Free Software Foundation, either version 3 of the License, or
 // (at your option) any later version.
 //
-// Karbo is distributed in the hope that it will be useful,
+// Discrete is distributed in the hope that it will be useful,
 // but WITHOUT ANY WARRANTY; without even the implied warranty of
 // MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
 // GNU Lesser General Public License for more details.
 //
 // You should have received a copy of the GNU Lesser General Public License
-// along with Karbo.  If not, see <http://www.gnu.org/licenses/>.
+// along with Discrete.  If not, see <http://www.gnu.org/licenses/>.
 
 #pragma once
 
@@ -27,7 +27,7 @@
 #include "PqDerive.h"
 
 // Receiver-side PQ output scanning (spec §7, amended by the ownership-model fix
-// in docs/PQ-OWNERSHIP-FIX.md).
+// in https://docs.discrete.cash/#/reference/pq-ownership-model).
 //
 // Scanning needs only the VIEW SECRET (to decapsulate) and the wallet's own
 // long-term spend PUBLIC key (to recompute spend_commit) — NOT the spend
@@ -64,9 +64,21 @@ struct PqScanOutput {
   uint32_t             outputIndex = 0;
   uint64_t             amount = 0;
   KemCiphertext        kemCt{};
-  std::vector<uint8_t> encPayload;   // 48 bytes
+  std::vector<uint8_t> encPayload;   // 56 bytes: 40-byte plaintext + 16-byte tag
   Hash256              spendCommit{};
 };
+
+// The shared receiver/sender recognition predicate after ML-KEM has recovered
+// the candidate shared secret. Receiver scanning calls this after decapsulation;
+// payment-proof verification and sender self-check call it after re-encapsulation.
+// Keeping one implementation prevents the proof path from drifting from the
+// wallet's actual ownership rules.
+std::optional<PqOwnedOutput> scanPqOutputWithSharedSecret(
+    const KemShared& sharedSecret,
+    const DsaPublicKey& recipientSpendPub,
+    const Hash256& inputsHash,
+    const PqScanOutput& out,
+    uint64_t subaddrIndexT = 0);
 
 // Try to recognize ONE output for the given subaddress index T (default 0 for
 // single-address wallets). Returns the owned record on success, nullopt
@@ -106,9 +118,8 @@ struct PqAggregateOwned {
 };
 
 // Try to recognize ONE output against a set of deposit spend keys sharing viewSk.
-// Iterates T = 0..spendPubs.size()-1: for each T, derives outContext(T), decrypts,
-// reads back T from the payload, and checks spend_commit(spendPubs[T]).
-// Decapsulates once per call; each T trial is a cheap AEAD + SHA3 operation.
+// Aggregated-multikey addresses always use T=0, so this decapsulates and decrypts
+// once, then checks spend_commit against each known derived spend key.
 // Returns the first match (or nullopt). Tampering and non-ownership are silent.
 std::optional<PqAggregateOwned> scanPqOutputAggregate(
     const KemSecretKey& viewSk,

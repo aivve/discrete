@@ -41,6 +41,7 @@
 #include <set>
 #include <sstream>
 #include <locale>
+#include <limits>
 
 #include <functional>
 #include <iostream>
@@ -65,12 +66,12 @@
 #include "Common/StringTools.h"
 #include "Common/Base58.h"
 #include "Common/PathTools.h"
-#include "Common/DnsTools.h"
 #include "Common/UrlTools.h"
 #include "Common/Util.h"
 #include "Common/ColouredMsg.h"
 #include "CryptoNoteCore/Account.h"
 #include "AccountNumber.h"
+#include "PqAddress.h"  // pqAccountFingerprint
 #include "CryptoNoteCore/CryptoNoteFormatUtils.h"
 #include "CryptoNoteCore/TransactionExtra.h"
 #include "CryptoNoteCore/CryptoNoteTools.h"
@@ -312,7 +313,7 @@ void printListTransfersHeader(LoggerRef& logger) {
 }
 
 // Attribution lines for amounts routed to a subaddress index T > 0 of this
-// wallet's identity (H-I-T-C deposits). T routes attribution only; the funds
+// wallet's identity (H-I-A-T-C deposits). T routes attribution only; the funds
 // belong to the wallet's single key pair either way.
 void printSubaddressAmounts(LoggerRef& logger, const std::string& rowColor,
                             IWalletLegacy& wallet, CryptoNote::TransactionId transactionId,
@@ -389,38 +390,6 @@ bool writeToFile(const std::string& filename, const std::string& seed) {
   return true;
 }
 
-#ifndef __ANDROID__
-
-bool comfirmPrompt() {
-  std::string answer;
-  do {
-    std::cout << "y/n: ";
-    std::getline(std::cin, answer);
-
-    if (std::cin.fail() || std::cin.eof()) {
-      std::cin.clear();
-
-      break;
-    }
-
-  } while (answer != "y" && answer != "Y" && answer != "n" && answer != "N");
-
-  return answer == "y" || answer == "Y";
-}
-
-bool askAliasesTransfersConfirmation(const std::map<std::string, std::vector<WalletLegacyTransfer>>& aliases, const Currency& currency) {
-  std::cout << "Would you like to send money to the following addresses?" << std::endl;
-
-  for (const auto& kv : aliases) {
-    for (const auto& transfer : kv.second) {
-      std::cout << transfer.address << " " << std::setw(21) << currency.formatAmount(transfer.amount) << "  " << kv.first << std::endl;
-    }
-  }
-
-  return comfirmPrompt();
-}
-#endif
-
 }
 
 std::string simple_wallet::get_commands_str() {
@@ -475,6 +444,16 @@ simple_wallet::simple_wallet(System::Dispatcher& dispatcher, const CryptoNote::C
   m_consoleHandler.setHandler("bc_height", std::bind(&simple_wallet::show_blockchain_height, this, std::placeholders::_1), "Show blockchain height");
   m_consoleHandler.setHandler("transfer", std::bind(&simple_wallet::pq_transfer, this, std::placeholders::_1),
     "transfer <address> <amount> [-p <payment_id>] - Send funds to an address (or account number)");
+  m_consoleHandler.setHandler("prepare", std::bind(&simple_wallet::pq_prepare, this, std::placeholders::_1),
+    "prepare <address> <amount> [-p <payment_id>] - Build and print a raw transaction without relaying it");
+  m_consoleHandler.setHandler("payment_proof", std::bind(&simple_wallet::payment_proof, this, std::placeholders::_1),
+    "payment_proof <txid> - List stored recipient rows and spend-authority proofs");
+  m_consoleHandler.setHandler("export_payment_proof", std::bind(&simple_wallet::export_payment_proof, this, std::placeholders::_1),
+    "export_payment_proof <txid> [recipient-index] <path> - Atomically export stored payer proof data");
+  m_consoleHandler.setHandler("import_payment_proof", std::bind(&simple_wallet::import_payment_proof, this, std::placeholders::_1),
+    "import_payment_proof <path> - Fetch the transaction, verify spend authority, and store exported proof data");
+  m_consoleHandler.setHandler("delete_payment_proof", std::bind(&simple_wallet::delete_payment_proof, this, std::placeholders::_1),
+    "delete_payment_proof <txid> [recipient-index] - Irreversibly delete stored payer proofs");
   m_consoleHandler.setHandler("set_log", std::bind(&simple_wallet::set_log, this, std::placeholders::_1), "set_log <level> - Change current log level, <level> is a number 0-4");
   m_consoleHandler.setHandler("address", std::bind(&simple_wallet::pq_address, this, std::placeholders::_1), "Show this wallet's address, derived from the seed.");
   m_consoleHandler.setHandler("save_address", std::bind(&simple_wallet::save_address_to_file, this, std::placeholders::_1), "Save current wallet public address to file");
@@ -1865,8 +1844,16 @@ bool simple_wallet::run() {
 
   std::cout << std::endl;
 
-  std::string addr_start = m_wallet->getAddress().substr(0, 6);
-  m_consoleHandler.start(false, "[" + addr_start + "...]: ", Common::Console::Color::BrightYellow);
+  // Identify the open wallet in the prompt by a head+tail slice of its address.
+  // The very first characters are identical for every address (shared "disc" HRP
+  // plus the fixed version byte and network prefix), so the head is made long
+  // enough to reach the per-wallet key bytes, and the tail is included because
+  // the end of the address (spend key + checksum) is always distinguishing.
+  const std::string addr = m_wallet->getAddress();
+  std::string prompt_label = addr.size() > 18
+      ? addr.substr(0, 12) + "..." + addr.substr(addr.size() - 6)
+      : addr;
+  m_consoleHandler.start(false, "[" + prompt_label + "]: ", Common::Console::Color::BrightYellow);
   return true;
 }
 //----------------------------------------------------------------------------------------------------
@@ -2015,7 +2002,7 @@ bool simple_wallet::pq_transfer(const std::vector<std::string> &args) {
 
   CryptoPQ::KemPublicKey destView;
   CryptoPQ::DsaPublicKey destSpend;
-  uint64_t destSubaddrT = 0;  // non-zero only when paying an H-I-T-C deposit subaddress
+  uint64_t destSubaddrT = 0;  // non-zero only when paying an H-I-A-T-C deposit subaddress
   if (!resolvePqRecipient(args[0], destView, destSpend, destSubaddrT)) {
     fail_msg_writer() << "Recipient is not a valid address or account number.";
     return true;
@@ -2046,16 +2033,211 @@ bool simple_wallet::pq_transfer(const std::vector<std::string> &args) {
   // and relay live in the common sender, shared with greenwallet and walletd.
   try {
     CryptoNote::PqSendOutput out{destView, destSpend, amount, destSubaddrT};
-    CryptoNote::PqSendResult r = wl->sendPqTransfer({out}, 0, 0, extra);
+    CryptoNote::PqSendResult r = wl->sendPqTransfer({out}, 0, 0, extra, {args[0]});
     success_msg_writer() << "Sent " << m_currency.formatAmount(r.sent) << " (fee "
                          << m_currency.formatAmount(r.fee) << ", " << r.selected.size()
                          << " input(s)).";
     success_msg_writer(true) << "Transaction hash: "
                              << Common::podToHex(CryptoNote::getObjectHash(r.tx));
+    const std::string txid = Common::podToHex(CryptoNote::getObjectHash(r.tx));
+    success_msg_writer() << "Transaction sent:";
+    success_msg_writer() << "  txid: " << txid;
+    success_msg_writer() << "  recipient: " << args[0];
+    success_msg_writer() << "  paid: " << m_currency.formatAmount(amount);
+    success_msg_writer() << "  spend-authority proof: "
+                         << CryptoNote::encodePqPaymentProof(r.proofs.at(0), m_currency.isTestnet());
+    success_msg_writer() << "IMPORTANT: Store this proof safely. It cannot be recovered from your mnemonic.";
+    success_msg_writer() << "NOTE: It proves the on-chain spend-key commitment, not ML-KEM view-key delivery or deposit index T.";
   } catch (const CryptoNote::PqSendError& e) {
     fail_msg_writer() << "Cannot send: " << e.what();
   } catch (const std::exception& e) {
     fail_msg_writer() << "Failed to send transaction: " << e.what();
+  }
+  return true;
+}
+//----------------------------------------------------------------------------------------------------
+bool simple_wallet::pq_prepare(const std::vector<std::string> &args) {
+  if (args.size() != 2 && args.size() != 4) {
+    fail_msg_writer() << "usage: prepare <address> <amount> [-p <payment_id>]";
+    return true;
+  }
+  if (m_trackingWallet) {
+    fail_msg_writer() << "This is a tracking wallet and cannot spend.";
+    return true;
+  }
+  auto* wl = dynamic_cast<CryptoNote::WalletLegacy*>(m_wallet.get());
+  if (!wl || !wl->pqEnabled()) {
+    fail_msg_writer() << "Spending is unavailable for this wallet.";
+    return true;
+  }
+
+  uint64_t amount = 0;
+  if (!m_currency.parseAmount(args[1], amount) || amount == 0 ||
+      amount > static_cast<uint64_t>((std::numeric_limits<int64_t>::max)())) {
+    fail_msg_writer() << "Invalid amount.";
+    return true;
+  }
+
+  std::vector<uint8_t> extra;
+  if (args.size() == 4) {
+    if (args[2] != "-p") {
+      fail_msg_writer() << "usage: prepare <address> <amount> [-p <payment_id>]";
+      return true;
+    }
+    if (!CryptoNote::createTxExtraWithPaymentId(args[3], extra)) {
+      fail_msg_writer() << "payment ID has invalid format: \"" << args[3]
+                        << "\", expected 64-character hex string";
+      return true;
+    }
+  }
+
+  try {
+    CryptoNote::WalletLegacyTransfer transfer;
+    transfer.address = args[0];
+    transfer.amount = static_cast<int64_t>(amount);
+    std::string extraString(extra.begin(), extra.end());
+    CryptoNote::TransactionId unusedTransactionId = CryptoNote::WALLET_LEGACY_INVALID_TRANSACTION_ID;
+    const std::string raw = m_wallet->prepareRawTransaction(
+        unusedTransactionId, transfer, 0, extraString, 0, 0);
+    success_msg_writer() << "Raw transaction prepared successfully (not relayed):";
+    success_msg_writer(true) << raw;
+    success_msg_writer() << "The wallet has not reserved these inputs; avoid preparing or sending another transaction until this one is relayed or discarded.";
+  } catch (const CryptoNote::PqSendError& e) {
+    fail_msg_writer() << "Cannot prepare transaction: " << e.what();
+  } catch (const std::exception& e) {
+    fail_msg_writer() << "Failed to prepare transaction: " << e.what();
+  }
+  return true;
+}
+//----------------------------------------------------------------------------------------------------
+bool simple_wallet::payment_proof(const std::vector<std::string>& args) {
+  if (args.size() != 1) {
+    fail_msg_writer() << "usage: payment_proof <txid>";
+    return true;
+  }
+  auto* wl = dynamic_cast<CryptoNote::WalletLegacy*>(m_wallet.get());
+  Crypto::Hash txid{};
+  if (!wl || !Common::podFromHex(args[0], txid)) {
+    fail_msg_writer() << "Invalid transaction id.";
+    return true;
+  }
+  CryptoNote::SentPaymentRecord record;
+  if (!wl->copyPaymentProofs(txid, record)) {
+    fail_msg_writer() << "No stored payer proofs for this transaction. A mnemonic-only restore cannot recover them.";
+    return true;
+  }
+  std::string observedState = "unknown";
+  for (CryptoNote::TransactionId i = 0; i < m_wallet->getTransactionCount(); ++i) {
+    CryptoNote::WalletLegacyTransaction transaction;
+    if (m_wallet->getTransaction(i, transaction) &&
+        std::memcmp(transaction.hash.data, txid.data, sizeof(txid.data)) == 0 &&
+        transaction.state == CryptoNote::WalletLegacyTransactionState::Active) {
+      observedState = transaction.blockHeight == CryptoNote::WALLET_LEGACY_UNCONFIRMED_TRANSACTION_HEIGHT
+                          ? "pool" : "confirmed";
+      break;
+    }
+  }
+  success_msg_writer() << "Stored spend-authority proofs for " << Common::podToHex(txid)
+                       << " (transaction observation: " << observedState << "):";
+  for (std::size_t i = 0; i < record.recipients.size(); ++i) {
+    const auto& entry = record.recipients[i];
+    success_msg_writer() << "  recipient index: " << i;
+    success_msg_writer() << "  recipient: " << entry.address;
+    success_msg_writer() << "  paid: " << m_currency.formatAmount(entry.amount);
+    success_msg_writer() << "  spend-authority proof: " << entry.proof;
+  }
+  return true;
+}
+//----------------------------------------------------------------------------------------------------
+bool simple_wallet::export_payment_proof(const std::vector<std::string>& args) {
+  if (args.size() != 2 && args.size() != 3) {
+    fail_msg_writer() << "usage: export_payment_proof <txid> [recipient-index] <path>";
+    return true;
+  }
+  auto* wl = dynamic_cast<CryptoNote::WalletLegacy*>(m_wallet.get());
+  Crypto::Hash txid{};
+  if (!wl || !Common::podFromHex(args[0], txid)) {
+    fail_msg_writer() << "Invalid transaction id.";
+    return true;
+  }
+  std::size_t index = static_cast<std::size_t>(-1);
+  std::string path;
+  if (args.size() == 3) {
+    uint64_t parsed = 0;
+    if (!Common::fromString(args[1], parsed) || parsed > static_cast<uint64_t>((std::numeric_limits<std::size_t>::max)())) {
+      fail_msg_writer() << "Invalid recipient index.";
+      return true;
+    }
+    index = static_cast<std::size_t>(parsed);
+    path = args[2];
+  } else {
+    path = args[1];
+  }
+  try {
+    wl->exportPaymentProofs(txid, path, index);
+    success_msg_writer() << "Payment proof data exported atomically to " << path;
+  } catch (const std::exception& e) {
+    fail_msg_writer() << "Payment proof export failed: " << e.what();
+  }
+  return true;
+}
+//----------------------------------------------------------------------------------------------------
+bool simple_wallet::import_payment_proof(const std::vector<std::string>& args) {
+  if (args.size() != 1) {
+    fail_msg_writer() << "usage: import_payment_proof <path>";
+    return true;
+  }
+  auto* wl = dynamic_cast<CryptoNote::WalletLegacy*>(m_wallet.get());
+  if (!wl) {
+    fail_msg_writer() << "Payment-proof import is unavailable for this wallet.";
+    return true;
+  }
+  try {
+    const Crypto::Hash txid = wl->importPaymentProofs(args[0]);
+    success_msg_writer() << "Verified and imported payment proof record for " << Common::podToHex(txid);
+  } catch (const std::exception& e) {
+    fail_msg_writer() << "Payment proof import failed: " << e.what();
+  }
+  return true;
+}
+//----------------------------------------------------------------------------------------------------
+bool simple_wallet::delete_payment_proof(const std::vector<std::string>& args) {
+  if (args.size() != 1 && args.size() != 2) {
+    fail_msg_writer() << "usage: delete_payment_proof <txid> [recipient-index]";
+    return true;
+  }
+  auto* wl = dynamic_cast<CryptoNote::WalletLegacy*>(m_wallet.get());
+  Crypto::Hash txid{};
+  if (!wl || !Common::podFromHex(args[0], txid)) {
+    fail_msg_writer() << "Invalid transaction id.";
+    return true;
+  }
+  CryptoNote::SentPaymentRecord record;
+  if (!wl->copyPaymentProofs(txid, record)) {
+    fail_msg_writer() << "No stored payer proofs for this transaction.";
+    return true;
+  }
+  std::size_t index = static_cast<std::size_t>(-1);
+  if (args.size() == 2) {
+    uint64_t parsed = 0;
+    if (!Common::fromString(args[1], parsed) || parsed >= record.recipients.size()) {
+      fail_msg_writer() << "Invalid recipient index.";
+      return true;
+    }
+    index = static_cast<std::size_t>(parsed);
+  }
+  std::cout << "Deletion is irreversible; your mnemonic cannot recover these proofs. Type DELETE to continue: ";
+  std::string confirmation;
+  std::getline(std::cin, confirmation);
+  if (confirmation != "DELETE") {
+    logger(INFO) << "Cancelled.";
+    return true;
+  }
+  try {
+    if (!wl->deletePaymentProofs(txid, index)) fail_msg_writer() << "Proof record was already absent.";
+    else success_msg_writer() << "Payment proof record deleted.";
+  } catch (const std::exception& e) {
+    fail_msg_writer() << "Payment proof deletion failed: " << e.what();
   }
   return true;
 }
@@ -2085,7 +2267,7 @@ bool simple_wallet::pq_register(const std::vector<std::string> &args) {
   // under the current placeholder target; if the target is lowered this is the
   // call that would move to a background thread.
   success_msg_writer() << "Assigning your account number (solving anti-spam PoW)...";
-  uint64_t nonce = CryptoNote::grindFreeRegPow(pq.viewPub, refBlockHash);
+  uint64_t nonce = CryptoNote::grindFreeRegPow(pq.viewPub, pq.spendPub, refBlockHash);
 
   try {
     CryptoNote::Transaction tx = CryptoNote::buildFreeRegTransaction(pq.viewPub, pq.spendPub, refBlockHash, nonce);
@@ -2141,7 +2323,10 @@ bool simple_wallet::pq_register_paid(const std::vector<std::string> &args) {
   }
   if (registered) {
     CryptoNote::AccountNumber acct{blockHeight, txIndex};
-    fail_msg_writer() << "This identity already has account number: " << acct.toString();
+    uint32_t fp = CryptoNote::pqAccountFingerprint(
+        m_currency.isTestnet(), pq.spendPub.data(), pq.spendPub.size(),
+        pq.viewPub.data(), pq.viewPub.size());
+    fail_msg_writer() << "This identity already has account number: " << acct.toString(fp);
     return true;
   }
 
@@ -2223,7 +2408,14 @@ bool simple_wallet::pq_account(const std::vector<std::string> &args) {
     return true;
   }
   CryptoNote::AccountNumber acct{blockHeight, txIndex};
-  success_msg_writer(true) << "Your account number: " << acct.toString();
+  uint32_t fp = CryptoNote::pqAccountFingerprint(
+      m_currency.isTestnet(), pq.spendPub.data(), pq.spendPub.size(),
+      pq.viewPub.data(), pq.viewPub.size());
+  success_msg_writer(true) << "Your account number: " << acct.toString(fp);
+  success_msg_writer() << "The '" << CryptoNote::AccountNumber::encodeFingerprint(fp)
+                       << "' part is a fingerprint of your keys. It is safe to share and use once it "
+                          "has " << CryptoNote::parameters::CRYPTONOTE_FINALITY_DEPTH
+                       << " confirmations.";
   return true;
 }
 //----------------------------------------------------------------------------------------------------
@@ -2254,6 +2446,15 @@ int main(int argc, char* argv[]) {
 
   setbuf(stdout, NULL);
 
+  // Boost.Program_options rejects an explicitly empty value (`--password=`)
+  // before it can apply the option's implicit empty-string value. Normalize
+  // that common spelling to the equivalent bare option.
+  for (int i = 1; i < argc; ++i) {
+    if (std::string(argv[i]) == "--password=") {
+      argv[i] = const_cast<char*>("--password");
+    }
+  }
+
   po::options_description desc_general("General options");
   command_line::add_arg(desc_general, command_line::arg_help);
   command_line::add_arg(desc_general, command_line::arg_version);
@@ -2269,7 +2470,12 @@ int main(int argc, char* argv[]) {
   command_line::add_arg(desc_params, arg_dump_keys_file);
   command_line::add_arg(desc_params, arg_view_secret_key);
   command_line::add_arg(desc_params, arg_spend_secret_key);
-  command_line::add_arg(desc_params, arg_password);
+  // An empty password is a valid wallet password. Boost.Program_options rejects
+  // `--password=` for a normal value<string>() option as a missing token, so give
+  // this option an explicit empty implicit value. This also makes `--password`
+  // mean "use no password", which is useful for unattended local wallets.
+  desc_params.add_options()
+    (arg_password.name, po::value<std::string>()->implicit_value(""), arg_password.description);
   command_line::add_arg(desc_params, arg_change_password);
   command_line::add_arg(desc_params, arg_daemon_address);
   command_line::add_arg(desc_params, arg_daemon_host);

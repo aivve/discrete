@@ -48,7 +48,7 @@ TEST(PqGenesis, TreasuryReserveStructure) {
     EXPECT_EQ(cb.outputs[i].amount, GENESIS_TREASURY_RESERVE_BATCH_ATOMS) << "batch " << i;
     EXPECT_EQ(cb.outputs[i].unlockHeight,
               static_cast<uint64_t>(i) * GENESIS_TREASURY_RESERVE_UNLOCK_STEP) << "batch " << i;
-    EXPECT_EQ(cb.outputs[i].target.type(), typeid(PqOutput)) << "batch " << i;
+    EXPECT_EQ(cb.outputs[i].target.type(), typeid(CoinbaseOutput)) << "batch " << i;
     total += cb.outputs[i].amount;
   }
   EXPECT_EQ(total, GENESIS_TREASURY_RESERVE_TOTAL_ATOMS);
@@ -79,8 +79,16 @@ TEST(PqGenesis, FrozenHexMatchesBuilder) {
 TEST(PqGenesis, GenesisBlockHashPinned) {
   Logging::ConsoleLogger logger;
   Currency currency = makeCurrency(logger);
+  EXPECT_EQ(currency.genesisBlock().timestamp, GENESIS_BLOCK_TIMESTAMP);
+  ASSERT_EQ(currency.genesisBlock().signature.size(), PQ_SIGNATURE_SIZE);
+  for (uint8_t byte : currency.genesisBlock().signature) {
+    EXPECT_EQ(byte, 0u);  // trusted wire-shape placeholder; genesis is not mined
+  }
+  // Regenerated 2026-07-15 (fresh GENESIS_BLOCK_TIMESTAMP) under the
+  // witness-commitment block ID (get_block_hash now folds a 32-byte witness over
+  // the block signature). Genesis carries an all-zero placeholder signature.
   EXPECT_EQ(Common::podToHex(currency.genesisBlockHash()),
-            "ffeb0c033173217949eb3dc358bb8346d85a18f0b9ddace9c2e19a718581bf19");
+            "06c4df2cd46045b9fbc1664a10f1bdf0355f672c8349bbd29d671bf48e83d7bd");
 }
 
 int main(int argc, char** argv) {

@@ -1,6 +1,6 @@
-// Copyright (c) 2026, The Karbo developers
+// Copyright (c) 2026, The Discrete developers
 //
-// This file is part of Karbo.
+// This file is part of Discrete.
 //
 // Tests for WalletLedger: scanning raw transactions for owned PQ outputs,
 // separate balance accounting, spend detection via nullifiers, and reorg
@@ -676,6 +676,7 @@ TEST(WalletLedger, HistorySurvivesSaveLoad) {
     const auto& h = restored.history()[0];
     EXPECT_EQ(h.txid, f.txid);
     EXPECT_FALSE(h.outgoing);
+    EXPECT_FALSE(h.coinbase);  // a received transfer is not a mined output
     EXPECT_EQ(h.netAmount, 700000);
     EXPECT_EQ(h.height, 100u);
     EXPECT_EQ(h.timestamp, 444u);

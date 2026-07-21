@@ -36,6 +36,7 @@
 #include "Common/StdOutputStream.h"
 #include "Rpc/CoreRpcServerCommandsDefinitions.h"
 #include "Serialization/BinarySerializationTools.h"
+#include "CryptoNoteConfig.h"
 #include "CryptoNoteTools.h"
 #include "TransactionExtra.h"
 #include "PqValidation.h"
@@ -99,7 +100,7 @@ BlockStatsEntry makeBlockStatsEntry(uint32_t height, const DbBlockMeta& meta, co
 // ─── Constructor ─────────────────────────────────────────────────────────────
 
 Blockchain::Blockchain(const Currency& currency, tx_memory_pool& tx_pool,
-                       ILogger& logger, uint32_t rejectDeepReorgDepth, bool noBlobs)
+                       ILogger& logger)
   : logger(logger, "Blockchain"),
     m_currency(currency),
     m_tx_pool(tx_pool),
@@ -111,8 +112,7 @@ Blockchain::Blockchain(const Currency& currency, tx_memory_pool& tx_pool,
     m_upgradeDetectorV6(currency, m_blockView, BLOCK_MAJOR_VERSION_6, logger),
     m_upgradeDetectorV7(currency, m_blockView, BLOCK_MAJOR_VERSION_7, logger),
     m_upgradeDetectorV8(currency, m_blockView, BLOCK_MAJOR_VERSION_8, logger),
-    m_checkpoints(logger, rejectDeepReorgDepth),
-    m_no_blobs(noBlobs)
+    m_checkpoints(logger)
 {
 }
 
@@ -433,27 +433,6 @@ bool Blockchain::init(const std::string& config_folder, bool load_existing) {
     }
 
     logger(INFO, BRIGHT_WHITE) << "Loading blockchain...";
-
-    // Always clear first: if migration just ran it will have already populated
-    // m_blobs as a side effect of calling the inner pushBlock(), and we must
-    // not double-load them - duplicate entries corrupt the index used by
-    // getBlockLongHash() for v5+ PoW, causing validation failures on new blocks
-    // after ~minedMoneyUnlockWindow live blocks are received post-migration.
-    if (!m_no_blobs) {
-      m_blobs.clear();
-      m_blobs.reserve(chainHeight);
-      for (uint32_t h = 0; h < chainHeight; ++h) {
-        if (h % 50000 == 0 && h > 0) {
-          logger(DEBUGGING, BRIGHT_WHITE) << "Loading blobs: height " << h << " of " << chainHeight;
-        }
-        std::vector<uint8_t> blobData;
-        if (!m_db.getHashingBlob(h, blobData)) {
-          logger(ERROR, BRIGHT_RED) << "Cannot read hashing blob at height " << h;
-          return false;
-        }
-        m_blobs.push_back(BinaryArray(blobData.begin(), blobData.end()));
-      }
-    }
   }
 
   chainHeight = m_db.getChainHeight();
@@ -690,7 +669,6 @@ bool Blockchain::resetAndSetGenesisBlock(const Block& b) {
   m_db.clear();
   m_alternative_chains.clear();
   m_orphanBlocksIndex.clear();
-  m_blobs.clear();
 
   block_verification_context bvc = boost::value_initialized<block_verification_context>();
   addNewBlock(b, bvc);
@@ -739,6 +717,54 @@ bool Blockchain::getBlockByHash(const Crypto::Hash& blockHash, Block& b) {
     return true;
   }
   return false;
+}
+
+bool Blockchain::getWalletSyncBlocks(uint32_t startHeight, uint32_t blockCount,
+                                     uint32_t& currentHeight,
+                                     std::vector<WalletSyncBlockInfo>& blocks) {
+  std::lock_guard<decltype(m_blockchain_lock)> lock(m_blockchain_lock);
+  const uint64_t requestedEnd = static_cast<uint64_t>(startHeight) + blockCount;
+  const uint32_t endHeight = static_cast<uint32_t>(
+      std::min<uint64_t>(requestedEnd, std::numeric_limits<uint32_t>::max()));
+
+  std::vector<DbWalletSyncBlock> records;
+  if (!m_db.getWalletSyncRange(startHeight, endHeight, currentHeight, records)) {
+    return false;
+  }
+
+  blocks.reserve(blocks.size() + records.size());
+  for (const auto& record : records) {
+    WalletSyncBlockInfo result;
+    result.height = record.meta.height;
+    std::memcpy(result.hash.data, record.meta.hash, sizeof(result.hash.data));
+    if (!fromBinaryArray(result.block, record.blockData)) {
+      throw std::runtime_error("getWalletSyncBlocks: block deserialize failed at height " +
+                               std::to_string(result.height));
+    }
+
+    result.transactions.reserve(record.transactionEntries.size());
+    for (const auto& raw : record.transactionEntries) {
+      if (raw.size() < sizeof(uint32_t)) {
+        throw std::runtime_error("getWalletSyncBlocks: corrupt transaction entry");
+      }
+      uint32_t transactionSize = 0;
+      std::memcpy(&transactionSize, raw.data(), sizeof(transactionSize));
+      if (transactionSize > raw.size() - sizeof(transactionSize)) {
+        throw std::runtime_error("getWalletSyncBlocks: truncated transaction entry");
+      }
+      Transaction transaction;
+      const uint8_t* begin = raw.data() + sizeof(transactionSize);
+      if (!fromBinaryArray(transaction, BinaryArray(begin, begin + transactionSize))) {
+        throw std::runtime_error("getWalletSyncBlocks: transaction deserialize failed");
+      }
+      result.transactions.push_back(std::move(transaction));
+    }
+    if (result.transactions.size() != result.block.transactionHashes.size()) {
+      throw std::runtime_error("getWalletSyncBlocks: transaction count mismatch");
+    }
+    blocks.push_back(std::move(result));
+  }
+  return true;
 }
 
 bool Blockchain::getBlockHeight(const Crypto::Hash& blockId, uint32_t& blockHeight) {
@@ -940,207 +966,48 @@ uint64_t Blockchain::getCurrentCumulativeBlocksizeLimit() {
   return m_current_block_cumul_sz_limit;
 }
 
-// ─── Hashing blobs ───────────────────────────────────────────────────────────
-
-bool Blockchain::getHashingBlob(const uint32_t height, BinaryArray& blob) {
-  if (!m_no_blobs) {
-    std::lock_guard<decltype(m_blockchain_lock)> lk(m_blockchain_lock);
-    if (height < m_blobs.size()) {
-      blob = m_blobs[height];
-      return true;
-    }
-  }
-
-  std::vector<uint8_t> blobData;
-  if (m_db.getHashingBlob(height, blobData)) {
-    blob = BinaryArray(blobData.begin(), blobData.end());
-    return true;
-  }
-  // Fallback: compute from stored block data
-  std::vector<uint8_t> blockData;
-  if (!m_db.getBlockData(height, blockData)) return false;
-  Block blk;
-  if (!fromBinaryArray(blk, blockData)) return false;
-  return get_block_hashing_blob(blk, blob);
-}
-
 // ─── Proof of Work ───────────────────────────────────────────────────────────
 
 bool Blockchain::checkProofOfWork(Crypto::cn_context& context, const Block& block,
                                    Difficulty currentDiffic, Crypto::Hash& proofOfWork) {
-  std::list<Crypto::Hash> dummy_alt_chain;
-  return checkProofOfWork(context, block, currentDiffic, proofOfWork, dummy_alt_chain, m_no_blobs);
-}
-
-bool Blockchain::checkProofOfWork(Crypto::cn_context& context, const Block& block,
-                                   Difficulty currentDiffic, Crypto::Hash& proofOfWork,
-                                   const std::list<Crypto::Hash>& alt_chain, bool no_blobs) {
-  // All Discrete blocks use yespower PoW via getBlockLongHash.
-  if (!getBlockLongHash(context, block, proofOfWork, alt_chain, no_blobs))
+  (void)context;
+  // DiscretePower (https://docs.discrete.cash/#/consensus/pow §9). Stateless: a pure function
+  // of the block. The ML-DSA-65 PoW signature is verified BEFORE the memory-hard
+  // yespower-discrete runs, so a garbage block costs only one signature verification
+  // (the DoS bound). discrete_power_verify keeps the exact spec ordering internally.
+  BinaryArray blob;
+  if (!get_block_hashing_blob(block, blob)) {
+    logger(ERROR, BRIGHT_RED) << "Block PoW: failed to build hashing blob";
     return false;
+  }
+  std::array<uint8_t, CryptoNote::PQ_AUTH_PUB_SIZE> spendPubBytes;
+  if (!getPqMinerSpendPubFromExtra(block.baseTransaction.extra, spendPubBytes)) {
+    logger(ERROR, BRIGHT_RED) << "Block PoW: coinbase extra missing PQ miner spend pub";
+    return false;
+  }
+  CryptoPQ::DsaPublicKey spendPub;
+  std::copy(spendPubBytes.begin(), spendPubBytes.end(), spendPub.begin());
+
+  DiscretePowerReject reason = DiscretePowerReject::None;
+  if (!discrete_power_verify(blob, spendPub, block.signature, proofOfWork, &reason)) {
+    switch (reason) {
+    case DiscretePowerReject::BadLength:
+      logger(ERROR, BRIGHT_RED) << "Block PoW: wrong signature length "
+                                << block.signature.size() << " (expected " << parameters::DISCRETE_POWER_SIG_LEN << ")";
+      break;
+    case DiscretePowerReject::BadSignature:
+      logger(ERROR, BRIGHT_RED) << "Block PoW: ML-DSA-65 signature verification failed "
+                                   "(rejected before any yespower-discrete work)";
+      break;
+    default:
+      logger(ERROR, BRIGHT_RED) << "Block PoW: yespower-discrete evaluation failed";
+      break;
+    }
+    return false;
+  }
+  // PoW >= target — the caller logs the difficulty context.
   if (!check_hash(proofOfWork, currentDiffic))
     return false;
-  return true;
-}
-
-bool Blockchain::getBlockLongHash(Crypto::cn_context& context, const Block& b, Crypto::Hash& res) {
-  std::list<Crypto::Hash> dummy_alt_chain;
-  return getBlockLongHash(context, b, res, dummy_alt_chain, m_no_blobs);
-}
-
-// Big-endian load — interprets byte at offset as most significant.
-// Used for extracting indices from hash output (v5 convention).
-static inline uint32_t load_u32_be(const uint8_t* data, size_t offset) {
-  return (uint32_t(data[offset])     << 24) |
-         (uint32_t(data[offset + 1]) << 16) |
-         (uint32_t(data[offset + 2]) << 8)  |
-         (uint32_t(data[offset + 3]));
-}
-
-// Little-endian load — matches memcpy on LE platforms (x86, ARM),
-// but produces a well-defined result on any architecture.
-static inline uint32_t load_u32_le(const uint8_t* data, size_t offset) {
-  return (uint32_t(data[offset + 3]) << 24) |
-         (uint32_t(data[offset + 2]) << 16) |
-         (uint32_t(data[offset + 1]) << 8)  |
-         (uint32_t(data[offset]));
-}
-
-/*
- * Computes the "long hash" of a block for Proof-of-Work.
- *
- * For blocks prior to version 5, falls back to the legacy PoW function.
- *
- * For version 5 blocks:
- *   - Starts with the block's signed hashing blob.
- *   - Iteratively mixes the blob 128 times; in each iteration, accesses
- *     8 pseudo-random previous blocks' hashing blobs (from the main chain
- *     or alternative chains) to expand and "stir" the data.
- *   - Uses cached main-chain blobs when allowed to reduce reconstruction cost.
- *
- * For version 6 and later:
- *   - Introduces a deterministic sequence value derived from the intermediate
- *     hash to create a strict dependency between iterations.
- *   - Each memory access depends on the result of the previous step,
- *     enforcing sequential memory access reducing multi-core scaling,
- *     making the algorithm latency-bound rather than throughput-bound,
- *     thus more egalitarian.
- *
- * The final mixed data is processed with yespower (y_slow_hash) to produce
- * the Proof-of-Work hash.
- */
-bool Blockchain::getBlockLongHash(Crypto::cn_context& context, const Block& b, Crypto::Hash& res,
-                                   const std::list<Crypto::Hash>& alt_chain, bool no_blobs) {
-  // All Discrete blocks (v1+) use yespower PoW.
-  (void)context;
-
-  BinaryArray pot;
-  // reserve space to reduce reallocations
-  pot.reserve(80 * 1024); // ~80 KB estimated from average blob size
-
-  if (!get_signed_block_hashing_blob(b, pot))
-    return false;
-
-  Crypto::Hash hash_1, hash_2;
-  const uint32_t currentHeight = boost::get<BaseInput>(b.baseTransaction.inputs[0]).blockIndex;
-  const uint32_t unlockWindow = static_cast<uint32_t>(m_currency.minedMoneyUnlockWindow());
-
-  // Early blocks (< unlockWindow + 2) don't have enough prior chain for sampling.
-  // Skip the 128-round sampling and hash the signed blob directly with yespower.
-  if (currentHeight <= unlockWindow + 1) {
-    return Crypto::y_slow_hash(pot.data(), pot.size(), hash_1, hash_2)
-             ? (res = hash_2, true) : false;
-  }
-
-  const uint32_t maxHeight = currentHeight - 1 - unlockWindow;
-
-#define ITER 128
-
-  // v6 sequential state
-  uint32_t seq = 0;
-
-  for (uint32_t i = 0; i < ITER; i++) {
-    cn_fast_hash(pot.data(), pot.size(), hash_1);
-
-    if (i == 0) {
-      const uint8_t* d = hash_1.data;
-      seq = load_u32_be(d, 0) ^ load_u32_be(d, 4) ^ load_u32_be(d, 8) ^ load_u32_be(d, 12);
-    }
-
-    for (uint8_t j = 1; j <= 8; j++) {
-
-      const uint8_t* d = hash_1.data;
-      uint32_t n = load_u32_be(d, (j - 1) * 4);
-
-      // sequential dependency
-      seq ^= n;
-      seq ^= seq >> 16;
-      seq *= 0x7feb352d;
-      seq ^= seq >> 15;
-      seq *= 0x846ca68b;
-      seq ^= seq >> 16;
-
-      // bias-free mapping
-      uint32_t height_j = (uint64_t(seq) * maxHeight) >> 32;
-
-      bool found_alt = false; // reset for each j
-
-      // Alt-chain lookup first. Use find() rather than at(): a missing entry
-      // must fail the PoW computation, not throw std::out_of_range out of the
-      // hashing path (which the alt-block verifier does not catch).
-      for (const auto& ch_ent : alt_chain) {
-        auto altIt = m_alternative_chains.find(ch_ent);
-        if (altIt == m_alternative_chains.end()) return false;
-        const Block& ab = altIt->second.bl;
-        uint32_t ah = boost::get<BaseInput>(ab.baseTransaction.inputs[0]).blockIndex;
-        if (ah == height_j) {
-          BinaryArray ba;
-          if (!get_block_hashing_blob(ab, ba)) return false;
-          pot.insert(pot.end(), ba.begin(), ba.end());
-          found_alt = true;
-          if (ba.size() >= 4) seq ^= load_u32_le(ba.data(), 0);
-          break;
-        }
-      }
-
-      if (!found_alt) {
-        if (no_blobs) {
-          std::vector<uint8_t> blockData;
-          if (!m_db.getBlockData(height_j, blockData)) return false;
-          Block bj;
-          if (!fromBinaryArray(bj, blockData)) return false;
-          BinaryArray ba;
-          if (!get_block_hashing_blob(bj, ba)) return false;
-          pot.insert(pot.end(), ba.begin(), ba.end());
-          if (ba.size() >= 4) seq ^= load_u32_le(ba.data(), 0);
-        } else {
-          BinaryArray ba;
-          {
-            std::lock_guard<decltype(m_blockchain_lock)> lk(m_blockchain_lock);
-            if (height_j < m_blobs.size()) {
-              ba = m_blobs[height_j];
-            }
-          }
-
-          if (!ba.empty()) {
-            pot.insert(pot.end(), ba.begin(), ba.end());
-            if (ba.size() >= 4) seq ^= load_u32_le(ba.data(), 0);
-          } else {
-            std::vector<uint8_t> blobData;
-            if (!m_db.getHashingBlob(height_j, blobData)) return false;
-            pot.insert(pot.end(), blobData.begin(), blobData.end());
-            if (blobData.size() >= 4) seq ^= load_u32_le(blobData.data(), 0);
-          }
-        }
-      }
-    }
-  }
-#undef ITER
-
-  if (!Crypto::y_slow_hash(pot.data(), pot.size(), hash_1, hash_2))
-    return false;
-
-  res = hash_2;
   return true;
 }
 
@@ -1303,9 +1170,9 @@ bool Blockchain::prevalidate_miner_transaction(const Block& b, uint32_t height) 
     logger(ERROR, BRIGHT_RED) << "Coinbase transaction in the block has no inputs";
     return false;
   }
-  // Discrete: coinbase is a PQ transaction. Normal blocks carry exactly one
-  // PqOutput; the genesis block (height 0) carries the Treasury Reserve allocation
-  // as multiple staggered per-output-unlock PqOutputs in the coinbase.
+  // Discrete: coinbase outputs are CoinbaseOutput (stripped — spendCommit only).
+  // Normal blocks carry exactly one; genesis carries the Treasury Reserve allocation
+  // as multiple staggered per-output-unlock CoinbaseOutputs.
   if (height == 0) {
     if (b.baseTransaction.outputs.empty()) {
       logger(ERROR, BRIGHT_RED) << "Genesis coinbase transaction must have at least one output";
@@ -1316,8 +1183,8 @@ bool Blockchain::prevalidate_miner_transaction(const Block& b, uint32_t height) 
     return false;
   }
   for (const auto& o : b.baseTransaction.outputs) {
-    if (!(o.target.type() == typeid(PqOutput))) {
-      logger(ERROR, BRIGHT_RED) << "Coinbase transaction must have PqOutputs only";
+    if (!(o.target.type() == typeid(CoinbaseOutput))) {
+      logger(ERROR, BRIGHT_RED) << "Coinbase transaction must have CoinbaseOutputs only";
       return false;
     }
   }
@@ -1410,10 +1277,15 @@ bool Blockchain::validate_block_signature(const Block& b, const Crypto::Hash& id
   // Genesis block is trusted by definition — no signature required.
   if (height == 0) return true;
 
-  // All Discrete blocks carry an ML-DSA-65 block signature.
+  // DiscretePower reward binding (https://docs.discrete.cash/#/consensus/pow §8.3). The PoW
+  // signature (b.signature) has ALREADY been verified against minerSpendPk by
+  // checkProofOfWork, which every caller runs first and which enforces the spec's
+  // verify-before-yespower ordering. There is no second reward signature: here we
+  // only enforce that the single coinbase output commits to that same signer, so
+  // the reward can only ever be spent by the key that signed the block.
   if (b.signature.size() != CryptoNote::PQ_SIGNATURE_SIZE) {
     logger(ERROR, BRIGHT_RED) << "Block " << id << " at height " << height
-                               << " has wrong signature size " << b.signature.size();
+                               << " has wrong PoW signature size " << b.signature.size();
     return false;
   }
   if (b.baseTransaction.outputs.empty()) {
@@ -1427,40 +1299,23 @@ bool Blockchain::validate_block_signature(const Block& b, const Crypto::Hash& id
     logger(ERROR, BRIGHT_RED) << "Block " << id << " coinbase extra missing PQ miner spend pub";
     return false;
   }
-
-  // Compute signing hash over the base block blob (header + tx_tree + tx_count).
-  BinaryArray ba;
-  if (!get_block_hashing_blob(b, ba)) {
-    logger(ERROR, BRIGHT_RED) << "Failed to get_block_hashing_blob of block " << id;
-    return false;
-  }
-  Crypto::Hash sigHash = Crypto::cn_fast_hash(ba.data(), ba.size());
-
-  // Verify ML-DSA-65 signature.
   CryptoPQ::DsaPublicKey spendPub;
   std::copy(spendPubBytes.begin(), spendPubBytes.end(), spendPub.begin());
-  CryptoPQ::DsaSignature sig;
-  std::copy(b.signature.begin(), b.signature.end(), sig.begin());
-  if (!CryptoPQ::dsa_verify(spendPub, sigHash.data, sizeof(sigHash.data), sig)) {
-    logger(Logging::ERROR, Logging::BRIGHT_RED) << "ML-DSA block signature mismatch in block "
-      << id << " at height " << height;
-    return false;
-  }
 
   // Identity-bound mining: the coinbase reward recipient MUST be the block
   // signer. The single coinbase output's spendCommit must equal
-  // spendCommit(signerSpendPub, coinbaseRho(signerSpendPub, height)) — so the
+  // spendCommit(signerSpendPub, coinbaseRho(signerSpendPub, height, 0)) — so the
   // reward can only ever be spent by the same ML-DSA key that signed the block.
-  // This makes pools/botnets require sharing the spend secret (no separation of
-  // "who mines" from "who is paid"). The coinbase has a single, undivided output
-  // (one signature, minimal size) — enforced by prevalidate_miner_transaction.
+  // This blocks unsigned reward redirection. A custodial operator can still
+  // retain the key, sign candidate jobs, and pay workers off-chain. The coinbase
+  // has a single, undivided output — enforced by prevalidate_miner_transaction.
   if (b.baseTransaction.outputs.size() != 1 ||
-      b.baseTransaction.outputs[0].target.type() != typeid(PqOutput)) {
-    logger(ERROR, BRIGHT_RED) << "Block " << id << " coinbase must be a single PqOutput";
+      b.baseTransaction.outputs[0].target.type() != typeid(CoinbaseOutput)) {
+    logger(ERROR, BRIGHT_RED) << "Block " << id << " coinbase must be a single CoinbaseOutput";
     return false;
   }
-  const PqOutput& cbOut = boost::get<PqOutput>(b.baseTransaction.outputs[0].target);
-  CryptoPQ::Rho cbRho = CryptoPQ::coinbaseRho(spendPub, height);
+  const CoinbaseOutput& cbOut = boost::get<CoinbaseOutput>(b.baseTransaction.outputs[0].target);
+  CryptoPQ::Rho cbRho = CryptoPQ::coinbaseRho(spendPub, height, 0);
   CryptoPQ::Hash256 expectedCommit = CryptoPQ::spendCommit(spendPub, cbRho);
   if (std::memcmp(cbOut.spendCommit.data, expectedCommit.data(), 32) != 0) {
     logger(ERROR, BRIGHT_RED) << "Block " << id << " at height " << height
@@ -1605,6 +1460,10 @@ bool Blockchain::switch_to_alternative_blockchain(const std::list<Crypto::Hash>&
 
   sendMessage(BlockchainMessage(ChainSwitchMessage(std::move(blocksFromCommonRoot))));
 
+  // A successful reorg means we adopted a competing chain — any prior
+  // finality-fork wedge is resolved. Clear the operator warning.
+  m_finalityForkState = FinalityForkState{};
+
   logger(INFO, BRIGHT_GREEN) << "REORGANIZE SUCCESS! on height: " << split_height
     << ", new blockchain size: " << m_db.getChainHeight();
   return true;
@@ -1625,9 +1484,19 @@ bool Blockchain::handle_alternative_block(const Block& b, const Crypto::Hash& id
     return false;
   }
 
-  if (!m_checkpoints.is_alternative_block_allowed(getCurrentBlockchainHeight(), block_height)) {
+  const uint32_t chainLen = getCurrentBlockchainHeight();
+  if (!m_checkpoints.is_alternative_block_allowed(chainLen, block_height)) {
     logger(TRACE) << "Block with id: " << id << "\n can't be accepted for alternative chain, "
-      << "block height: " << block_height << "\n blockchain height: " << getCurrentBlockchainHeight();
+      << "block height: " << block_height << "\n blockchain height: " << chainLen;
+    // If the refusal was the node-local finality rule (not the below-last-
+    // checkpoint rule), snapshot the fork for operator messaging/recovery. The
+    // block is still refused — this only records why, it does not change the
+    // decision. The peer-split hint and the WARNING with peer counts are added
+    // by the protocol layer via bvc.m_finality_fork.
+    if (m_checkpoints.is_finality_violation(chainLen, block_height)) {
+      recordFinalityFork(chainLen, block_height, id);
+      bvc.m_finality_fork = true;
+    }
     bvc.m_verification_failed = true;
     return false;
   }
@@ -1727,7 +1596,7 @@ bool Blockchain::handle_alternative_block(const Block& b, const Crypto::Hash& id
     }
 
     Crypto::Hash proof_of_work = NULL_HASH;
-    if (!checkProofOfWork(m_cn_context, bei.bl, current_diff, proof_of_work, alt_chain, true)) {
+    if (!checkProofOfWork(m_cn_context, bei.bl, current_diff, proof_of_work)) {
       logger(INFO, BRIGHT_RED) << "Block with id: " << Common::podToHex(id)
         << "\n for alternative chain, has not enough proof of work: " << proof_of_work
         << "\n expected difficulty: " << current_diff;
@@ -2165,20 +2034,24 @@ bool Blockchain::checkPqInputs(const Transaction& tx, uint32_t* pmax_used_block_
         TransactionEntry te = transactionByIndex(TransactionIndex{block, slot});
         if (in.prevOutIndex < te.tx.outputs.size()) {
           const TransactionOutput& o = te.tx.outputs[in.prevOutIndex];
-          if (o.target.type() == typeid(PqOutput) ||
-              o.target.type() == typeid(PqHiddenOutput)) {
-            // Maturity: a PQ output (coinbase reward, a genesis Treasury Reserve batch,
-            // or any output with a non-zero unlockHeight) can only be spent once
-            // its PER-OUTPUT lock has elapsed. Gating is on the referenced
-            // output's unlockHeight, not the producing tx's, so one tx can lock
-            // some outputs while leaving others (e.g. change) spendable.
-            // Unmatured → treat as unresolved so checkPqTransactionInputs rejects
-            // with "referenced output does not exist".
+          // Accept PqOutput (regular TX), CoinbaseOutput (coinbase/treasury),
+          // and PqHiddenOutput (v2 hidden amount) as spendable references.
+          const bool isPq = (o.target.type() == typeid(PqOutput));
+          const bool isCb = (o.target.type() == typeid(CoinbaseOutput));
+          const bool isHidden = (o.target.type() == typeid(PqHiddenOutput));
+          if (isPq || isCb || isHidden) {
+            // Maturity: outputs with a non-zero unlockHeight (coinbase reward,
+            // a genesis Treasury Reserve batch, or any timelock) can only be
+            // spent once their PER-OUTPUT lock has elapsed. Gating is on the
+            // referenced output's unlockHeight, not the producing tx's, so one
+            // tx can lock some outputs while leaving others (e.g. change)
+            // spendable. Unmatured → treat as unresolved so
+            // checkPqTransactionInputs rejects.
             if (is_tx_spendheight_unlocked(o.unlockHeight)) {
               r.exists = true;
-              r.isPqOutput = true;
+              r.isPqOutput = true;  // "spendable by a PQ input" — true for both types
               r.isCoinbase = (slot == 0);  // coinbase is always tx slot 0
-              if (o.target.type() == typeid(PqHiddenOutput)) {
+              if (isHidden) {
                 // Hidden (v2) reference: no plain amount; the stored value
                 // commitment feeds the spender's balance statement.
                 const PqHiddenOutput& ho = boost::get<PqHiddenOutput>(o.target);
@@ -2188,7 +2061,8 @@ bool Blockchain::checkPqInputs(const Transaction& tx, uint32_t* pmax_used_block_
                 r.valueCommit = ho.valueCommit;
               } else {
                 r.amount = o.amount;
-                r.spendCommit = boost::get<PqOutput>(o.target).spendCommit;
+                r.spendCommit = isPq ? boost::get<PqOutput>(o.target).spendCommit
+                                     : boost::get<CoinbaseOutput>(o.target).spendCommit;
               }
               if (block > maxRefHeight) maxRefHeight = block;
             }
@@ -2233,9 +2107,11 @@ uint64_t Blockchain::pqReferencedInputAmount(const Transaction& tx) {
     if (!m_db.getTxIndex(in.prevTxid, block, slot)) continue;
     try {
       TransactionEntry te = transactionByIndex(TransactionIndex{block, slot});
-      if (in.prevOutIndex < te.tx.outputs.size() &&
-          te.tx.outputs[in.prevOutIndex].target.type() == typeid(PqOutput)) {
-        sum += te.tx.outputs[in.prevOutIndex].amount;
+      if (in.prevOutIndex < te.tx.outputs.size()) {
+        const auto& tgt = te.tx.outputs[in.prevOutIndex].target;
+        if (tgt.type() == typeid(PqOutput) || tgt.type() == typeid(CoinbaseOutput)) {
+          sum += te.tx.outputs[in.prevOutIndex].amount;
+        }
       }
     } catch (const std::exception&) {
       // unresolved (checkPqInputs already rejected such a tx); contributes 0
@@ -2483,7 +2359,14 @@ bool Blockchain::pushBlock(const Block& blockData, const std::vector<Transaction
   Crypto::Hash proof_of_work = NULL_HASH;
   
   const bool inCheckpoint = m_checkpoints.is_in_checkpoint_zone(newHeight);
-  if (inCheckpoint) {
+  if (newHeight == 0) {
+    // Genesis is trusted by definition — its signature is an all-zero
+    // placeholder that no key signs. Skip PoW/signature here exactly as
+    // validate_block_signature skips the signature at height 0. (DiscretePower
+    // verifies the ML-DSA signature inside checkProofOfWork, so genesis must be
+    // exempted here rather than relying on a trivial difficulty pass.)
+  }
+  else if (inCheckpoint) {
     if (!m_checkpoints.check_block(newHeight, blockHash)) {
       logger(ERROR, BRIGHT_RED) << "CHECKPOINT VALIDATION FAILED";
       bvc.m_verification_failed = true;
@@ -2553,15 +2436,6 @@ bool Blockchain::pushBlock(const Block& blockData, const std::vector<Transaction
   TransactionIndex transactionIndex = {newHeight, 0};
   bool blockTxnActive = false;
 
-  auto trimBlobsToActiveChain = [&]() {
-    if (!m_no_blobs) {
-      const uint32_t chainHeight = m_db.getChainHeight();
-      if (m_blobs.size() > chainHeight) {
-        m_blobs.resize(chainHeight);
-      }
-    }
-  };
-
   auto abortCurrentBlockTxn = [&]() {
     if (blockTxnActive && m_db.hasNestedTxn()) {
       m_db.abortNestedWriteTxn();
@@ -2569,7 +2443,6 @@ bool Blockchain::pushBlock(const Block& blockData, const std::vector<Transaction
     } else if (m_db.hasActiveTxn() && m_batchCount == 0) {
       m_db.abortTxn();
     }
-    trimBlobsToActiveChain();
   };
 
   auto abortEntireBatchTxn = [&]() {
@@ -2579,7 +2452,6 @@ bool Blockchain::pushBlock(const Block& blockData, const std::vector<Transaction
     }
     m_db.abortTxn();
     m_batchCount = 0;
-    trimBlobsToActiveChain();
   };
 
   try {
@@ -2820,15 +2692,6 @@ bool Blockchain::pushBlock(BlockEntry& block, const Crypto::Hash& blockHash) {
   m_db.putBlockData(height, blockBlob.data(), blockBlob.size());
 
   m_db.putHashHeight(blockHash, height);
-
-  BinaryArray hashBlob;
-  if (!get_block_hashing_blob(block.bl, hashBlob)) {
-    logger(ERROR, BRIGHT_RED) << "Failed to get_block_hashing_blob of block " << blockHash;
-  }
-  m_db.putHashingBlob(height, hashBlob.data(), hashBlob.size());
-  if (!m_no_blobs) {
-    m_blobs.push_back(hashBlob);
-  }
 
   m_db.putTimestamp(block.bl.timestamp, blockHash);
 
@@ -3127,7 +2990,6 @@ void Blockchain::removeLastBlock() {
   m_db.removeTxEntriesForBlock(height, txCount);
   m_db.removeBlockData(height);
   m_db.removeHashHeight(blockHash);
-  m_db.removeHashingBlob(height);
   m_db.removeGeneratedTxCount(height);
 
   m_db.removeTimestamp(meta.timestamp, blockHash);
@@ -3136,10 +2998,6 @@ void Blockchain::removeLastBlock() {
 
   if (ownTxn) {
     m_db.commitTxn();
-  }
-
-  if (!m_no_blobs && !m_blobs.empty()) {
-    m_blobs.pop_back();
   }
 }
 
@@ -3177,6 +3035,77 @@ void Blockchain::rollbackBlockchainTo(uint32_t height) {
       removeLastBlock();
     }
   }
+}
+
+// ─── first-seen finality: fork detection state + operator recovery ───────────
+
+void Blockchain::recordFinalityFork(uint32_t chainLen, uint32_t altBlockHeight,
+                                    const Crypto::Hash& altBlockId) {
+  // Caller holds m_blockchain_lock and has established altBlockHeight >= 1.
+  const uint32_t localTipHeight = chainLen - 1;
+  const uint32_t divergence = altBlockHeight - 1; // last common ancestor
+  if (m_finalityForkState.active) {
+    // Keep the deepest divergence and the highest competing block seen while
+    // the wedge persists (alt blocks arrive one at a time).
+    m_finalityForkState.divergenceHeight = std::min(m_finalityForkState.divergenceHeight, divergence);
+    if (altBlockHeight >= m_finalityForkState.competingTipHeight) {
+      m_finalityForkState.competingTipHeight = altBlockHeight;
+      m_finalityForkState.competingTipHash = altBlockId;
+    }
+  } else {
+    m_finalityForkState.active = true;
+    m_finalityForkState.divergenceHeight = divergence;
+    m_finalityForkState.competingTipHeight = altBlockHeight;
+    m_finalityForkState.competingTipHash = altBlockId;
+  }
+  m_finalityForkState.localTipHeight = localTipHeight;
+  m_finalityForkState.localTipHash = getTailId();
+  m_finalityForkState.refusedDepth = localTipHeight - m_finalityForkState.divergenceHeight;
+}
+
+FinalityForkState Blockchain::getFinalityForkState() {
+  std::lock_guard<decltype(m_blockchain_lock)> lk(m_blockchain_lock);
+  return m_finalityForkState;
+}
+
+bool Blockchain::resyncToMajority(std::string& message) {
+  std::lock_guard<decltype(m_blockchain_lock)> lk(m_blockchain_lock);
+
+  // Refuse unless a finality fork is currently flagged. This is the safety rule
+  // that keeps recovery from being repurposed to force an ordinary deep reorg by
+  // hand — the very hole first-seen finality closes.
+  if (!m_finalityForkState.active) {
+    message = "no finality fork is currently flagged; refusing to roll back";
+    return false;
+  }
+
+  const uint32_t target = m_finalityForkState.divergenceHeight; // last common ancestor
+  const uint32_t tipBefore = m_db.getChainHeight() - 1;
+  if (!(target < tipBefore)) {
+    message = "divergence height is not below the current tip; nothing to roll back";
+    return false;
+  }
+
+  logger(WARNING, BRIGHT_YELLOW)
+    << "FINALITY RECOVERY: operator-confirmed resync_to_majority. Rolling back from tip "
+    << tipBefore << ":" << getTailId() << " to divergence height " << target
+    << " (" << (tipBefore - target) << " blocks popped), then resuming sync.";
+
+  rollbackBlockchainTo(target);
+
+  const uint32_t tipAfter = m_db.getChainHeight() - 1;
+  logger(WARNING, BRIGHT_YELLOW)
+    << "FINALITY RECOVERY: new tip " << tipAfter << ":" << getTailId()
+    << ". Node will now sync the majority chain from its peers.";
+
+  // Clear the warning; if we are still on a minority fork the next refused reorg
+  // re-arms it, but after this rollback the majority chain no longer forks below
+  // the finality depth so normal sync adopts it.
+  m_finalityForkState = FinalityForkState{};
+
+  message = "rolled back to height " + std::to_string(target)
+    + "; resyncing to majority";
+  return true;
 }
 
 bool Blockchain::checkUpgradeHeight(const UpgradeDetector& upgradeDetector) {
@@ -3306,6 +3235,15 @@ bool Blockchain::resolvePqAccountNumber(uint32_t blockHeight, uint32_t txIndex,
   std::lock_guard<std::recursive_mutex> lk(m_blockchain_lock);
   const uint32_t chainHeight = m_db.getChainHeight();
   if (blockHeight >= chainHeight || txIndex > std::numeric_limits<uint16_t>::max()) {
+    return false;
+  }
+  // Finality gate: an account number is only resolvable (payable) once its
+  // registration is buried past first-seen finality (CRYPTONOTE_FINALITY_DEPTH).
+  // Below that horizon a reorg could still repoint (blockHeight, txIndex) to a
+  // different registration, so we refuse to hand out keys — the payer's wallet
+  // treats it as "not yet resolvable". The owner can still display their own
+  // number immediately (that path renders from the owner's keys, not this lookup).
+  if (static_cast<uint64_t>(blockHeight) + parameters::CRYPTONOTE_FINALITY_DEPTH >= chainHeight) {
     return false;
   }
   try {

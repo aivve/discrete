@@ -53,7 +53,10 @@ struct BinaryVariantTagGetter: boost::static_visitor<uint8_t> {
   // KeyOutput stub — should never be serialised on Discrete.
   uint8_t operator()(const CryptoNote::KeyOutput&) { throw std::runtime_error("KeyOutput not allowed in Discrete"); }
   uint8_t operator()(const CryptoNote::PqOutput&) { return  0x10; }
-  uint8_t operator()(const CryptoNote::PqHiddenOutput&) { return  0x11; }
+  // CoinbaseOutput: stripped form (spendCommit only), tag 0x11.
+  uint8_t operator()(const CryptoNote::CoinbaseOutput&) { return  0x11; }
+  // PqHiddenOutput: v2 hidden amount (DRAFT), tag 0x12 (0x11 is the coinbase).
+  uint8_t operator()(const CryptoNote::PqHiddenOutput&) { return  0x12; }
   uint8_t operator()(const CryptoNote::Transaction&) { return  0xcc; }
   uint8_t operator()(const CryptoNote::Block&) { return  0xbb; }
 };
@@ -102,6 +105,14 @@ void getVariantValue(CryptoNote::ISerializer& serializer, uint8_t tag, CryptoNot
     break;
   }
   case 0x11: {
+    // Stripped coinbase output — spendCommit only, no kemCt/encPayload.
+    CryptoNote::CoinbaseOutput v;
+    serializer(v, "data");
+    out = v;
+    break;
+  }
+  case 0x12: {
+    // Phase 2 hidden-amount output (DRAFT wire).
     CryptoNote::PqHiddenOutput v;
     serializer(v, "data");
     out = v;
@@ -199,7 +210,7 @@ void serialize(TransactionPrefix& txP, ISerializer& serializer) {
     // The v1 wire is FROZEN: no fee field, and hidden outputs must not appear.
     for (const auto& out : txP.outputs) {
       if (out.target.type() == typeid(PqHiddenOutput)) {
-        throw std::runtime_error("Hidden output (0x11) requires transaction version 2");
+        throw std::runtime_error("Hidden output (0x12) requires transaction version 2");
       }
     }
     if (serializer.type() == ISerializer::INPUT) {
@@ -311,30 +322,17 @@ void serialize(TransactionOutput& output, ISerializer& serializer) {
 
 void serialize(TransactionOutputTarget& output, ISerializer& serializer) {
   if (serializer.type() == ISerializer::OUTPUT) {
-    // Write 0x10 (PqOutput) or 0x11 (PqHiddenOutput). KeyOutput (0x2) is never written.
-    if (output.type() == typeid(CryptoNote::PqHiddenOutput)) {
-      uint8_t tag = 0x11;
-      serializer.binary(&tag, sizeof(tag), "type");
-      serializer(boost::get<CryptoNote::PqHiddenOutput>(output), "data");
-    } else {
-      uint8_t tag = 0x10;
-      serializer.binary(&tag, sizeof(tag), "type");
-      serializer(boost::get<CryptoNote::PqOutput>(output), "data");
-    }
+    // Tags: 0x10 PqOutput, 0x11 CoinbaseOutput, 0x12 PqHiddenOutput.
+    // KeyOutput (0x2) throws in the tag getter. Dispatch is by variant type.
+    BinaryVariantTagGetter tagGetter;
+    uint8_t tag = boost::apply_visitor(tagGetter, output);
+    serializer.binary(&tag, sizeof(tag), "type");
+    VariantSerializer visitor(serializer, "data");
+    boost::apply_visitor(visitor, output);
   } else {
     uint8_t tag;
     serializer.binary(&tag, sizeof(tag), "type");
-    if (tag == 0x10) {
-      CryptoNote::PqOutput v;
-      serializer(v, "data");
-      output = v;
-    } else if (tag == 0x11) {
-      CryptoNote::PqHiddenOutput v;
-      serializer(v, "data");
-      output = v;
-    } else {
-      throw std::runtime_error("Only PQ outputs (tags 0x10/0x11) are accepted in Discrete");
-    }
+    getVariantValue(serializer, tag, output);
   }
 }
 
@@ -345,6 +343,12 @@ void serialize(KeyOutput& /*key*/, ISerializer& /*serializer*/) {
 void serialize(PqOutput& output, ISerializer& serializer) {
   serializePqBlob(output.kemCt,      PQ_KEM_CIPHERTEXT_SIZE, "kem_ct",      serializer);
   serializePqBlob(output.encPayload, PQ_ENC_PAYLOAD_SIZE,    "enc_payload", serializer);
+  serializer(output.spendCommit, "spend_commit");
+}
+
+void serialize(CoinbaseOutput& output, ISerializer& serializer) {
+  // Stripped coinbase output: only the spend commitment.
+  // rho is coinbaseRho(spendPub, height, outputIndex) — publicly recomputable.
   serializer(output.spendCommit, "spend_commit");
 }
 
@@ -445,8 +449,16 @@ void serialize(BlockHeader& header, ISerializer& serializer) {
 
 void serialize(Block& block, ISerializer& serializer) {
   serializeBlockHeader(block, serializer);
-  // All Discrete blocks (PQ from genesis) carry an ML-DSA-65 block signature;
-  // merge-mining parent block is never present.
+  // Every Discrete block (PQ from genesis) carries exactly one ML-DSA-65
+  // DiscretePower PoW signature (DISCRETE_POWER_SIG_LEN bytes), serialized OUTSIDE the
+  // hashing blob. serializePqBlob reads/writes a fixed-size field, so any other
+  // length is rejected at deserialization (a short stream throws; nothing else
+  // can consume the extra bytes). Merge-mining parent block is never present.
+  //
+  // The block ID commits to SHAKE256(signature), which permits a future pruned
+  // storage representation to retain that 32-byte witness. No such database or
+  // wire representation exists today: every serialized block must carry the full
+  // signature, and the finality depth alone is not authorization to discard it.
   serializePqBlob(block.signature, CryptoNote::PQ_SIGNATURE_SIZE, "signature", serializer);
   serializer(block.baseTransaction, "miner_tx");
   serializer(block.transactionHashes, "tx_hashes");

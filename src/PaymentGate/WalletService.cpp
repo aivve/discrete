@@ -290,7 +290,7 @@ void validateAddresses(const std::vector<std::string>& addresses, const CryptoNo
 // Resolve an address-or-index selector to the wallet's canonical address string.
 // A pure-decimal selector is an address INDEX (0 = the wallet's primary address,
 // 1.. = deposit subaddress in issue order) and is mapped to wallet.getAddress(index);
-// anything else (a PQ address, a classical address, or an H-I-C / H-I-T-C account
+// anything else (a PQ address, a classical address, or an H-I-A-C / H-I-A-T-C account
 // number) passes through unchanged for the wallet / validateAddress to resolve. This
 // is what lets every per-address RPC accept "address OR index" in the same field.
 std::string canonicalizeAddressSelector(CryptoNote::IWallet& wallet, const std::string& selector) {
@@ -1314,7 +1314,8 @@ std::error_code WalletService::getPqAccountStatus(bool& registered, std::string&
     }
 
     if (registered) {
-      accountNumber = CryptoNote::AccountNumber{blockHeight, txIndex}.toString();
+      accountNumber = CryptoNote::AccountNumber{blockHeight, txIndex}
+                          .toString(greenWallet->pqAccountFingerprint());
     }
   } catch (std::system_error& x) {
     logger(Logging::WARNING, Logging::BRIGHT_YELLOW) << "Error while getting account status: " << x.what();
@@ -1385,7 +1386,7 @@ std::error_code WalletService::createPqDepositAddress(std::string& address, uint
       return make_error_code(CryptoNote::error::INTERNAL_WALLET_ERROR);
     }
 
-    // single-key-index deposit identities are H-I-T-C, which needs the account's
+    // single-key-index deposit identities are H-I-A-T-C, which needs the account's
     // on-chain registration coords (H, I). Resolve them first; require registration.
     uint32_t regH = 0, regI = 0;
     if (gw->getPqDepositScheme() == CryptoNote::PqDepositScheme::SingleKeyIndex) {
@@ -1438,7 +1439,7 @@ std::error_code WalletService::listPqDepositAddresses(std::vector<std::string>& 
       if (rc) {
         return rc;
       }
-      // If unregistered we simply cannot render H-I-T-C; return the empty list.
+      // If unregistered we simply cannot render H-I-A-T-C; return the empty list.
       if (!registered) {
         return std::error_code();
       }
@@ -1461,8 +1462,26 @@ std::error_code WalletService::listPqDepositAddresses(std::vector<std::string>& 
   return std::error_code();
 }
 
-std::error_code WalletService::sendTransaction(const SendTransaction::Request& request, std::string& transactionHash) {
+std::error_code WalletService::sendTransaction(const SendTransaction::Request& request, std::string& transactionHash,
+                                               std::vector<std::string>& paymentProofs) {
+  std::string ignoredTransactionHex;
+  return createTransaction(request, true, transactionHash, ignoredTransactionHex, paymentProofs);
+}
+
+std::error_code WalletService::prepareTransaction(const SendTransaction::Request& request,
+                                                  std::string& transactionHash,
+                                                  std::string& transactionHex,
+                                                  std::vector<std::string>& paymentProofs) {
+  return createTransaction(request, false, transactionHash, transactionHex, paymentProofs);
+}
+
+std::error_code WalletService::createTransaction(const SendTransaction::Request& request, bool relay,
+                                                 std::string& transactionHash,
+                                                 std::string& transactionHex,
+                                                 std::vector<std::string>& paymentProofs) {
   try {
+    paymentProofs.clear();
+    transactionHex.clear();
     System::EventLock lk(readyEvent);
 
     // PQ-native path: destinations are PQ addresses / account numbers, and the
@@ -1525,11 +1544,30 @@ std::error_code WalletService::sendTransaction(const SendTransaction::Request& r
         extra.assign(extraString.begin(), extraString.end());
       }
 
-      CryptoNote::PqSendResult r = gw->sendPqTransfer(recipients, request.fee, request.unlockHeight,
-                                                      extra, sourceAddresses, changeAddress);
+      std::vector<std::string> recipientAddresses;
+      recipientAddresses.reserve(request.transfers.size());
+      for (const auto& transfer : request.transfers) recipientAddresses.push_back(transfer.address);
+      CryptoNote::PqSendResult r = relay
+          ? gw->sendPqTransfer(recipients, request.fee, request.unlockHeight,
+                               extra, sourceAddresses, changeAddress, recipientAddresses)
+          : gw->preparePqTransfer(recipients, request.fee, request.unlockHeight,
+                                  extra, sourceAddresses, changeAddress);
       transactionHash = Common::podToHex(CryptoNote::getObjectHash(r.tx));
-      logger(Logging::DEBUGGING) << "Transaction " << transactionHash << " has been sent";
+      if (!relay) {
+        transactionHex = Common::toHex(CryptoNote::toBinaryArray(r.tx));
+      }
+      paymentProofs.reserve(r.proofs.size());
+      for (const auto& proof : r.proofs)
+        paymentProofs.push_back(CryptoNote::encodePqPaymentProof(proof, currency.isTestnet()));
+      logger(Logging::DEBUGGING) << "Transaction " << transactionHash
+                                 << (relay ? " has been sent" : " has been prepared without relay");
       return std::error_code();
+    }
+
+    if (!relay) {
+      logger(Logging::WARNING, Logging::BRIGHT_YELLOW)
+          << "Raw transaction preparation is unavailable for a non-PQ wallet";
+      return make_error_code(CryptoNote::error::WRONG_PARAMETERS);
     }
 
     validateAddresses(request.sourceAddresses, currency, logger);
@@ -1558,7 +1596,8 @@ std::error_code WalletService::sendTransaction(const SendTransaction::Request& r
   } catch (const CryptoNote::PqSendError& e) {
     // Map the builder's failure to a specific, self-explanatory wallet error code so
     // the client sees the reason instead of a bare "Internal error occurred".
-    logger(Logging::WARNING, Logging::BRIGHT_YELLOW) << "Error while sending transaction: " << e.what();
+    logger(Logging::WARNING, Logging::BRIGHT_YELLOW) << "Error while "
+        << (relay ? "sending" : "preparing") << " transaction: " << e.what();
     switch (e.code) {
       case CryptoNote::PqSendErrorCode::InsufficientFunds:
         return make_error_code(CryptoNote::error::INSUFFICIENT_FUNDS);
@@ -1573,14 +1612,112 @@ std::error_code WalletService::sendTransaction(const SendTransaction::Request& r
     }
     return make_error_code(CryptoNote::error::INTERNAL_WALLET_ERROR);
   } catch (std::system_error& x) {
-    logger(Logging::WARNING, Logging::BRIGHT_YELLOW) << "Error while sending transaction: " << x.what();
+    logger(Logging::WARNING, Logging::BRIGHT_YELLOW) << "Error while "
+        << (relay ? "sending" : "preparing") << " transaction: " << x.what();
     return x.code();
   } catch (std::exception& x) {
-    logger(Logging::WARNING, Logging::BRIGHT_YELLOW) << "Error while sending transaction: " << x.what();
+    logger(Logging::WARNING, Logging::BRIGHT_YELLOW) << "Error while "
+        << (relay ? "sending" : "preparing") << " transaction: " << x.what();
     return make_error_code(CryptoNote::error::INTERNAL_WALLET_ERROR);
   }
 
   return std::error_code();
+}
+
+std::error_code WalletService::getPaymentProofs(const std::string& transactionHash,
+                                                std::vector<PaymentProofRpcEntry>& entries) {
+  try {
+    const Crypto::Hash txid = parseHash(transactionHash, logger);
+    auto* gw = dynamic_cast<CryptoNote::WalletGreen*>(&wallet);
+    if (!gw) return make_error_code(CryptoNote::error::INTERNAL_WALLET_ERROR);
+    CryptoNote::SentPaymentRecord record;
+    if (!gw->copyPaymentProofs(txid, record)) {
+      entries.clear();
+      return std::error_code();
+    }
+    std::string state = "unknown";
+    try {
+      const auto observed = wallet.getTransaction(txid).transaction;
+      state = observed.blockHeight == CryptoNote::WALLET_UNCONFIRMED_TRANSACTION_HEIGHT ? "pool" : "confirmed";
+    } catch (...) {
+      // Absence is ambiguous: a pre-relay crash or relay error can leave a valid orphan record.
+    }
+    entries.clear();
+    entries.reserve(record.recipients.size());
+    for (const auto& entry : record.recipients)
+      entries.push_back(PaymentProofRpcEntry{entry.address, entry.amount, entry.proof, state});
+    return std::error_code();
+  } catch (const std::system_error& e) {
+    return e.code();
+  } catch (...) {
+    return make_error_code(CryptoNote::error::INTERNAL_WALLET_ERROR);
+  }
+}
+
+std::error_code WalletService::deletePaymentProof(const std::string& transactionHash,
+                                                  uint32_t recipientIndex,
+                                                  bool confirm, bool& deleted) {
+  try {
+    if (!confirm) return make_error_code(CryptoNote::error::WRONG_PARAMETERS);
+    const Crypto::Hash txid = parseHash(transactionHash, logger);
+    auto* gw = dynamic_cast<CryptoNote::WalletGreen*>(&wallet);
+    if (!gw) return make_error_code(CryptoNote::error::INTERNAL_WALLET_ERROR);
+    const std::size_t index = recipientIndex == (std::numeric_limits<uint32_t>::max)()
+                                  ? static_cast<std::size_t>(-1) : recipientIndex;
+    deleted = gw->deletePaymentProofs(txid, index);
+    return std::error_code();
+  } catch (const std::system_error& e) {
+    return e.code();
+  } catch (...) {
+    return make_error_code(CryptoNote::error::INTERNAL_WALLET_ERROR);
+  }
+}
+
+std::error_code WalletService::exportPaymentProof(const std::string& transactionHash,
+                                                  uint32_t recipientIndex,
+                                                  std::string& recordHex) {
+  try {
+    const Crypto::Hash txid = parseHash(transactionHash, logger);
+    auto* gw = dynamic_cast<CryptoNote::WalletGreen*>(&wallet);
+    if (!gw) return make_error_code(CryptoNote::error::INTERNAL_WALLET_ERROR);
+    CryptoNote::SentPaymentRecord record;
+    if (!gw->copyPaymentProofs(txid, record)) {
+      recordHex.clear();
+      return std::error_code();
+    }
+    if (recipientIndex != (std::numeric_limits<uint32_t>::max)()) {
+      if (recipientIndex >= record.recipients.size())
+        return make_error_code(CryptoNote::error::WRONG_PARAMETERS);
+      record.recipients = {record.recipients[recipientIndex]};
+    }
+    const std::string bytes = CryptoNote::PaymentProofArchive::encodeRecord(
+        currency.genesisBlockHash(), txid, record);
+    recordHex = Common::toHex(bytes.data(), bytes.size());
+    return std::error_code();
+  } catch (const std::system_error& e) {
+    return e.code();
+  } catch (...) {
+    return make_error_code(CryptoNote::error::INTERNAL_WALLET_ERROR);
+  }
+}
+
+std::error_code WalletService::importPaymentProof(const std::string& recordHex,
+                                                  std::string& transactionHash) {
+  try {
+    std::vector<uint8_t> bytes;
+    if (!Common::fromHex(recordHex, bytes))
+      return make_error_code(CryptoNote::error::WRONG_PARAMETERS);
+    auto* gw = dynamic_cast<CryptoNote::WalletGreen*>(&wallet);
+    if (!gw) return make_error_code(CryptoNote::error::INTERNAL_WALLET_ERROR);
+    const Crypto::Hash txid = gw->importPaymentProofs(
+        std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
+    transactionHash = Common::podToHex(txid);
+    return std::error_code();
+  } catch (const std::system_error& e) {
+    return e.code();
+  } catch (...) {
+    return make_error_code(CryptoNote::error::INTERNAL_WALLET_ERROR);
+  }
 }
 
 std::error_code WalletService::getUnconfirmedTransactionHashes(const std::vector<std::string>& addresses, std::vector<std::string>& transactionHashes) {
@@ -1638,12 +1775,12 @@ std::error_code WalletService::validateAddress(const std::string& address, bool&
     System::EventLock lk(readyEvent);
 
     // Accept any selector form: a numeric index resolves to one of our addresses,
-    // then a PQ address / H-I-C / H-I-T-C account number is recognized. Discrete is
+    // then a PQ address / H-I-A-C / H-I-A-T-C account number is recognized. Discrete is
     // PQ-only — the classical base58 ECC address form is never valid.
     const std::string resolved = canonicalizeAddressSelector(wallet, address);
 
     if (CryptoNote::validateAddress(resolved, currency)) {
-      // A PQ address or an H-I-C / H-I-T-C account number: valid. Its spend/view
+      // A PQ address or an H-I-A-C / H-I-A-T-C account number: valid. Its spend/view
       // authority is not a classical 32-byte keypair (PQ keys are large; account-
       // number keys live on-chain), so only echo the normalized address.
       isValid = true;

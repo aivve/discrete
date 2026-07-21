@@ -131,7 +131,7 @@ and a k=6 membership witness).
    - Abelian `pqringct` as an external reference point (reference only, no
      code reuse: their repos carry no license); their production q / ranks /
      proof sizes also sanity-check our parameter selection.
-5. **Wire design**: hidden-output tag (0x11) layout, `spendCommit` extension
+5. **Wire design**: hidden-output tag (0x12) layout, `spendCommit` extension
    to bind `valueCommitRoot`, encPayload growth (denomination indexes +
    openings), signing-digest changes — per `docs/PQ-WIRE-FROZEN.md` process.
 6. **Constant-time / side-channel pass** — the samplers and NTT here are

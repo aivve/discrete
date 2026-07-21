@@ -1,19 +1,19 @@
-// Copyright (c) 2026, The Karbo developers
+// Copyright (c) 2026, The Discrete developers
 //
-// This file is part of Karbo.
+// This file is part of Discrete.
 //
-// Karbo is free software: you can redistribute it and/or modify
+// Discrete is free software: you can redistribute it and/or modify
 // it under the terms of the GNU Lesser General Public License as published by
 // the Free Software Foundation, either version 3 of the License, or
 // (at your option) any later version.
 //
-// Karbo is distributed in the hope that it will be useful,
+// Discrete is distributed in the hope that it will be useful,
 // but WITHOUT ANY WARRANTY; without even the implied warranty of
 // MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
 // GNU Lesser General Public License for more details.
 //
 // You should have received a copy of the GNU Lesser General Public License
-// along with Karbo.  If not, see <http://www.gnu.org/licenses/>.
+// along with Discrete.  If not, see <http://www.gnu.org/licenses/>.
 
 #pragma once
 
@@ -48,15 +48,6 @@ public:
   WalletLedger& state() { return m_state; }
   const WalletLedger& state() const { return m_state; }
 
-  // Deliver the genesis coinbase to the scanner. Block 0 never arrives through
-  // the synchronizer: every consumer cursor (SynchronizationState) is pre-seeded
-  // with the genesis hash as already-known, so queryBlocks starts after it. A
-  // classical chain could ignore that (its genesis coinbase pays no one), but the
-  // Discrete genesis carries the Treasury Reserve, so the wallet scans the frozen
-  // genesis transaction locally when the consumer is created. Idempotent — the
-  // WalletLedger dedupes by outpoint nullifier — so every open/reset may call it.
-  void scanGenesisBlock(const Transaction& genesisTx, uint64_t genesisTimestamp);
-
   // IBlockchainConsumer
   SynchronizationStart getSyncStart() override;
   void onBlockchainDetach(uint32_t height) override;
@@ -71,6 +62,7 @@ private:
   // Scan one transaction (given its reader) at a height + block timestamp; returns
   // true if owned. timestamp is 0 for mempool transactions.
   bool scanReader(const ITransactionReader& reader, uint32_t height, uint64_t timestamp);
+  void removeUnconfirmedFromState(const Crypto::Hash& transactionHash);
 
   WalletLedger        m_state;
   SynchronizationStart m_syncStart;

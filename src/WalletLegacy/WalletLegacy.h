@@ -57,6 +57,8 @@
 #include "Wallet/WalletLedgerConsumer.h"
 #include "Wallet/PqTransactionBuilder.h"
 #include "Wallet/PqSender.h"
+#include "Wallet/SentPaymentsStore.h"
+#include "Wallet/PaymentProofArchive.h"
 
 #include <Logging/LoggerRef.h>
 
@@ -114,7 +116,19 @@ public:
   // Throws on a tracking wallet, insufficient funds, or relay failure.
   PqSendResult sendPqTransfer(const std::vector<PqSendOutput>& recipients,
                               uint64_t fee = 0, uint64_t unlockHeight = 0,
-                              const std::vector<uint8_t>& extra = {});
+                              const std::vector<uint8_t>& extra = {},
+                              const std::vector<std::string>& recipientAddresses = {});
+  // Build and sign through the same sender without relay or wallet-state changes.
+  PqSendResult preparePqTransfer(const std::vector<PqSendOutput>& recipients,
+                                 uint64_t fee = 0, uint64_t unlockHeight = 0,
+                                 const std::vector<uint8_t>& extra = {});
+  const SentPaymentRecord* getPaymentProofs(const Crypto::Hash& txid) const;
+  bool copyPaymentProofs(const Crypto::Hash& txid, SentPaymentRecord& record) const;
+  void exportPaymentProofs(const Crypto::Hash& txid, const std::string& path,
+                           std::size_t recipientIndex = static_cast<std::size_t>(-1));
+  Crypto::Hash importPaymentProofs(const std::string& path);
+  bool deletePaymentProofs(const Crypto::Hash& txid,
+                           std::size_t recipientIndex = static_cast<std::size_t>(-1));
 
   // Net amount of one transaction split by subaddress index T (SingleKeyIndex
   // attribution; both 0 and PQ_PRIMARY_DEPOSIT mean the primary address). Empty
@@ -141,6 +155,9 @@ public:
   virtual TransactionId sendTransaction(const WalletLegacyTransfer& transfer, uint64_t fee, const std::string& extra = "", uint64_t ignoredPrivacyWidth = 0, uint64_t unlockHeightstamp = 0) override;
   virtual TransactionId sendTransaction(const std::vector<WalletLegacyTransfer>& transfers, uint64_t fee, const std::string& extra = "", uint64_t ignoredPrivacyWidth = 0, uint64_t unlockHeightstamp = 0) override;
   virtual TransactionId sendTransaction(const std::vector<WalletLegacyTransfer>& transfers, const std::list<TransactionOutputInformation>& selectedOuts, uint64_t fee, const std::string& extra = "", uint64_t ignoredPrivacyWidth = 0, uint64_t unlockHeightstamp = 0) override;
+  virtual std::string prepareRawTransaction(TransactionId& transactionId, const WalletLegacyTransfer& transfer, uint64_t fee, const std::string& extra = "", uint64_t ignoredPrivacyWidth = 0, uint64_t unlockHeightstamp = 0) override;
+  virtual std::string prepareRawTransaction(TransactionId& transactionId, const std::vector<WalletLegacyTransfer>& transfers, uint64_t fee, const std::string& extra = "", uint64_t ignoredPrivacyWidth = 0, uint64_t unlockHeightstamp = 0) override;
+  virtual std::string prepareRawTransaction(TransactionId& transactionId, const std::vector<WalletLegacyTransfer>& transfers, const std::list<TransactionOutputInformation>& selectedOuts, uint64_t fee, const std::string& extra = "", uint64_t ignoredPrivacyWidth = 0, uint64_t unlockHeightstamp = 0) override;
   virtual std::error_code cancelTransaction(size_t transactionId) override;
 
   virtual bool getTransactionInformation(const Crypto::Hash& transactionHash, TransactionInformation& info,
@@ -208,6 +225,12 @@ private:
   // m_pqTrackingKeys instead of a spend secret.
   std::unique_ptr<WalletLedgerConsumer> m_pqConsumer;
   std::unique_ptr<PqTrackingKeys> m_pqTrackingKeys;
+
+  // Payer-side recipient labels captured at send time (the counterparty address is
+  // not recoverable from PQ output scanning). Keyed by txid, surfaced through the
+  // legacy transfer accessors so the History view can show who a payment went to.
+  // Serialized into the wallet's encrypted cache; dropped on reset, as in Karbo.
+  SentPaymentsStore m_sentPayments;
 
   WalletAsyncContextCounter m_asyncContextCounter;
   Tools::ObserverManager<CryptoNote::IWalletLegacyObserver> m_observerManager;

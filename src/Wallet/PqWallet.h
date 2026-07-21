@@ -1,19 +1,19 @@
-// Copyright (c) 2026, The Karbo developers
+// Copyright (c) 2026, The Discrete developers
 //
-// This file is part of Karbo.
+// This file is part of Discrete.
 //
-// Karbo is free software: you can redistribute it and/or modify
+// Discrete is free software: you can redistribute it and/or modify
 // it under the terms of the GNU Lesser General Public License as published by
 // the Free Software Foundation, either version 3 of the License, or
 // (at your option) any later version.
 //
-// Karbo is distributed in the hope that it will be useful,
+// Discrete is distributed in the hope that it will be useful,
 // but WITHOUT ANY WARRANTY; without even the implied warranty of
 // MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
 // GNU Lesser General Public License for more details.
 //
 // You should have received a copy of the GNU Lesser General Public License
-// along with Karbo.  If not, see <http://www.gnu.org/licenses/>.
+// along with Discrete.  If not, see <http://www.gnu.org/licenses/>.
 
 #pragma once
 
@@ -44,13 +44,13 @@ namespace CryptoNote {
 
 // Deposit-wallet scheme, chosen once at container creation and persisted (it
 // changes how deposit keys are derived and how the encPayload routing field is
-// interpreted, so it cannot be a per-run toggle). See docs/WALLETD-PQ.md and the
+// interpreted, so it cannot be a per-run toggle). See https://docs.discrete.cash/#/wallets/walletd-rpc and the
 // deposit-wallet-modes spec.
 enum class PqDepositScheme : uint8_t {
   // Spec 1: one shared ML-KEM view key + a FAMILY of ML-DSA spend keys (one per
   // deposit). Per-deposit spend isolation. DEFAULT. Use case: custodial web wallet.
   AggregatedMultikey = 0,
-  // Spec 2 / H-I-T-C: one view + one spend key; deposits are distinguished by an
+  // Spec 2 / H-I-A-T-C: one view + one spend key; deposits are distinguished by an
   // integer subaddress index T (no per-deposit key, no per-deposit registration).
   // Use case: exchange.
   SingleKeyIndex = 1,
@@ -123,7 +123,7 @@ bool isPqAddressString(const std::string& s);
 // address. On success `out` is fully populated.
 bool parsePqAddress(const std::string& s, PqAddress& out);
 
-// PQ identities reuse the shared CryptoNote::AccountNumber ("H-I-C") format for
+// PQ identities reuse the shared CryptoNote::AccountNumber ("H-I-A-C") format for
 // human-readable account numbers — see include/AccountNumber.h. There is no
 // PQ-specific rendering.
 

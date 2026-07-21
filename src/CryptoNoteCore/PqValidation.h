@@ -1,19 +1,19 @@
-// Copyright (c) 2026, The Karbo developers
+// Copyright (c) 2026, The Discrete developers
 //
-// This file is part of Karbo.
+// This file is part of Discrete.
 //
-// Karbo is free software: you can redistribute it and/or modify
+// Discrete is free software: you can redistribute it and/or modify
 // it under the terms of the GNU Lesser General Public License as published by
 // the Free Software Foundation, either version 3 of the License, or
 // (at your option) any later version.
 //
-// Karbo is distributed in the hope that it will be useful,
+// Discrete is distributed in the hope that it will be useful,
 // but WITHOUT ANY WARRANTY; without even the implied warranty of
 // MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
 // GNU Lesser General Public License for more details.
 //
 // You should have received a copy of the GNU Lesser General Public License
-// along with Karbo.  If not, see <http://www.gnu.org/licenses/>.
+// along with Discrete.  If not, see <http://www.gnu.org/licenses/>.
 
 #pragma once
 
@@ -29,7 +29,7 @@
 
 // Consensus validation for PQ Phase 1 transactions (TRANSACTION_VERSION_1,
 // subtype TX_PQ). Spec §9, amended by the ownership-model fix
-// (docs/PQ-OWNERSHIP-FIX.md). These functions are CONTEXT-FREE: chain-state
+// (https://docs.discrete.cash/#/reference/pq-ownership-model). These functions are CONTEXT-FREE: chain-state
 // lookups (resolving referenced outputs, checking the on-disk nullifier set,
 // height gating) are done by the caller (Blockchain) and fed in here, so the
 // consensus crypto is deterministic and unit-testable in isolation.
@@ -41,7 +41,7 @@ struct PqResolvedInput {
   Crypto::Hash spendCommit;       // referenced output's spendCommit
   uint64_t     amount = 0;        // referenced output amount (plain; 0 if hidden)
   bool         exists = false;    // referenced output was found
-  bool         isPqOutput = false;// referenced target is a PQ output (0x10 or 0x11)
+  bool         isPqOutput = false;// output is spendable by a PQ input (PqOutput 0x10 or CoinbaseOutput 0x11)
   bool         isCoinbase = false;// referenced output is from a coinbase tx
   // v2 (hidden amounts): the referenced output is a PqHiddenOutput; its stored
   // lattice value commitment feeds the spender's balance statement and the
@@ -77,8 +77,8 @@ bool checkPqTransactionSemantic(const Transaction& tx, std::string* error);
 //  - tx_extra carries EXACTLY one PQ account-registration tag (0x05) and EXACTLY
 //    one PoW tag (0x06), and nothing else
 //  - the PoW tag is the last field (so the nonce is the final 8 bytes)
-//  - anti-spam PoW: cn_slow_hash(viewPub || refBlockHash || LE64(nonce)) meets
-//    FREE_REG_POW_TARGET
+//  - anti-spam PoW: yespower(domain || viewPub || spendPub || refBlockHash ||
+//    LE64(nonce)) meets FREE_REG_POW_TARGET
 // Chain-context rules (refBlockHash recency + main-chain, first-reg-wins,
 // per-block count) are enforced by the Blockchain layer.
 // powTarget defaults to parameters::FREE_REG_POW_TARGET; pass a custom value
@@ -86,18 +86,25 @@ bool checkPqTransactionSemantic(const Transaction& tx, std::string* error);
 bool checkFreeRegTransactionSemantic(const Transaction& tx, std::string* error,
                                      uint64_t powTarget = parameters::FREE_REG_POW_TARGET);
 
+// Consensus domain for the free-registration PoW preimage. Binding both public
+// keys prevents one proof for a view key from being replayed with arbitrarily
+// many spend keys. Keep byte-for-byte stable after launch.
+constexpr char FREE_REG_POW_DOMAIN[] = "discrete-pq-free-reg-pow-v1";
+
 // The free-reg anti-spam PoW predicate. Reused by wallet nonce grinding.
 // target defaults to parameters::FREE_REG_POW_TARGET.
 bool checkFreeRegPow(const std::array<uint8_t, 1184>& viewPub,
+                     const std::array<uint8_t, 1952>& spendPub,
                      const Crypto::Hash& refBlockHash, uint64_t nonce,
                      uint64_t target = parameters::FREE_REG_POW_TARGET);
 
-// Grind the free-reg anti-spam PoW: return the smallest nonce such that
-// checkFreeRegPow(viewPub, refBlockHash, nonce, powTarget) holds. Shared by every
+// Grind the free-reg anti-spam PoW: return a nonce such that
+// checkFreeRegPow(viewPub, spendPub, refBlockHash, nonce, powTarget) holds. Shared by every
 // wallet front-end (simplewallet, walletd) so they all grind to the same
 // consensus target. Always terminates (the predicate is satisfiable for some
 // nonce), but the work scales with 1/powTarget.
 uint64_t grindFreeRegPow(const std::array<uint8_t, 1184>& viewPub,
+                         const std::array<uint8_t, 1952>& spendPub,
                          const Crypto::Hash& refBlockHash,
                          uint64_t powTarget = parameters::FREE_REG_POW_TARGET);
 

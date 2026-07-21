@@ -1,19 +1,19 @@
-// Copyright (c) 2026, The Karbo developers
+// Copyright (c) 2026, The Discrete developers
 //
-// This file is part of Karbo.
+// This file is part of Discrete.
 //
-// Karbo is free software: you can redistribute it and/or modify
+// Discrete is free software: you can redistribute it and/or modify
 // it under the terms of the GNU Lesser General Public License as published by
 // the Free Software Foundation, either version 3 of the License, or
 // (at your option) any later version.
 //
-// Karbo is distributed in the hope that it will be useful,
+// Discrete is distributed in the hope that it will be useful,
 // but WITHOUT ANY WARRANTY; without even the implied warranty of
 // MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
 // GNU Lesser General Public License for more details.
 //
 // You should have received a copy of the GNU Lesser General Public License
-// along with Karbo.  If not, see <http://www.gnu.org/licenses/>.
+// along with Discrete.  If not, see <http://www.gnu.org/licenses/>.
 
 #pragma once
 
@@ -76,7 +76,7 @@ constexpr char kReservedShieldedSerial[] = "discrete-pq-serial-v1";
 
 using Rho = std::array<uint8_t, 32>;
 
-// NOTE (ownership-model fix, docs/PQ-OWNERSHIP-FIX.md): the "spend public key"
+// NOTE (ownership-model fix, https://docs.discrete.cash/#/reference/pq-ownership-model): the "spend public key"
 // bound by spendCommit / nullifier / revealed as authPub is the recipient's
 // LONG-TERM ML-DSA-65 spend key (from the address), NOT a per-output key derived
 // from the KEM shared secret. The draft's per-output spend_seed derivation was
@@ -150,14 +150,17 @@ Hash256 spendCommit(const DsaPublicKey& spendPub, const Rho& rho) noexcept;
 Hash256 nullifier(const DsaPublicKey& spendPub, const Rho& rho,
                   const Hash256& prevTxid, uint32_t prevOutIndex) noexcept;
 
-// 5b. coinbaseRho = SHA3-256(domain || spendPub || LE32(height)). The CANONICAL,
-//     publicly-recomputable rho for a coinbase output. Consensus uses it to bind
-//     the coinbase reward recipient to the block signer: the single coinbase
+// 5b. coinbaseRho = SHA3-256(domain || spendPub || LE32(height) || LE32(outputIndex)).
+//     The CANONICAL, publicly-recomputable rho for a coinbase output. Consensus uses
+//     it to bind the coinbase reward recipient to the block signer: each coinbase
 //     output's spendCommit MUST equal spendCommit(signerSpendPub, coinbaseRho),
 //     so the reward can only be spent by the key that signed the block (identity
 //     -bound mining — no pools/botnets without sharing the spend secret). Unique
-//     per (signer, height), so a miner's coinbases get distinct nullifiers.
-Rho coinbaseRho(const DsaPublicKey& spendPub, uint32_t height) noexcept;
+//     per (signer, height, outputIndex), so each coinbase output gets a distinct
+//     nullifier even when the genesis block delivers multiple batches to the same key.
+//     outputIndex is 0 for all normal mined blocks (which have a single output).
+Rho coinbaseRho(const DsaPublicKey& spendPub, uint32_t height,
+                uint32_t outputIndex = 0) noexcept;
 
 // 6. txSigningDigest — amended §8.1 (see UnsignedTx). Binds the whole prefix
 //    minus per-input signatures: version || txType || LE64(unlockHeight) ||

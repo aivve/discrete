@@ -42,6 +42,8 @@ add_executable(PqExtraTests test_pq_extra.cpp)
 add_executable(PqWireTests test_pq_wire.cpp)
 add_executable(PqOutputBuilderTests test_pq_output_builder.cpp)
 add_executable(PqScanTests test_pq_scan.cpp)
+add_executable(PqPaymentProofTests test_pq_payment_proof.cpp)
+add_executable(PqPaymentProofArchiveTests test_payment_proof_archive.cpp)
 add_executable(PqNullifierDbTests test_pq_nullifier_db.cpp)
 add_executable(PqValidationTests test_pq_validation.cpp)
 add_executable(PqChainTests test_pq_chain.cpp)
@@ -55,6 +57,8 @@ add_executable(DenominationsTests test_denominations.cpp)
 add_executable(PqSenderTests test_pq_sender.cpp)
 add_executable(PqLatticeTests test_pq_lattice.cpp)
 add_executable(PqHiddenTests test_pq_hidden.cpp)
+add_executable(PqFinalityTests test_pq_finality.cpp)
+add_executable(PqPowTests test_pq_pow.cpp)
 
 target_link_libraries(IntegrationTests IntegrationTestLibrary Wallet NodeRpcProxy InProcessNode P2P Rpc Http CryptoNoteProtocol Transfers Serialization System CryptoNoteCore Logging Common Crypto BlockchainExplorer Checkpoints gtest Mnemonics upnpc-static ${Boost_LIBRARIES})
 target_link_libraries(NodeRpcProxyTests NodeRpcProxy CryptoNoteCore Rpc Http Serialization System Logging Common Crypto ${Boost_LIBRARIES})
@@ -71,6 +75,8 @@ target_link_libraries(PqExtraTests CryptoNoteCore Serialization System Logging C
 target_link_libraries(PqWireTests CryptoNoteCore Serialization System Logging Common Crypto gtest ${Boost_LIBRARIES})
 target_link_libraries(PqOutputBuilderTests CryptoPq gtest ${Boost_LIBRARIES})
 target_link_libraries(PqScanTests CryptoPq gtest ${Boost_LIBRARIES})
+target_link_libraries(PqPaymentProofTests CryptoPq gtest ${Boost_LIBRARIES})
+target_link_libraries(PqPaymentProofArchiveTests Wallet CryptoNoteCore Serialization System Logging Common Crypto CryptoPq gtest ${Boost_LIBRARIES})
 target_link_libraries(PqNullifierDbTests CryptoNoteCore Serialization System Logging Common Crypto CryptoPq gtest ${Boost_LIBRARIES})
 target_link_libraries(PqValidationTests CryptoNoteCore Serialization System Logging Common Crypto CryptoPq gtest ${Boost_LIBRARIES})
 target_link_libraries(PqChainTests TestGenerator Wallet CryptoNoteCore Serialization System Logging Common Crypto CryptoPq BlockchainExplorer Checkpoints ${Boost_LIBRARIES})
@@ -84,6 +90,8 @@ target_link_libraries(DenominationsTests gtest ${Boost_LIBRARIES})
 target_link_libraries(PqSenderTests Wallet CryptoNoteCore Serialization System Logging Common Crypto CryptoPq gtest ${Boost_LIBRARIES})
 target_link_libraries(PqLatticeTests CryptoPq gtest ${Boost_LIBRARIES})
 target_link_libraries(PqHiddenTests CryptoPq gtest ${Boost_LIBRARIES})
+target_link_libraries(PqFinalityTests Checkpoints CryptoNoteCore Serialization System Logging Common Crypto CryptoPq gtest ${Boost_LIBRARIES})
+target_link_libraries(PqPowTests CryptoNoteCore Serialization System Logging Common Crypto CryptoPq gtest ${Boost_LIBRARIES})
 
 if(MSVC)
   target_link_libraries(SystemTests ws2_32)
@@ -93,6 +101,7 @@ if(MSVC)
   target_link_libraries(NodeRpcProxyTests legacy_stdio_definitions.lib ${OPENSSL_LIBRARIES})
   target_link_libraries(IntegrationTests legacy_stdio_definitions.lib ${OPENSSL_LIBRARIES} ws2_32)
   target_link_libraries(PqExtraTests legacy_stdio_definitions.lib ws2_32)
+  target_link_libraries(PqPaymentProofArchiveTests legacy_stdio_definitions.lib ws2_32)
   target_link_libraries(PqWireTests legacy_stdio_definitions.lib ws2_32)
   target_link_libraries(PqDomainsTests legacy_stdio_definitions.lib ws2_32)
   target_link_libraries(PqNullifierDbTests legacy_stdio_definitions.lib ws2_32)
@@ -106,6 +115,8 @@ if(MSVC)
   target_link_libraries(PqGenesisTests legacy_stdio_definitions.lib ws2_32)
   target_link_libraries(DenominationsTests legacy_stdio_definitions.lib ws2_32)
   target_link_libraries(PqSenderTests legacy_stdio_definitions.lib ws2_32)
+  target_link_libraries(PqFinalityTests legacy_stdio_definitions.lib ws2_32)
+  target_link_libraries(PqPowTests legacy_stdio_definitions.lib ws2_32)
 endif()
 
 if(${CMAKE_SYSTEM_NAME} STREQUAL "Linux" OR APPLE AND NOT ANDROID)
@@ -138,6 +149,8 @@ set_property(TARGET
   PqWireTests
   PqOutputBuilderTests
   PqScanTests
+  PqPaymentProofTests
+  PqPaymentProofArchiveTests
   PqNullifierDbTests
   PqValidationTests
   PqChainTests
@@ -151,6 +164,8 @@ set_property(TARGET
   PqSenderTests
   PqLatticeTests
   PqHiddenTests
+  PqFinalityTests
+  PqPowTests
 PROPERTY FOLDER "tests")
 
 add_dependencies(IntegrationTestLibrary version)
@@ -169,6 +184,8 @@ set_property(TARGET PqExtraTests PROPERTY OUTPUT_NAME "pq_extra_tests")
 set_property(TARGET PqWireTests PROPERTY OUTPUT_NAME "pq_wire_tests")
 set_property(TARGET PqOutputBuilderTests PROPERTY OUTPUT_NAME "pq_output_builder_tests")
 set_property(TARGET PqScanTests PROPERTY OUTPUT_NAME "pq_scan_tests")
+set_property(TARGET PqPaymentProofTests PROPERTY OUTPUT_NAME "pq_payment_proof_tests")
+set_property(TARGET PqPaymentProofArchiveTests PROPERTY OUTPUT_NAME "pq_payment_proof_archive_tests")
 set_property(TARGET PqNullifierDbTests PROPERTY OUTPUT_NAME "pq_nullifier_db_tests")
 set_property(TARGET PqValidationTests PROPERTY OUTPUT_NAME "pq_validation_tests")
 set_property(TARGET PqChainTests PROPERTY OUTPUT_NAME "pq_chain_tests")
@@ -182,6 +199,8 @@ set_property(TARGET DenominationsTests PROPERTY OUTPUT_NAME "denominations_tests
 set_property(TARGET PqSenderTests PROPERTY OUTPUT_NAME "pq_sender_tests")
 set_property(TARGET PqLatticeTests PROPERTY OUTPUT_NAME "pq_lattice_tests")
 set_property(TARGET PqHiddenTests PROPERTY OUTPUT_NAME "pq_hidden_tests")
+set_property(TARGET PqFinalityTests PROPERTY OUTPUT_NAME "pq_finality_tests")
+set_property(TARGET PqPowTests PROPERTY OUTPUT_NAME "pq_pow_tests")
 
 add_test(HashTests hash_tests)
 add_test(HashTargetTests hash_target_tests)
@@ -195,6 +214,8 @@ add_test(PqExtraTests pq_extra_tests)
 add_test(PqWireTests pq_wire_tests)
 add_test(PqOutputBuilderTests pq_output_builder_tests)
 add_test(PqScanTests pq_scan_tests)
+add_test(PqPaymentProofTests pq_payment_proof_tests)
+add_test(PqPaymentProofArchiveTests pq_payment_proof_archive_tests)
 add_test(PqNullifierDbTests pq_nullifier_db_tests)
 add_test(PqValidationTests pq_validation_tests)
 add_test(PqChainTests pq_chain_tests)
@@ -208,6 +229,8 @@ add_test(DenominationsTests denominations_tests)
 add_test(PqSenderTests pq_sender_tests)
 add_test(PqLatticeTests pq_lattice_tests)
 add_test(PqHiddenTests pq_hidden_tests)
+add_test(PqFinalityTests pq_finality_tests)
+add_test(PqPowTests pq_pow_tests)
 # Wallet-sync E2E lives in unit_tests; expose just the PQ integration case under a
 # Pq* name so it joins the regression gate (ctest -R "Pq|Denomination") without
 # pulling in the runtime-broken classical UnitTests suites.

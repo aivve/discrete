@@ -3,6 +3,7 @@
 // Copyright (c) 2016, The Forknote developers
 // Copyright (c) 2018-2023 Conceal Network & Conceal Devs
 // Copyright (c) 2016-2026, The Karbo developers
+// Copyright (c) 2026, The Discrete developers
 //
 // This file is part of Karbo.
 //
@@ -35,7 +36,6 @@
 #include <crypto/random.h>
 #include "BlockchainExplorerData.h"
 #include "Common/Base58.h"
-#include "Common/DnsTools.h"
 #include "Common/Math.h"
 #include "Common/FormatTools.h"
 #include "Common/StringTools.h"
@@ -52,6 +52,7 @@
 #include "CryptoNoteCore/CryptoNoteBasicImpl.h"
 #include "CryptoNoteProtocol/ICryptoNoteProtocolQuery.h"
 #include "PqTxType.h"
+#include "Wallet/PqTransactionBuilder.h"
 #include "P2p/ConnectionContext.h"
 #include "P2p/NetNode.h"
 
@@ -120,7 +121,7 @@ RpcServer::HandlerFunction jsonMethod(bool (RpcServer::*handler)(typename Comman
     if (!cors_domain.empty()) {
       response.addHeader("Access-Control-Allow-Origin", cors_domain);
       response.addHeader("Access-Control-Allow-Headers", "Origin, X-Requested-With, Content-Type, Accept");
-      response.addHeader("Access-Control-Allow-Methods", "POST, GET");
+      response.addHeader("Access-Control-Allow-Methods", "POST, GET, OPTIONS");
     }
     response.setBody(storeToJson(res.data()));
     response.addHeader("Content-Type", "application/json");
@@ -145,7 +146,7 @@ RpcServer::HandlerFunction httpMethod(bool (RpcServer::*handler)(typename Comman
     if (!cors_domain.empty()) {
       response.addHeader("Access-Control-Allow-Origin", cors_domain);
       response.addHeader("Access-Control-Allow-Headers", "Origin, X-Requested-With, Content-Type, Accept");
-      response.addHeader("Access-Control-Allow-Methods", "POST, GET");
+      response.addHeader("Access-Control-Allow-Methods", "POST, GET, OPTIONS");
     }
     response.addHeader("Cache-Control", "no-cache, no-store, must-revalidate");
     response.addHeader("Expires", "0");
@@ -166,7 +167,6 @@ std::unordered_map<std::string, RpcServer::RpcHandler<RpcServer::HandlerFunction
   { "/getblocks.bin", { binMethod<COMMAND_RPC_GET_BLOCKS_FAST>(&RpcServer::on_get_blocks), true } },
   { "/queryblocks.bin", { binMethod<COMMAND_RPC_QUERY_BLOCKS>(&RpcServer::on_query_blocks), true } },
   { "/queryblockslite.bin", { binMethod<COMMAND_RPC_QUERY_BLOCKS_LITE>(&RpcServer::on_query_blocks_lite), true } },
-  { "/get_o_indexes.bin", { binMethod<COMMAND_RPC_GET_TX_GLOBAL_OUTPUTS_INDEXES>(&RpcServer::on_get_indexes), true } },
   { "/get_pool_changes.bin", { binMethod<COMMAND_RPC_GET_POOL_CHANGES>(&RpcServer::on_get_pool_changes), true } },
   { "/get_pool_changes_lite.bin", { binMethod<COMMAND_RPC_GET_POOL_CHANGES_LITE>(&RpcServer::on_get_pool_changes_lite), true } },
 
@@ -188,7 +188,6 @@ std::unordered_map<std::string, RpcServer::RpcHandler<RpcServer::HandlerFunction
   { "/getblocks", { jsonMethod<COMMAND_RPC_GET_BLOCKS_FAST>(&RpcServer::on_get_blocks), false } },
   { "/queryblocks", { jsonMethod<COMMAND_RPC_QUERY_BLOCKS>(&RpcServer::on_query_blocks), false } },
   { "/queryblockslite", { jsonMethod<COMMAND_RPC_QUERY_BLOCKS_LITE>(&RpcServer::on_query_blocks_lite), false } },
-  { "/get_o_indexes", { jsonMethod<COMMAND_RPC_GET_TX_GLOBAL_OUTPUTS_INDEXES>(&RpcServer::on_get_indexes), false } },
   { "/get_pool_changes", { jsonMethod<COMMAND_RPC_GET_POOL_CHANGES>(&RpcServer::on_get_pool_changes), true } },
   { "/get_pool_changes_lite", { jsonMethod<COMMAND_RPC_GET_POOL_CHANGES_LITE>(&RpcServer::on_get_pool_changes_lite), true } },
   { "/get_block_details_by_height", { jsonMethod<COMMAND_RPC_GET_BLOCK_DETAILS_BY_HEIGHT>(&RpcServer::on_get_block_details_by_height), true } },
@@ -199,7 +198,7 @@ std::unordered_map<std::string, RpcServer::RpcHandler<RpcServer::HandlerFunction
   { "/get_transaction_details_by_hashes", { jsonMethod<COMMAND_RPC_GET_TRANSACTIONS_DETAILS_BY_HASHES>(&RpcServer::on_get_transactions_details_by_hashes), true } },
   { "/get_transaction_details_by_hash", { jsonMethod<COMMAND_RPC_GET_TRANSACTION_DETAILS_BY_HASH>(&RpcServer::on_get_transaction_details_by_hash), true } },
   { "/get_transaction_details_by_heights", { jsonMethod<COMMAND_RPC_GET_TRANSACTIONS_DETAILS_BY_HEIGHTS>(&RpcServer::on_get_transactions_details_by_heights), true } },
-  { "/get_raw_transactions_by_heights", { jsonMethod<COMMAND_RPC_GET_TRANSACTIONS_WITH_OUTPUT_GLOBAL_INDEXES_BY_HEIGHTS>(&RpcServer::on_get_transactions_with_output_global_indexes_by_heights), true } },
+  { "/get_wallet_sync_data", { jsonMethod<COMMAND_RPC_GET_WALLET_SYNC_DATA>(&RpcServer::on_get_wallet_sync_data), true } },
   { "/get_transaction_hashes_by_payment_id", { jsonMethod<COMMAND_RPC_GET_TRANSACTION_HASHES_BY_PAYMENT_ID>(&RpcServer::on_get_transaction_hashes_by_paymentid), true } },
   
   // disabled in restricted rpc mode
@@ -317,6 +316,20 @@ size_t RpcServer::getRpcConnectionsCount() {
 
 void RpcServer::processRequest(const CryptoNote::HttpRequest& request, CryptoNote::HttpResponse& response) {
   logger(Logging::TRACE) << "Incoming RPC request to endpoint " << request.getUrl();
+
+  // CORS must be attached before dispatch so preflight and error responses are
+  // readable by browser-based clients such as the block explorer.
+  if (!m_cors_domain.empty()) {
+    response.addHeader("Access-Control-Allow-Origin", m_cors_domain);
+    response.addHeader("Access-Control-Allow-Headers", "Origin, X-Requested-With, Content-Type, Accept");
+    response.addHeader("Access-Control-Allow-Methods", "POST, GET, OPTIONS");
+  }
+
+  if (request.getMethod() == "OPTIONS") {
+    response.setStatus(CryptoNote::HttpResponse::STATUS_200);
+    response.setBody("");
+    return;
+  }
 
   try {
     const std::string url = request.getUrl();
@@ -635,7 +648,7 @@ bool RpcServer::processJsonRpcRequest(const CryptoNote::HttpRequest& request, Cr
     response.addHeader("Access-Control-Allow-Origin", m_cors_domain);
     response.addHeader("Access-Control-Allow-Headers", "Origin, X-Requested-With, Content-Type, Accept");
   }
-  response.addHeader("Access-Control-Allow-Methods", "POST, GET");
+  response.addHeader("Access-Control-Allow-Methods", "POST, GET, OPTIONS");
 
   JsonRpcRequest jsonRequest;
   JsonRpcResponse jsonResponse;
@@ -668,16 +681,16 @@ bool RpcServer::processJsonRpcRequest(const CryptoNote::HttpRequest& request, Cr
       { "gettransactionhashesbypaymentid", { makeMemberMethod(&RpcServer::on_get_transaction_hashes_by_paymentid), true } },
       { "gettransactionsbyhashes", { makeMemberMethod(&RpcServer::on_get_transactions_details_by_hashes), true } },
       { "gettransactionsbyheights", { makeMemberMethod(&RpcServer::on_get_transactions_details_by_heights), true } },
-      { "getrawtransactionsbyheights", { makeMemberMethod(&RpcServer::on_get_transactions_with_output_global_indexes_by_heights), true } },
       { "getcurrencyid", { makeMemberMethod(&RpcServer::on_get_currency_id), true } },
       { "getstatsbyheights", { makeMemberMethod(&RpcServer::on_get_stats_by_heights), false } },
       { "getstatsinrange", { makeMemberMethod(&RpcServer::on_get_stats_by_heights_range), false } },
+      { "checktransactionproof", { makeMemberMethod(&RpcServer::on_check_transaction_proof), true } },
       { "validateaddress", { makeMemberMethod(&RpcServer::on_validate_address), true } },
       { "verifymessage", { makeMemberMethod(&RpcServer::on_verify_message), true } },
-      { "resolveopenalias", { makeMemberMethod(&RpcServer::on_resolve_open_alias), true } },
       { "search", { makeMemberMethod(&RpcServer::on_explorer_search), true } },
-      { "getpqaccount", { makeMemberMethod(&RpcServer::on_get_pq_account), true } },
-      { "resolvepqaccount", { makeMemberMethod(&RpcServer::on_resolve_pq_account), true } },
+      { "getaccountnumber", { makeMemberMethod(&RpcServer::on_get_pq_account), true } },
+      { "resolveaccountnumber", { makeMemberMethod(&RpcServer::on_resolve_pq_account), true } },
+      { "resync_to_majority", { makeMemberMethod(&RpcServer::on_resync_to_majority), true } },
 
     };
 
@@ -783,19 +796,6 @@ bool RpcServer::on_query_blocks_lite(const COMMAND_RPC_QUERY_BLOCKS_LITE::reques
   res.currentHeight = currentHeight;
   res.fullOffset = fullOffset;
   res.status = CORE_RPC_STATUS_OK;
-  return true;
-}
-
-bool RpcServer::on_get_indexes(const COMMAND_RPC_GET_TX_GLOBAL_OUTPUTS_INDEXES::request& req, COMMAND_RPC_GET_TX_GLOBAL_OUTPUTS_INDEXES::response& res) {
-  std::vector<uint32_t> outputIndexes;
-  if (!m_core.get_tx_outputs_gindexs(req.txid, outputIndexes)) {
-    res.status = "Failed";
-    return true;
-  }
-
-  res.o_indexes.assign(outputIndexes.begin(), outputIndexes.end());
-  res.status = CORE_RPC_STATUS_OK;
-  //logger(Logging::TRACE) << "COMMAND_RPC_GET_TX_GLOBAL_OUTPUTS_INDEXES: [" << res.o_indexes.size() << "]";
   return true;
 }
 
@@ -1149,104 +1149,56 @@ bool RpcServer::on_get_transactions_details_by_heights(const COMMAND_RPC_GET_TRA
   return true;
 }
 
-bool RpcServer::on_get_transactions_with_output_global_indexes_by_heights(const COMMAND_RPC_GET_TRANSACTIONS_WITH_OUTPUT_GLOBAL_INDEXES_BY_HEIGHTS::request& req, COMMAND_RPC_GET_TRANSACTIONS_WITH_OUTPUT_GLOBAL_INDEXES_BY_HEIGHTS::response& rsp) {
+bool RpcServer::on_get_wallet_sync_data(const COMMAND_RPC_GET_WALLET_SYNC_DATA::request& req,
+                                        COMMAND_RPC_GET_WALLET_SYNC_DATA::response& rsp) {
   try {
-    std::vector<uint32_t> heights;
-    
-    if (req.range) {
-      if (req.heights.size() != 2) {
-        throw JsonRpc::JsonRpcError{ CORE_RPC_ERROR_CODE_WRONG_PARAM,
-          std::string("The range is set to true but heights size is not equal to 2") };
-      }
-      std::vector<uint32_t> range = req.heights;
-
-      if (range.back() < range.front()) {
-        throw JsonRpc::JsonRpcError{CORE_RPC_ERROR_CODE_WRONG_PARAM,
-          std::string("Invalid heights range: ") + std::to_string(range.front()) + " must be < " + std::to_string(range.back())};
-      }
-
-      if (range.back() - range.front() > BLOCK_LIST_MAX_COUNT) {
-        throw JsonRpc::JsonRpcError{ CORE_RPC_ERROR_CODE_WRONG_PARAM,
-          std::string("Requested blocks count: ") + std::to_string(range.back() - range.front()) + " exceeded max limit of " + std::to_string(BLOCK_LIST_MAX_COUNT) };
-      }
-
-      std::sort(range.begin(), range.end());
-      uint32_t upperBound = std::min(range[1], m_core.getCurrentBlockchainHeight());
-      for (uint32_t i = 0; i < (upperBound - range[0]); i++) {
-        heights.push_back(range[0] + i);
-      }
-    }
-    else {
-      if (req.heights.size() > BLOCK_LIST_MAX_COUNT) {
-        throw JsonRpc::JsonRpcError{ CORE_RPC_ERROR_CODE_WRONG_PARAM,
-          std::string("Requested blocks count: ") + std::to_string(req.heights.size()) + " exceeded max limit of " + std::to_string(BLOCK_LIST_MAX_COUNT) };
-      }
-
-      heights = req.heights;
+    if (req.block_count == 0 || req.block_count > BLOCK_LIST_MAX_COUNT) {
+      throw JsonRpc::JsonRpcError{CORE_RPC_ERROR_CODE_WRONG_PARAM,
+        std::string("block_count must be between 1 and ") + std::to_string(BLOCK_LIST_MAX_COUNT)};
     }
 
-    for (const uint32_t& height : heights) {
-      if (m_core.getCurrentBlockchainHeight() <= height) {
-        throw JsonRpc::JsonRpcError{ CORE_RPC_ERROR_CODE_TOO_BIG_HEIGHT,
-          std::string("To big height: ") + std::to_string(height) + ", current blockchain height = " + std::to_string(m_core.getCurrentBlockchainHeight() - 1) };
-      }
+    uint32_t chainHeight = 0;
+    std::vector<WalletSyncBlockInfo> blocks;
+    if (!m_core.getWalletSyncBlocks(req.start_height, req.block_count, chainHeight, blocks)) {
+      throw JsonRpc::JsonRpcError{CORE_RPC_ERROR_CODE_INTERNAL_ERROR,
+        "Failed to read wallet synchronization snapshot"};
+    }
+    rsp.top_height = chainHeight == 0 ? 0 : chainHeight - 1;
+    rsp.blocks.reserve(blocks.size());
 
-      Crypto::Hash block_hash = m_core.getBlockIdByHeight(height);
-      Block blk;
-      if (!m_core.getBlockByHash(block_hash, blk)) {
-        throw JsonRpc::JsonRpcError{ CORE_RPC_ERROR_CODE_INTERNAL_ERROR, "Internal error: can't get block by height " + std::to_string(height) + '.' };
-      }
-
-      std::vector<Crypto::Hash> txs_ids;
+    for (auto& source : blocks) {
+      wallet_sync_block entry;
+      entry.height = source.height;
+      entry.hash = source.hash;
+      entry.previous_hash = source.block.previousBlockHash;
+      entry.timestamp = source.block.timestamp;
+      entry.transactions.reserve(source.transactions.size() + (req.include_miner_txs ? 1 : 0));
 
       if (req.include_miner_txs) {
-        txs_ids.reserve(blk.transactionHashes.size() + 1);
-        txs_ids.push_back(getObjectHash(blk.baseTransaction));
-      }
-      else {
-        txs_ids.reserve(blk.transactionHashes.size());
-      }
-      if (!blk.transactionHashes.empty()) {
-        txs_ids.insert(txs_ids.end(), blk.transactionHashes.begin(), blk.transactionHashes.end());
+        wallet_sync_transaction coinbase;
+        coinbase.transaction = static_cast<const TransactionPrefix&>(source.block.baseTransaction);
+        coinbase.hash = getObjectHash(source.block.baseTransaction);
+        coinbase.coinbase = true;
+        entry.transactions.push_back(std::move(coinbase));
       }
 
-      std::vector<Crypto::Hash>::const_iterator ti = txs_ids.begin();
-
-      std::vector<std::pair<Transaction, std::vector<uint32_t>>> txs;
-      std::list<Crypto::Hash> missed;
-
-      if (!txs_ids.empty()) {
-        if (!m_core.getTransactionsWithOutputGlobalIndexes(txs_ids, missed, txs)) {
-          throw JsonRpc::JsonRpcError{ CORE_RPC_ERROR_CODE_INTERNAL_ERROR, "Error getting transactions with output global indexes" };
-        }
-
-        for (const auto &txi : txs) {
-          rsp.transactions.push_back(tx_with_output_global_indexes());
-          tx_with_output_global_indexes &e = rsp.transactions.back();
-
-          e.hash = *ti++;
-          e.block_hash = block_hash;
-          e.height = height;
-          e.timestamp = blk.timestamp;
-          e.transaction = *static_cast<const TransactionPrefix*>(&txi.first);
-          e.output_indexes = txi.second;
-          e.fee = is_coinbase(txi.first) ? 0 : getInputAmount(txi.first) - getOutputAmount(txi.first);
-        }
+      for (size_t index = 0; index < source.transactions.size(); ++index) {
+        wallet_sync_transaction txEntry;
+        txEntry.transaction = static_cast<const TransactionPrefix&>(source.transactions[index]);
+        txEntry.hash = source.block.transactionHashes[index];
+        txEntry.coinbase = false;
+        entry.transactions.push_back(std::move(txEntry));
       }
 
-      for (const auto& miss_tx : missed) {
-        rsp.missed_txs.push_back(Common::podToHex(miss_tx));
-      }
+      rsp.blocks.push_back(std::move(entry));
     }
+  } catch (const JsonRpc::JsonRpcError&) {
+    throw;
+  } catch (const std::exception& e) {
+    throw JsonRpc::JsonRpcError{CORE_RPC_ERROR_CODE_INTERNAL_ERROR,
+      "Error: " + std::string(e.what())};
   }
-  catch (std::system_error& e) {
-    throw JsonRpc::JsonRpcError{ CORE_RPC_ERROR_CODE_INTERNAL_ERROR, e.what() };
-    return false;
-  }
-  catch (std::exception& e) {
-    throw JsonRpc::JsonRpcError{ CORE_RPC_ERROR_CODE_INTERNAL_ERROR, "Error: " + std::string(e.what()) };
-    return false;
-  }
+
   rsp.status = CORE_RPC_STATUS_OK;
   return true;
 }
@@ -1361,15 +1313,49 @@ bool RpcServer::on_get_info(const COMMAND_RPC_GET_INFO::request& req, COMMAND_RP
   }
   res.max_cumulative_block_size = (uint64_t)m_core.currency().maxBlockCumulativeSize(res.height);
 
-  uint32_t rejectDeepReorgDepth = m_core.getRejectDeepReorgDepth();
-  res.deep_reorg_protection = rejectDeepReorgDepth > 0;
-  res.max_reorg_depth = rejectDeepReorgDepth;
-  if (res.deep_reorg_protection && res.height > rejectDeepReorgDepth) {
-    res.finalized_height = res.height - 1 - rejectDeepReorgDepth;
+  // First-seen finality is always on locally (from genesis). max_reorg_depth
+  // is now the fixed consensus constant CRYPTONOTE_FINALITY_DEPTH.
+  uint32_t finalityDepth = m_core.getFinalityDepth();
+  res.deep_reorg_protection = true;
+  res.max_reorg_depth = finalityDepth;
+  if (res.height > finalityDepth) {
+    res.finalized_height = res.height - 1 - finalityDepth;
     res.finalized_hash = Common::podToHex(m_core.getBlockIdByHeight(res.finalized_height));
   } else {
     res.finalized_height = 0;
     res.finalized_hash = std::string();
+  }
+
+  // Finality-fork warning (operator messaging). peer_split and the hint are human
+  // heuristics computed live from peer-advertised heights — never validity inputs.
+  CryptoNote::FinalityForkState fork = m_core.getFinalityForkState();
+  res.finality_fork_warning = fork.active;
+  res.divergence_height = fork.active ? fork.divergenceHeight : 0;
+  if (fork.active) {
+    res.local_tip = std::to_string(fork.localTipHeight) + ":" + Common::podToHex(fork.localTipHash);
+    res.competing_tip = std::to_string(fork.competingTipHeight) + ":" + Common::podToHex(fork.competingTipHash);
+
+    size_t peersOnCompeting = 0, peersTotal = 0;
+    std::vector<CryptoNote::CryptoNoteConnectionContext> conns;
+    if (m_protocolQuery.getConnections(conns)) {
+      for (const auto& c : conns) {
+        ++peersTotal;
+        if (c.m_remote_blockchain_height >= fork.competingTipHeight) {
+          ++peersOnCompeting;
+        }
+      }
+    }
+    res.peer_split = std::to_string(peersOnCompeting) + "/" + std::to_string(peersTotal);
+    // Casual, reassuring guidance - never an alarming assertion. The out-of-band
+    // explorer check is the safeguard: it stops a node that is correctly refusing
+    // an attacker's chain from being rolled back onto it.
+    res.finality_hint = "usually just a brief connectivity hiccup; check the tip on the official "
+                        "block explorer, and if this node is behind run resync_to_majority --confirm to rejoin the main chain";
+  } else {
+    res.local_tip = std::string();
+    res.competing_tip = std::string();
+    res.peer_split = std::string();
+    res.finality_hint = std::string();
   }
 
   res.status = CORE_RPC_STATUS_OK;
@@ -1609,6 +1595,27 @@ bool RpcServer::on_stop_daemon(const COMMAND_RPC_STOP_DAEMON::request& req, COMM
   return true;
 }
 
+bool RpcServer::on_resync_to_majority(const COMMAND_RPC_RESYNC_TO_MAJORITY::request& req, COMMAND_RPC_RESYNC_TO_MAJORITY::response& res) {
+  // Mutating admin action — never available on restricted RPC.
+  if (m_restricted_rpc) {
+    res.status = "Method disabled";
+    res.rolled_back_to = 0;
+    return false;
+  }
+  // Explicit operator confirmation is mandatory; recovery is never automatic.
+  if (!req.confirm) {
+    res.status = "refused: set \"confirm\": true to run recovery (this pops local blocks and re-syncs)";
+    res.rolled_back_to = 0;
+    return false;
+  }
+
+  std::string message;
+  bool ok = m_core.resyncToMajority(message); // refuses unless a finality fork is flagged
+  res.status = (ok ? std::string(CORE_RPC_STATUS_OK) + ": " : std::string("refused: ")) + message;
+  res.rolled_back_to = ok ? m_core.getCurrentBlockchainHeight() - 1 : 0;
+  return ok;
+}
+
 bool RpcServer::on_get_peer_list(const COMMAND_RPC_GET_PEER_LIST::request& req, COMMAND_RPC_GET_PEER_LIST::response& res) {
   if (m_restricted_rpc) {
     res.status = "Method disabled";
@@ -1784,15 +1791,11 @@ bool RpcServer::on_get_transactions_pool_raw(const COMMAND_RPC_GET_RAW_TRANSACTI
   auto pool = m_core.getMemoryPool();
 
   for (const auto& txd : pool) {
-    res.transactions.push_back(tx_with_output_global_indexes());
-    tx_with_output_global_indexes &e = res.transactions.back();
-
+    res.transactions.push_back(wallet_sync_transaction());
+    wallet_sync_transaction &e = res.transactions.back();
     e.hash = txd.id;
-    e.height = boost::value_initialized<uint32_t>();
-    e.block_hash = boost::value_initialized<Crypto::Hash>();
-    e.timestamp = txd.receiveTime;
+    e.coinbase = false;
     e.transaction = *static_cast<const TransactionPrefix*>(&txd.tx);
-    e.fee = txd.fee;
   }
   res.status = CORE_RPC_STATUS_OK;
   return true;
@@ -1986,9 +1989,113 @@ bool RpcServer::on_get_block_timestamp_by_height(const COMMAND_RPC_GET_BLOCK_TIM
   return true;
 }
 
+bool RpcServer::on_check_transaction_proof(
+    const COMMAND_RPC_CHECK_TRANSACTION_PROOF::request& req,
+    COMMAND_RPC_CHECK_TRANSACTION_PROOF::response& res) {
+  Crypto::Hash transactionId;
+  if (!parse_hash256(req.transaction_id, transactionId)) {
+    throw JsonRpc::JsonRpcError{
+        CORE_RPC_ERROR_CODE_WRONG_PARAM, "Failed to parse transaction ID"};
+  }
+
+  ResolvedRecipient recipient;
+  PqAddress address;
+  if (decodePqAddress(req.destination_address, m_core.currency().isTestnet(), address)) {
+    recipient.viewPub = address.viewPub;
+    recipient.spendPub = address.spendPub;
+  } else {
+    AccountNumber account;
+    uint32_t subaddressIndex = 0;
+    uint32_t wantFingerprint = 0;
+    const bool hasSubaddress = AccountNumber::fromStringWithIndex(
+        req.destination_address, account, subaddressIndex, wantFingerprint);
+    if (!hasSubaddress && !AccountNumber::fromString(req.destination_address, account, wantFingerprint)) {
+      throw JsonRpc::JsonRpcError{
+          CORE_RPC_ERROR_CODE_WRONG_PARAM, "Failed to parse destination address"};
+    }
+    if (!m_core.resolvePqAccountNumber(
+            account.blockHeight, account.txIndex,
+            recipient.viewPub, recipient.spendPub)) {
+      throw JsonRpc::JsonRpcError{
+          CORE_RPC_ERROR_CODE_WRONG_PARAM, "Destination account number was not found"};
+    }
+    // Failsafe: the resolved keys must fingerprint to the A embedded in the number.
+    const uint32_t gotFingerprint = pqAccountFingerprint(
+        m_core.currency().isTestnet(),
+        recipient.spendPub.data(), recipient.spendPub.size(),
+        recipient.viewPub.data(), recipient.viewPub.size());
+    if (gotFingerprint != wantFingerprint) {
+      throw JsonRpc::JsonRpcError{
+          CORE_RPC_ERROR_CODE_WRONG_PARAM,
+          "Destination account fingerprint does not match the on-chain keys"};
+    }
+    recipient.subaddrIndexT = hasSubaddress ? subaddressIndex : 0;
+  }
+
+  PqPaymentProof proof;
+  if (!decodePqPaymentProof(req.signature, m_core.currency().isTestnet(), proof)) {
+    throw JsonRpc::JsonRpcError{
+        CORE_RPC_ERROR_CODE_WRONG_PARAM, "Payment proof decoding error"};
+  }
+
+  std::vector<Crypto::Hash> transactionIds{transactionId};
+  std::list<Transaction> transactions;
+  std::list<Crypto::Hash> missedTransactions;
+  m_core.getTransactions(transactionIds, transactions, missedTransactions, true);
+  if (!missedTransactions.empty() || transactions.size() != 1) {
+    throw JsonRpc::JsonRpcError{
+        CORE_RPC_ERROR_CODE_WRONG_PARAM,
+        "Couldn't find transaction " + req.transaction_id};
+  }
+
+  res.signature_valid = false;
+  res.received_amount = 0;
+  res.outputs.clear();
+  res.output_indices.clear();
+  res.confirmations = 0;
+
+  try {
+    const Transaction& transaction = transactions.front();
+    if (transaction.txType != TX_PQ) {
+      res.status = CORE_RPC_STATUS_OK;
+      return true;
+    }
+    const PqPaymentProofTransaction proofTransaction =
+        makePqPaymentProofTransaction(transaction);
+    CryptoPQ::Hash256 expectedGenesis{};
+    const Crypto::Hash genesis = m_core.currency().genesisBlockHash();
+    std::memcpy(expectedGenesis.data(), genesis.data, expectedGenesis.size());
+
+    res.received_amount = verifyPqPaymentProof(
+        proof, expectedGenesis, proofTransaction, recipient);
+    res.signature_valid = true;
+    res.output_indices.reserve(proof.entries.size());
+    res.outputs.reserve(proof.entries.size());
+    for (const PqPaymentProofEntry& entry : proof.entries) {
+      res.output_indices.push_back(entry.outputIndex);
+      res.outputs.push_back(transaction.outputs[entry.outputIndex]);
+    }
+  } catch (const PqPaymentProofError&) {
+    res.status = CORE_RPC_STATUS_OK;
+    return true;
+  }
+
+  Crypto::Hash blockHash;
+  uint32_t blockHeight = 0;
+  if (m_core.getBlockContainingTx(transactionId, blockHash, blockHeight)) {
+    const uint32_t chainHeight = m_core.getCurrentBlockchainHeight();
+    if (chainHeight > blockHeight) {
+      res.confirmations = chainHeight - blockHeight;
+    }
+  }
+
+  res.status = CORE_RPC_STATUS_OK;
+  return true;
+}
+
 bool RpcServer::on_validate_address(const COMMAND_RPC_VALIDATE_ADDRESS::request& req, COMMAND_RPC_VALIDATE_ADDRESS::response& res) {
   // Discrete is PQ-only: valid forms are a bech32m PQ address (this network's HRP)
-  // or an H-I-C / H-I-T-C account number. The classical base58 ECC form is never valid.
+  // or an H-I-A-C / H-I-A-T-C account number. The classical base58 ECC form is never valid.
   CryptoNote::PqAddress pq;
   CryptoNote::AccountNumber acct;
   uint32_t subaddrIndex = 0;
@@ -2017,27 +2124,6 @@ bool RpcServer::on_verify_message(const COMMAND_RPC_VERIFY_MESSAGE::request& req
   return true;
 }
 
-bool RpcServer::on_resolve_open_alias(const COMMAND_RPC_RESOLVE_OPEN_ALIAS::request& req, COMMAND_RPC_RESOLVE_OPEN_ALIAS::response& res) {
-
-#ifndef __ANDROID__
-  try {
-    res.address = Common::resolveAlias(req.url);
-
-    // The alias must resolve to a PQ address on this network (bech32m HRP check).
-    CryptoNote::PqAddress pq;
-    if (!CryptoNote::decodePqAddress(res.address, m_core.currency().isTestnet(), pq)) {
-      throw JsonRpc::JsonRpcError{ CORE_RPC_ERROR_CODE_INTERNAL_ERROR, "Address \"" + res.address + "\" is invalid" };
-    }
-  }
-  catch (std::exception& e) {
-    throw JsonRpc::JsonRpcError{ CORE_RPC_ERROR_CODE_WRONG_PARAM, "Couldn't resolve alias: " + std::string(e.what()) };
-    return true;
-  }
-#endif
-
-  res.status = CORE_RPC_STATUS_OK;
-  return true;
-}
 
 bool RpcServer::on_get_pq_account(const COMMAND_RPC_GET_PQ_ACCOUNT::request& req,
                                   COMMAND_RPC_GET_PQ_ACCOUNT::response& res) {
@@ -2056,6 +2142,15 @@ bool RpcServer::on_get_pq_account(const COMMAND_RPC_GET_PQ_ACCOUNT::request& req
   res.registered = m_core.getPqAccountNumber(getPqAccountIdentityHash(viewPub, spendPub), blockHeight, txIndex);
   res.block_height = res.registered ? blockHeight : 0;
   res.tx_index = res.registered ? txIndex : 0;
+  if (res.registered) {
+    // Render the full H-I-A-C number from the caller's own keys. This does NOT go
+    // through resolvePqAccountNumber, so the owner sees their number as soon as the
+    // registration is confirmed — even before it is final and payable by others.
+    const uint32_t fp = pqAccountFingerprint(m_core.currency().isTestnet(),
+                                             spendPub.data(), spendPub.size(),
+                                             viewPub.data(), viewPub.size());
+    res.account_number = AccountNumber{blockHeight, txIndex}.toString(fp);
+  }
   res.status = CORE_RPC_STATUS_OK;
   return true;
 }
@@ -2068,6 +2163,10 @@ bool RpcServer::on_resolve_pq_account(const COMMAND_RPC_RESOLVE_PQ_ACCOUNT::requ
   if (res.found) {
     res.view_pub = Common::toHex(viewPub.data(), viewPub.size());
     res.spend_pub = Common::toHex(spendPub.data(), spendPub.size());
+    const uint32_t fp = pqAccountFingerprint(m_core.currency().isTestnet(),
+                                             spendPub.data(), spendPub.size(),
+                                             viewPub.data(), viewPub.size());
+    res.account_number = AccountNumber{req.block_height, req.tx_index}.toString(fp);
   }
   res.status = CORE_RPC_STATUS_OK;
   return true;

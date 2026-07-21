@@ -27,9 +27,11 @@
 #include "Common/Util.h"
 #include "Checkpoints/Checkpoints.h"
 #include "CryptoNoteCore/BlockStats.h"
+#include "CryptoNoteCore/FinalityForkState.h"
 #include "CryptoNoteCore/LMDBBlockchainDB.h"
 #include "CryptoNoteCore/Currency.h"
 #include "CryptoNoteCore/IBlockchainStorageObserver.h"
+#include "CryptoNoteCore/ICore.h"
 #include "CryptoNoteCore/TransactionExtra.h"
 #include "CryptoNoteCore/ITransactionValidator.h"
 #include "CryptoNoteCore/SwappedVector.h"        // kept for migrateFromSwappedVector
@@ -56,8 +58,7 @@ namespace CryptoNote {
   using CryptoNote::BlockInfo;
   class Blockchain : public CryptoNote::ITransactionValidator {
   public:
-    Blockchain(const Currency& currency, tx_memory_pool& tx_pool, Logging::ILogger& logger,
-               uint32_t rejectDeepReorgDepth, bool noBlobs);
+    Blockchain(const Currency& currency, tx_memory_pool& tx_pool, Logging::ILogger& logger);
 
     bool addObserver(IBlockchainStorageObserver* observer);
     bool removeObserver(IBlockchainStorageObserver* observer);
@@ -82,6 +83,9 @@ namespace CryptoNote {
     void setCheckpoints(Checkpoints&& chk_pts) { m_checkpoints = chk_pts; }
     bool getBlocks(uint32_t start_offset, uint32_t count, std::list<Block>& blocks, std::list<Transaction>& txs);
     bool getBlocks(uint32_t start_offset, uint32_t count, std::list<Block>& blocks);
+    bool getWalletSyncBlocks(uint32_t startHeight, uint32_t blockCount,
+                             uint32_t& currentHeight,
+                             std::vector<WalletSyncBlockInfo>& blocks);
     bool getTransactionsWithOutputGlobalIndexes(const std::vector<Crypto::Hash>& txs_ids,
                                                 std::list<Crypto::Hash>& missed_txs,
                                                 std::vector<std::pair<Transaction, std::vector<uint32_t>>>& txs);
@@ -151,7 +155,14 @@ namespace CryptoNote {
     bool isBlockInMainChain(const Crypto::Hash& blockId);
     bool isInCheckpointZone(const uint32_t height);
 
-    bool getHashingBlob(const uint32_t height, BinaryArray& blob);
+    // First-seen finality (see CRYPTONOTE_FINALITY_DEPTH). Snapshot of the last
+    // refused deep reorg, for operator messaging/recovery only — never consulted
+    // by the accept/reject decision.
+    FinalityForkState getFinalityForkState();
+    // Operator-confirmed recovery: pop to just below the detected divergence
+    // height so normal sync can re-adopt the majority chain. Refuses unless a
+    // finality fork is currently flagged. Returns false with a reason otherwise.
+    bool resyncToMajority(std::string& message);
 
     bool getCanonicalAccountRegistrationsCount(uint64_t& count);
 
@@ -251,7 +262,6 @@ namespace CryptoNote {
 
     bool checkProofOfWork(Crypto::cn_context& context, const Block& block,
                            Difficulty currentDiffic, Crypto::Hash& proofOfWork);
-    bool getBlockLongHash(Crypto::cn_context& context, const Block& b, Crypto::Hash& res);
 
   private:
     void invalidateAccountRegistrationsCountCache();
@@ -289,15 +299,12 @@ namespace CryptoNote {
     };
 
     typedef parallel_flat_hash_map<Crypto::Hash, BlockEntry> blocks_ext_by_hash;
-    typedef std::vector<BinaryArray>                         hashing_blobs_container;
 
     // ── LMDB-backed storage ───────────────────────────────────────────────
     LMDBBlockchainDB m_db;
     LMDBBlockView    m_blockView;
 
     // ── In-RAM caches ──────────────────────────────────────────────────────
-    // Mining blob cache (loaded from hashing_blobs table on startup unless --no-blobs)
-    hashing_blobs_container m_blobs;
     // Ephemeral alternative chains (never persisted, rebuilt from P2P each run)
     blocks_ext_by_hash      m_alternative_chains;
     // Orphan blocks index (never persisted, populated during session)
@@ -316,6 +323,11 @@ namespace CryptoNote {
     std::string m_config_folder;
     Checkpoints m_checkpoints;
 
+    // First-seen-finality fork snapshot (operator messaging only, guarded by
+    // m_blockchain_lock). Set when a deep reorg is refused, cleared on a
+    // successful chain switch or operator-confirmed recovery.
+    FinalityForkState m_finalityForkState;
+
     UpgradeDetector m_upgradeDetectorV2;
     UpgradeDetector m_upgradeDetectorV3;
     UpgradeDetector m_upgradeDetectorV4;
@@ -323,8 +335,6 @@ namespace CryptoNote {
     UpgradeDetector m_upgradeDetectorV6;
     UpgradeDetector m_upgradeDetectorV7;
     UpgradeDetector m_upgradeDetectorV8;
-
-    bool m_no_blobs;
 
     uint64_t m_cachedCanonicalAccountRegistrationsCount = 0;
     std::chrono::steady_clock::time_point m_accountRegistrationsCountCacheTime;
@@ -348,11 +358,6 @@ namespace CryptoNote {
     bool handle_alternative_block(const Block& b, const Crypto::Hash& id,
                                    block_verification_context& bvc,
                                    bool sendNewAlternativeBlockMessage = true);
-    bool checkProofOfWork(Crypto::cn_context& context, const Block& block,
-                           Difficulty currentDiffic, Crypto::Hash& proofOfWork,
-                           const std::list<Crypto::Hash>& alt_chain, bool no_blobs = false);
-    bool getBlockLongHash(Crypto::cn_context& context, const Block& b, Crypto::Hash& res,
-                           const std::list<Crypto::Hash>& alt_chain, bool no_blobs = false);
     bool prevalidate_miner_transaction(const Block& b, uint32_t height);
     bool validate_miner_transaction(const Block& b, uint32_t height,
                                      size_t cumulativeBlockSize,
@@ -425,6 +430,10 @@ namespace CryptoNote {
     bool checkCheckpoints(uint32_t& lastValidCheckpointHeight);
     void removeLastBlock();
     bool checkUpgradeHeight(const UpgradeDetector& upgradeDetector);
+    // Snapshot a refused deep reorg into m_finalityForkState (call under
+    // m_blockchain_lock). chainLen is the current chain length (tip height + 1).
+    void recordFinalityFork(uint32_t chainLen, uint32_t altBlockHeight,
+                            const Crypto::Hash& altBlockId);
 
     bool loadTransactions(const Block& block, std::vector<Transaction>& transactions);
     void saveTransactions(const std::vector<Transaction>& transactions);

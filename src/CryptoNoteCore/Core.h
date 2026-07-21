@@ -48,7 +48,7 @@ namespace CryptoNote {
 
   class Core : public ICore, public IMinerHandler, public IBlockchainStorageObserver, public ITxPoolObserver {
    public:
-     Core(const Currency& currency, i_cryptonote_protocol* pprotocol, Logging::ILogger& logger, System::Dispatcher& dispatcher, uint32_t rejectDeepReorgDepth = 0, bool noBlobs = false);
+     Core(const Currency& currency, i_cryptonote_protocol* pprotocol, Logging::ILogger& logger, System::Dispatcher& dispatcher);
      ~Core();
 
      bool on_idle() override;
@@ -127,6 +127,8 @@ namespace CryptoNote {
        uint32_t& start_height, uint32_t& current_height, uint32_t& full_offset, std::vector<BlockFullInfo>& entries) override;
      virtual bool queryBlocksLite(const std::vector<Crypto::Hash>& knownBlockIds, uint64_t timestamp,
        uint32_t& resStartHeight, uint32_t& resCurrentHeight, uint32_t& resFullOffset, std::vector<BlockShortInfo>& entries) override;
+     bool getWalletSyncBlocks(uint32_t startHeight, uint32_t blockCount,
+       uint32_t& currentHeight, std::vector<WalletSyncBlockInfo>& blocks) override;
      virtual Crypto::Hash getBlockIdByHeight(uint32_t height) override;
      void getTransactions(const std::vector<Crypto::Hash>& txs_ids, std::list<Transaction>& txs, std::list<Crypto::Hash>& missed_txs, bool checkTxPool = false) override;
      virtual bool getTransactionsWithOutputGlobalIndexes(const std::vector<Crypto::Hash>& txs_ids, std::list<Crypto::Hash>& missed_txs, std::vector<std::pair<Transaction, std::vector<uint32_t>>>& txs) override;
@@ -142,7 +144,9 @@ namespace CryptoNote {
      void set_cryptonote_protocol(i_cryptonote_protocol* pprotocol);
      void set_checkpoints(Checkpoints&& chk_pts);
      virtual bool isInCheckpointZone(uint32_t height) const override;
-     virtual uint32_t getRejectDeepReorgDepth() const override { return m_checkpoints.getRejectDeepReorgDepth(); }
+     virtual uint32_t getFinalityDepth() const override { return CryptoNote::parameters::CRYPTONOTE_FINALITY_DEPTH; }
+     virtual FinalityForkState getFinalityForkState() override { return m_blockchain.getFinalityForkState(); }
+     virtual bool resyncToMajority(std::string& message) override { return m_blockchain.resyncToMajority(message); }
 
      // Flush any pending batch write txn (e.g. at shutdown).
      bool flushBatch() { return m_blockchain.flushBatch(); }
@@ -188,12 +192,13 @@ namespace CryptoNote {
 
      virtual bool getCanonicalAccountRegistrationsCount(uint64_t& count) override;
 
-     // PQ account registry (concrete; not on ICore).
+     // PQ account registry (backed by the blockchain; declared on ICore so an
+     // in-process node can reach it through the ICore& it holds).
      bool resolvePqAccountNumber(uint32_t blockHeight, uint32_t txIndex,
                                  std::array<uint8_t, TX_EXTRA_PQ_VIEW_PUBKEY_SIZE>& viewPub,
-                                 std::array<uint8_t, TX_EXTRA_PQ_SPEND_PUBKEY_SIZE>& spendPub);
+                                 std::array<uint8_t, TX_EXTRA_PQ_SPEND_PUBKEY_SIZE>& spendPub) override;
      bool getPqAccountNumber(const Crypto::Hash& accountId,
-                             uint32_t& blockHeight, uint32_t& txIndex);
+                             uint32_t& blockHeight, uint32_t& txIndex) override;
 
      bool is_key_image_spent(const Crypto::KeyImage& key_im);
      bool is_key_image_spent(const Crypto::KeyImage& key_im, uint32_t height);

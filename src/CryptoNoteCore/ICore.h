@@ -28,6 +28,8 @@
 #include <CryptoNote.h>
 #include "CryptoNoteCore/BlockStats.h"
 #include "CryptoNoteCore/Difficulty.h"
+#include "CryptoNoteCore/FinalityForkState.h"
+#include "CryptoNoteCore/TransactionExtra.h"  // TX_EXTRA_PQ_*_SIZE for the PQ registry
 
 #include "CryptoNoteCore/MessageQueue.h"
 #include "CryptoNoteCore/BlockchainMessages.h"
@@ -50,6 +52,13 @@ struct Transaction;
 struct KeyInput;
 struct TransactionPrefixInfo;
 struct tx_verification_context;
+
+struct WalletSyncBlockInfo {
+  uint32_t height = 0;
+  Crypto::Hash hash{};
+  Block block;
+  std::vector<Transaction> transactions;
+};
 
 class ICore {
 public:
@@ -91,6 +100,8 @@ public:
     uint32_t& start_height, uint32_t& current_height, uint32_t& full_offset, std::vector<BlockFullInfo>& entries) = 0;
   virtual bool queryBlocksLite(const std::vector<Crypto::Hash>& block_ids, uint64_t timestamp,
     uint32_t& start_height, uint32_t& current_height, uint32_t& full_offset, std::vector<BlockShortInfo>& entries) = 0;
+  virtual bool getWalletSyncBlocks(uint32_t startHeight, uint32_t blockCount,
+    uint32_t& currentHeight, std::vector<WalletSyncBlockInfo>& blocks) { return false; }
 
   virtual Crypto::Hash getBlockIdByHeight(uint32_t height) = 0;
   virtual bool getBlockByHash(const Crypto::Hash &h, Block &blk) = 0;
@@ -146,9 +157,25 @@ public:
   virtual bool getBlockLongHash(Crypto::cn_context &context, const Block& b, Crypto::Hash& res) = 0;
 
   virtual bool isInCheckpointZone(uint32_t height) const = 0;
-  virtual uint32_t getRejectDeepReorgDepth() const = 0;
+  virtual uint32_t getFinalityDepth() const = 0;
+  virtual FinalityForkState getFinalityForkState() = 0;
+  // Operator-confirmed recovery: pop to just below the detected divergence height
+  // and re-sync from the majority. Refuses unless a finality fork is currently
+  // flagged, so it cannot be repurposed to force an ordinary deep reorg by hand.
+  virtual bool resyncToMajority(std::string& message) = 0;
 
   virtual bool getCanonicalAccountRegistrationsCount(uint64_t& count) = 0;
+
+  // PQ account registry. Concrete on Core (backed by the blockchain), but surfaced
+  // on the interface so an in-process node — which holds only an ICore& — can
+  // resolve account numbers for the wallet's send path, exactly as NodeRpcProxy
+  // does over RPC. Without this an embedded-node wallet cannot send to an H-I-A-C /
+  // H-I-A-T-C account number (the INode base stub reports not_supported).
+  virtual bool resolvePqAccountNumber(uint32_t blockHeight, uint32_t txIndex,
+                                      std::array<uint8_t, TX_EXTRA_PQ_VIEW_PUBKEY_SIZE>& viewPub,
+                                      std::array<uint8_t, TX_EXTRA_PQ_SPEND_PUBKEY_SIZE>& spendPub) = 0;
+  virtual bool getPqAccountNumber(const Crypto::Hash& accountId,
+                                  uint32_t& blockHeight, uint32_t& txIndex) = 0;
 };
 
 } //namespace CryptoNote

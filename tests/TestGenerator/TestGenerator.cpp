@@ -34,31 +34,30 @@ using namespace CryptoNote;
 namespace {
 
 // Sign a Discrete block with the miner's ML-DSA-65 spend key.
-// The PoW hash commits to SHA3(signature) via get_signed_block_hashing_blob,
-// so this must be called before each getBlockLongHash attempt.
+// DiscretePower injects this signature throughout the yespower-discrete memory core,
+// so every varied nonce must be re-signed before the PoW is recomputed.
 static void signTestBlock(CryptoNote::Block& blk, const CryptoNote::AccountBase& minerAcc) {
-  CryptoNote::BinaryArray ba;
-  if (!CryptoNote::get_block_hashing_blob(blk, ba)) {
+  std::array<uint8_t, 64> H{};
+  if (!CryptoNote::get_block_pow_header_hash(blk, H)) {
     return;
   }
-  Crypto::Hash h = Crypto::cn_fast_hash(ba.data(), ba.size());
-  CryptoPQ::DsaSignature sig = CryptoPQ::dsa_sign(minerAcc.pqSpendSk(), h.data, sizeof(h.data));
+  std::array<uint8_t, 64> m = CryptoNote::discrete_power_sign_message(H);
+  CryptoPQ::DsaSignature sig = CryptoPQ::dsa_sign(minerAcc.pqSpendSk(), m.data(), m.size());
   blk.signature.assign(sig.begin(), sig.end());
 }
 
-// All Discrete blocks use yespower PoW via Blockchain::getBlockLongHash.
-// `blockchain` must be non-null — if absent, warn once and return false.
+// DiscretePower (CryptoNote::get_block_longhash) is a pure
+// function of the block. The `blockchain` pointer is now only a mode selector:
+// non-null → compute the real yespower-discrete PoW; null → the in-memory generator
+// (TestBlockchainGenerator) that feeds a WalletGreen through the node stub,
+// where PoW is NEVER validated (the wallet trusts its node) and difficulty is 1,
+// so a fast deterministic block-blob hash suffices.
 bool computeBlockLongHashForTest(Crypto::cn_context& context,
                                  const CryptoNote::Block& blk,
                                  Crypto::Hash& res,
                                  CryptoNote::Blockchain* blockchain) {
   (void)context;
   if (blockchain == nullptr) {
-    // No chain sink. This is the in-memory generator (TestBlockchainGenerator) that
-    // feeds blocks to a WalletGreen through the node stub, where PoW is NEVER
-    // validated (the wallet trusts its node) and difficulty is 1. A fast,
-    // deterministic block-blob hash is sufficient here; tests that actually need
-    // real yespower PoW wire setBlockchain().
     CryptoNote::BinaryArray bd;
     if (!CryptoNote::get_block_hashing_blob(blk, bd)) {
       return false;
@@ -66,7 +65,7 @@ bool computeBlockLongHashForTest(Crypto::cn_context& context,
     res = Crypto::cn_fast_hash(bd.data(), bd.size());
     return true;
   }
-  return blockchain->getBlockLongHash(context, blk, res);
+  return CryptoNote::get_block_longhash(blk, res);
 }
 
 }  // namespace
@@ -163,7 +162,7 @@ bool test_generator::constructBlock(CryptoNote::Block& blk, uint32_t height, con
   size_t targetBlockSize = txsSize + getObjectBinarySize(blk.baseTransaction);
   while (true) {
     if (!m_currency.constructMinerTxPq(blk.majorVersion, height, Common::medianValue(blockSizes), alreadyGeneratedCoins, targetBlockSize,
-      totalFee, minerAcc.pqViewPk(), minerAcc.pqSpendPk(), blk.baseTransaction)) {
+      totalFee, minerAcc.pqSpendPk(), blk.baseTransaction)) {
       return false;
     }
 
@@ -213,8 +212,9 @@ bool test_generator::constructBlock(CryptoNote::Block& blk, uint32_t height, con
     }
   }
 
-  // Nonce search. All Discrete blocks use yespower via Blockchain::getBlockLongHash.
-  // The PoW input commits to SHA3(signature), so the block is re-signed each iteration.
+  // Nonce search. All Discrete blocks use DiscretePower via getBlockLongHash.
+  // The signature is injected throughout yespower-discrete, so the block is re-signed
+  // each iteration before its PoW is recomputed.
   blk.nonce = 0;
   Crypto::cn_context context;
   while (true) {
@@ -280,7 +280,7 @@ bool test_generator::constructBlockManually(Block& blk, const Block& prevBlock, 
     blk.baseTransaction.version = TRANSACTION_VERSION_1;
     size_t currentBlockSize = txsSizes + getObjectBinarySize(blk.baseTransaction);
     if (!m_currency.constructMinerTxPq(blk.majorVersion, height, Common::medianValue(blockSizes), alreadyGeneratedCoins, currentBlockSize, 0,
-        minerAcc.pqViewPk(), minerAcc.pqSpendPk(), blk.baseTransaction)) {
+        minerAcc.pqSpendPk(), blk.baseTransaction)) {
       return false;
     }
   }
@@ -354,4 +354,3 @@ void fillNonce(CryptoNote::Block& blk, const Difficulty& diffic,
     if (blk.nonce == 0) blk.timestamp++;
   }
 }
-

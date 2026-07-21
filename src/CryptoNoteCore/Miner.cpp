@@ -331,64 +331,6 @@ namespace CryptoNote
     return true;
   }
   //-----------------------------------------------------------------------------------------------------
-  bool miner::find_nonce_for_given_block(Crypto::cn_context &context, Block& bl, const Difficulty& diffic) {
-
-    unsigned nthreads = std::thread::hardware_concurrency();
-
-    if (nthreads > 0 && diffic > 5) {
-      std::vector<std::future<void>> threads(nthreads);
-      std::atomic<uint32_t> foundNonce;
-      std::atomic<bool> found(false);
-      uint32_t startNonce = Random::randomValue<uint32_t>();
-
-      for (unsigned i = 0; i < nthreads; ++i) {
-        threads[i] = std::async(std::launch::async, [&, i]() {
-          Crypto::cn_context localctx;
-          Crypto::Hash h;
-
-          Block lb(bl); // copy to local block
-
-          for (uint32_t nonce = startNonce + i; !found; nonce += nthreads) {
-            lb.nonce = nonce;
-
-            if (!m_handler.getBlockLongHash(localctx, lb, h)) {
-              return;
-            }
-
-            if (check_hash(h, diffic)) {
-              foundNonce = nonce;
-              found = true;
-              return;
-            }
-          }
-        });
-      }
-
-      for (auto& t : threads) {
-        t.wait();
-      }
-
-      if (found) {
-        bl.nonce = foundNonce.load();
-      }
-
-      return found;
-    } else {
-      for (; bl.nonce != std::numeric_limits<uint32_t>::max(); bl.nonce++) {
-        Crypto::Hash h;
-        if (!m_handler.getBlockLongHash(context, bl, h)) {
-          return false;
-        }
-
-        if (check_hash(h, diffic)) {
-          return true;
-        }
-      }
-    }
-
-    return false;
-  }
-  //-----------------------------------------------------------------------------------------------------
   void miner::on_synchronized()
   {
     if(m_do_mining && !is_mining()) {
@@ -423,7 +365,6 @@ namespace CryptoNote
     uint32_t nonce = m_starter_nonce + th_local_index;
     Difficulty local_diff = 0;
     uint32_t local_template_ver = 0;
-    Crypto::cn_context context;
     Block b;
 
     while(!m_stop)
@@ -453,34 +394,29 @@ namespace CryptoNote
 
       b.nonce = nonce;
 
-      // step 1: sign the block with miner's ML-DSA-65 spend key.
+      // DiscretePower (https://docs.discrete.cash/#/consensus/pow §5): per nonce, sign the
+      // candidate header digest m with the resident hot-account spend key and run
+      // the signature-tape yespower-discrete chain in one shot. discrete_power_prove fills
+      // b.signature and pow. This is identity-bound, delegation-hostile mining:
+      // the reward binds to the signing key. Key handling (mlock / zeroize / hot
+      // sweep / no-echo password) is owned by startPq() and untouched here.
+      Crypto::Hash pow;
       if (!m_pq_keys_set) {
         logger(ERROR) << "PQ miner keys not set — call startPq() before mining.";
         m_stop = true;
       }
       if (!m_stop) {
         try {
-          BinaryArray ba;
-          if (!get_block_hashing_blob(b, ba)) {
-            logger(ERROR) << "get_block_hashing_blob for PQ block signature failed.";
+          BinaryArray blob;
+          if (!get_block_hashing_blob(b, blob)) {
+            logger(ERROR) << "get_block_hashing_blob failed.";
             m_stop = true;
-          } else {
-            Crypto::Hash h = Crypto::cn_fast_hash(ba.data(), ba.size());
-            CryptoPQ::DsaSignature sig = CryptoPQ::dsa_sign(
-                m_pq_spend_sk, h.data, sizeof(h.data));
-            b.signature.assign(sig.begin(), sig.end());
+          } else if (!discrete_power_prove(blob, m_pq_spend_sk, b.signature, pow)) {
+            logger(ERROR) << "discrete_power_prove failed.";
+            m_stop = true;
           }
         } catch (const std::exception& e) {
-          logger(WARNING) << "PQ block signing failed: " << e.what();
-          m_stop = true;
-        }
-      }
-
-      // step 2: get long hash
-      Crypto::Hash pow;
-      if (!m_stop) {
-        if (!m_handler.getBlockLongHash(context, b, pow)) {
-          logger(ERROR) << "getBlockLongHash failed.";
+          logger(WARNING) << "PQ block signing / PoW failed: " << e.what();
           m_stop = true;
         }
       }

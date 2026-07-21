@@ -1,24 +1,27 @@
-// Copyright (c) 2026, The Karbo developers
+// Copyright (c) 2026, The Discrete developers
 //
-// This file is part of Karbo.
+// This file is part of Discrete.
 //
-// Karbo is free software: you can redistribute it and/or modify
+// Discrete is free software: you can redistribute it and/or modify
 // it under the terms of the GNU Lesser General Public License as published by
 // the Free Software Foundation, either version 3 of the License, or
 // (at your option) any later version.
 //
-// Karbo is distributed in the hope that it will be useful,
+// Discrete is distributed in the hope that it will be useful,
 // but WITHOUT ANY WARRANTY; without even the implied warranty of
 // MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
 // GNU Lesser General Public License for more details.
 //
 // You should have received a copy of the GNU Lesser General Public License
-// along with Karbo.  If not, see <http://www.gnu.org/licenses/>.
+// along with Discrete.  If not, see <http://www.gnu.org/licenses/>.
 
 #include "PqValidation.h"
 
+#include <atomic>
 #include <cstring>
+#include <thread>
 #include <unordered_set>
+#include <vector>
 
 #include "CryptoNoteConfig.h"
 #include "CryptoNoteTools.h"
@@ -316,17 +319,25 @@ bool checkPqTransactionSemantic(const Transaction& tx, std::string* error) {
 }
 
 bool checkFreeRegPow(const std::array<uint8_t, 1184>& viewPub,
+                     const std::array<uint8_t, 1952>& spendPub,
                      const Crypto::Hash& refBlockHash, uint64_t nonce,
                      uint64_t target) {
-  // PoW preimage: viewPub(1184) || refBlockHash(32) || LE64(nonce).
+  // Consensus preimage:
+  //   domain || viewPub(1184) || spendPub(1952) || refBlockHash(32) || LE64(nonce)
+  // Binding the complete identity closes the replay where one proof for a view
+  // key could register arbitrarily many different spend keys.
   std::vector<uint8_t> buf;
-  buf.reserve(1184 + 32 + 8);
+  buf.reserve(sizeof(FREE_REG_POW_DOMAIN) - 1 + 1184 + 1952 + 32 + 8);
+  buf.insert(buf.end(), FREE_REG_POW_DOMAIN,
+             FREE_REG_POW_DOMAIN + sizeof(FREE_REG_POW_DOMAIN) - 1);
   buf.insert(buf.end(), viewPub.begin(), viewPub.end());
+  buf.insert(buf.end(), spendPub.begin(), spendPub.end());
   buf.insert(buf.end(), refBlockHash.data, refBlockHash.data + 32);
   for (int i = 0; i < 8; ++i) buf.push_back(static_cast<uint8_t>((nonce >> (8 * i)) & 0xFF));
 
-  // Anti-spam PoW uses yespower (the same memory-hard PoW as block mining),
-  // keyed with a fixed all-zero personalization seed. The preimage already
+  // Anti-spam PoW uses stock yespower through y_slow_hash (N=2048, r=32),
+  // not the signature-tape DiscretePower block algorithm. It is keyed with a
+  // fixed all-zero personalization seed. The preimage already
   // binds viewPub, refBlockHash, and the nonce, so a constant seed is safe.
   Crypto::Hash seed;
   std::memset(&seed, 0, sizeof(seed));
@@ -342,12 +353,48 @@ bool checkFreeRegPow(const std::array<uint8_t, 1184>& viewPub,
 }
 
 uint64_t grindFreeRegPow(const std::array<uint8_t, 1184>& viewPub,
+                         const std::array<uint8_t, 1952>& spendPub,
                          const Crypto::Hash& refBlockHash, uint64_t powTarget) {
-  uint64_t nonce = 0;
-  while (!checkFreeRegPow(viewPub, refBlockHash, nonce, powTarget)) {
-    ++nonce;
+  // The anti-spam PoW is a memory-hard yespower grind with an expected D =
+  // 2^64 / (powTarget + 1) evaluations (~2^17 at the default target). That is
+  // minutes of single-core work, so we fan the nonce search out across all
+  // hardware threads: worker i probes nonces {i, i+T, i+2T, ...} and the first
+  // hit wins. The produced nonce is validated by checkFreeRegPow exactly as
+  // before, so parallelism is purely a client-side speedup and never touches
+  // consensus — any nonce satisfying the target is acceptable, not just the
+  // smallest one.
+  unsigned int threads = std::thread::hardware_concurrency();
+  if (threads == 0) {
+    threads = 1;
   }
-  return nonce;
+
+  std::atomic<bool> found{false};
+  std::atomic<uint64_t> winner{0};
+
+  auto worker = [&](uint64_t start) {
+    for (uint64_t nonce = start; !found.load(std::memory_order_relaxed);
+         nonce += threads) {
+      if (checkFreeRegPow(viewPub, spendPub, refBlockHash, nonce, powTarget)) {
+        // First worker to flip the flag records its nonce; later hits defer.
+        if (!found.exchange(true, std::memory_order_acq_rel)) {
+          winner.store(nonce, std::memory_order_relaxed);
+        }
+        return;
+      }
+    }
+  };
+
+  std::vector<std::thread> pool;
+  pool.reserve(threads - 1);
+  for (unsigned int i = 1; i < threads; ++i) {
+    pool.emplace_back(worker, i);
+  }
+  worker(0);  // Run one worker on the calling thread.
+  for (auto& t : pool) {
+    t.join();
+  }
+
+  return winner.load(std::memory_order_relaxed);
 }
 
 bool checkFreeRegTransactionSemantic(const Transaction& tx, std::string* error, uint64_t powTarget) {
@@ -388,7 +435,7 @@ bool checkFreeRegTransactionSemantic(const Transaction& tx, std::string* error, 
   getPqAccountRegistrationFromExtra(tx.extra, reg);
   getPowTagFromExtra(tx.extra, pow);
 
-  if (!checkFreeRegPow(reg.viewPub, pow.refBlockHash, pow.nonce, powTarget)) {
+  if (!checkFreeRegPow(reg.viewPub, reg.spendPub, pow.refBlockHash, pow.nonce, powTarget)) {
     return fail(error, "TX_FREE_REG: anti-spam PoW not satisfied");
   }
   return true;
@@ -575,7 +622,7 @@ bool checkPqTransactionInputs(const Transaction& tx,
       return fail(error, "referenced output does not exist");
     }
     if (!r.isPqOutput) {
-      return fail(error, "referenced output is not a PqOutput");
+      return fail(error, "referenced output is not spendable by a PQ input");
     }
     if (r.isHidden) {
       // A hidden (v2) output has no plain amount to balance against here.
@@ -620,10 +667,9 @@ bool checkPqTransactionInputs(const Transaction& tx,
   }
   uint64_t fee = sumIn - sumOut;
 
-  // Fee floor: flat minFee plus the tx_extra surcharge. The serialized size of a
-  // PQ tx is dominated by signatures/ciphertexts the user cannot shrink, so it is
-  // not charged; the user-controllable bloat (tx_extra) is. extra.size() is capped
-  // by checkPqTransactionSemantic at MAX_EXTRA_SIZE_PQ, so no overflow is possible.
+  // Fee floor: flat minFee plus the tx_extra surcharge. Input/output counts and
+  // total size are independently consensus-capped; the free-form tx_extra field
+  // is the only component with a separate surcharge.
   if (minFee != 0) {
     uint64_t floor = parameters::pqTxFeeFloor(minFee, tx.extra.size());
     if (fee < floor) {

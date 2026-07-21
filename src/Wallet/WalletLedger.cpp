@@ -1,19 +1,19 @@
-// Copyright (c) 2026, The Karbo developers
+// Copyright (c) 2026, The Discrete developers
 //
-// This file is part of Karbo.
+// This file is part of Discrete.
 //
-// Karbo is free software: you can redistribute it and/or modify
+// Discrete is free software: you can redistribute it and/or modify
 // it under the terms of the GNU Lesser General Public License as published by
 // the Free Software Foundation, either version 3 of the License, or
 // (at your option) any later version.
 //
-// Karbo is distributed in the hope that it will be useful,
+// Discrete is distributed in the hope that it will be useful,
 // but WITHOUT ANY WARRANTY; without even the implied warranty of
 // MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
 // GNU Lesser General Public License for more details.
 //
 // You should have received a copy of the GNU Lesser General Public License
-// along with Karbo.  If not, see <http://www.gnu.org/licenses/>.
+// along with Discrete.  If not, see <http://www.gnu.org/licenses/>.
 
 #include "WalletLedger.h"
 
@@ -59,11 +59,16 @@ void readPod(std::istream& is, T& v) {
 // v2 added PqWalletOutput::unlockHeight. v3 added PqWalletOutput::depositIndex.
 // v4 appended the PqWalletTransaction history. v5 appended PqWalletOutput::spentTxid
 // (the tx that spent each output, so a dropped/rejected spend can be undone).
-// v6 appended PqWalletTransaction::paymentId. v7 appended the v2 hidden-output
-// fields (hidden flag / denomIdx / blindSeed). Older blobs load with the missing
-// fields defaulted (history empty / depositIndex primary / spentTxid zero /
-// paymentId zero / not-hidden) and repopulate on the next rescan.
-constexpr uint8_t kPqStateFormatVersion = 7;
+// v6 appended PqWalletTransaction::paymentId. v8 appends BOTH the v2 hidden-output
+// fields (hidden flag / denomIdx / blindSeed, per output) AND
+// PqWalletTransaction::coinbase (per history row). Older blobs load with the
+// missing fields defaulted (history empty / depositIndex primary / spentTxid
+// zero / paymentId zero / not-hidden / coinbase false) and repopulate on the
+// next rescan. NOTE: version 7 is deliberately skipped/rejected — it was used
+// for two incompatible single-field layouts (hidden-only and coinbase-only)
+// before this merge; a v7 blob is ambiguous, so it is treated as unknown and
+// re-scanned from scratch.
+constexpr uint8_t kPqStateFormatVersion = 8;
 
 }  // namespace
 
@@ -250,7 +255,7 @@ bool WalletLedger::processTransaction(const TransactionPrefix& tx, const Crypto:
   CryptoPQ::Hash256 ih = pqTransactionInputsHash(tx);
   for (uint32_t i = 0; i < tx.outputs.size(); ++i) {
     const TransactionOutput& out = tx.outputs[i];
-    // v2 hidden output (0x11): recognized by ML-KEM decaps + AEAD like a plain
+    // v2 hidden output (wire tag 0x12): recognized by ML-KEM decaps + AEAD like a plain
     // output, but the value comes from the decrypted denomination index and the
     // commitment opening is stored for spend-time balance proofs.
     if (out.target.type() == typeid(PqHiddenOutput)) {
@@ -352,6 +357,72 @@ bool WalletLedger::processTransaction(const TransactionPrefix& tx, const Crypto:
     affected = true;
   }
 
+  // 2b. CoinbaseOutput recognition: no KEM, no decapsulation. For each output at
+  //     index i, check if coinbaseRho(spendPub, height, i) yields a matching
+  //     spendCommit. Works for both normal mined blocks (one output, outputIndex=0)
+  //     and the multi-batch genesis (21 outputs, outputIndex=0..20).
+  if (tx.txType == TX_COINBASE) {
+    for (uint32_t i = 0; i < static_cast<uint32_t>(tx.outputs.size()); ++i) {
+      const TransactionOutput& out = tx.outputs[i];
+      if (out.target.type() != typeid(CoinbaseOutput)) {
+        continue;
+      }
+      const CoinbaseOutput& co = boost::get<CoinbaseOutput>(out.target);
+
+      bool ours = false;
+      CryptoPQ::DsaPublicKey ownerSpendPub = m_spendPub;
+      CryptoPQ::Rho cbRho = CryptoPQ::coinbaseRho(m_spendPub, height, i);
+      CryptoPQ::Hash256 expectedSc = CryptoPQ::spendCommit(m_spendPub, cbRho);
+      if (std::memcmp(expectedSc.data(), co.spendCommit.data, 32) == 0) {
+        ours = true;
+      }
+      if (!ours && m_depositScheme == PqDepositScheme::AggregatedMultikey) {
+        ensureDepositKeys(m_depositCount);
+        for (size_t d = 0; d < m_depositSpendPubs.size(); ++d) {
+          CryptoPQ::Rho dr = CryptoPQ::coinbaseRho(m_depositSpendPubs[d], height, i);
+          CryptoPQ::Hash256 dsc = CryptoPQ::spendCommit(m_depositSpendPubs[d], dr);
+          if (std::memcmp(dsc.data(), co.spendCommit.data, 32) == 0) {
+            ours = true;
+            ownerSpendPub = m_depositSpendPubs[d];
+            cbRho = dr;
+            break;
+          }
+        }
+      }
+      if (!ours) continue;
+
+      CryptoPQ::Hash256 ownTxid;
+      std::memcpy(ownTxid.data(), txid.data, 32);
+      Crypto::Hash nf = toHash(CryptoPQ::nullifier(ownerSpendPub, cbRho, ownTxid, i));
+
+      auto existing = m_byNullifier.find(nf);
+      if (existing != m_byNullifier.end()) {
+        PqWalletOutput& o = m_outputs[existing->second];
+        if (o.height == UNCONFIRMED_HEIGHT && height != UNCONFIRMED_HEIGHT) {
+          o.height = height;
+          o.unlockHeight = out.unlockHeight;
+          affected = true;
+        }
+        continue;
+      }
+
+      PqWalletOutput rec;
+      rec.txid = txid;
+      rec.outputIndex = i;
+      rec.amount = out.amount;
+      rec.rho = cbRho;
+      rec.nullifier = nf;
+      rec.height = height;
+      rec.unlockHeight = out.unlockHeight;
+      rec.spent = false;
+      rec.depositIndex = PQ_PRIMARY_DEPOSIT;
+      m_byNullifier.emplace(nf, m_outputs.size());
+      m_outputs.push_back(rec);
+      credited += rec.amount;
+      affected = true;
+    }
+  }
+
   // 3. Transaction-history row. Upsert by txid so a pool sighting that later
   //    confirms updates in place rather than double-counting.
   auto hit = m_historyByTxid.find(txid);
@@ -368,8 +439,11 @@ bool WalletLedger::processTransaction(const TransactionPrefix& tx, const Crypto:
     h.height = height;
     h.timestamp = timestamp;
     h.outgoing = debited > 0;  // we spent at least one owned output
+    // A credited row from the block's base transaction is a block we mined; the
+    // GUI (History "MINED" label, Mining tab found-block stats) keys off this.
+    h.coinbase = tx.txType == TX_COINBASE;
     // Classic CryptoNote payment id, if the sender put one in tx_extra (used by
-    // exchanges and other CryptoNote-familiar integrations alongside H-I-T-C).
+    // exchanges and other CryptoNote-familiar integrations alongside H-I-A-T-C).
     getPaymentIdFromTxExtra(tx.extra, h.paymentId);
     if (h.outgoing) {
       // All inputs of a TX_PQ we sign are ours, so our input total == debited.
@@ -654,7 +728,7 @@ void WalletLedger::save(std::ostream& os) const {
     writePod(os, o.spentHeight);
     writePod(os, o.depositIndex);
     os.write(reinterpret_cast<const char*>(o.spentTxid.data), 32);  // v5
-    // v7: hidden-output fields.
+    // v8: hidden-output fields.
     uint8_t hidden = o.hidden ? 1 : 0;
     writePod(os, hidden);
     writePod(os, o.denomIdx);
@@ -672,6 +746,8 @@ void WalletLedger::save(std::ostream& os) const {
     uint8_t outgoing = t.outgoing ? 1 : 0;
     writePod(os, outgoing);
     os.write(reinterpret_cast<const char*>(t.paymentId.data), 32);  // v6
+    uint8_t coinbase = t.coinbase ? 1 : 0;
+    writePod(os, coinbase);  // v8
   }
 }
 
@@ -685,9 +761,11 @@ void WalletLedger::load(std::istream& is) {
   uint8_t version = 0;
   readPod(is, version);
   // Accept v2 (no depositIndex), v3 (no history), v4 (no spentTxid), v5 (no history
-  // paymentId), v6 (no hidden fields), and the current v7. Missing fields default
-  // (depositIndex = PQ_PRIMARY_DEPOSIT, empty history, spentTxid / paymentId = zero,
-  // not-hidden) and repopulate on rescan. Anything older/unknown -> start empty.
+  // paymentId), v6 (no hidden fields, no coinbase flag), and the current v8.
+  // Missing fields default (depositIndex = PQ_PRIMARY_DEPOSIT, empty history,
+  // spentTxid / paymentId = zero, not-hidden, coinbase = false) and repopulate on
+  // rescan. Version 7 is ambiguous (see the format note above) and is treated as
+  // unknown. Anything older/unknown -> start empty.
   if (!is || (version != 2 && version != 3 && version != 4 && version != 5 &&
               version != 6 && version != kPqStateFormatVersion)) {
     m_outputs.clear();
@@ -723,14 +801,14 @@ void WalletLedger::load(std::istream& is) {
     } else {
       o.spentTxid = Crypto::Hash{};  // pre-v5 did not record the spending tx
     }
-    if (version >= 7) {
+    if (version >= 8) {
       uint8_t hidden = 0;
       readPod(is, hidden);
       o.hidden = hidden != 0;
       readPod(is, o.denomIdx);
       is.read(reinterpret_cast<char*>(o.blindSeed.data()), 32);
     } else {
-      o.hidden = false;  // pre-v7 wallets held only plain outputs
+      o.hidden = false;  // pre-v8 wallets held only plain outputs
     }
     if (!is) break;
     m_byNullifier.emplace(o.nullifier, m_outputs.size());
@@ -753,6 +831,11 @@ void WalletLedger::load(std::istream& is) {
       t.outgoing = outgoing != 0;
       if (version >= 6) {
         is.read(reinterpret_cast<char*>(t.paymentId.data), 32);
+      }
+      if (version >= 8) {
+        uint8_t coinbase = 0;
+        readPod(is, coinbase);
+        t.coinbase = coinbase != 0;
       }
       if (!is) break;
       m_historyByTxid.emplace(t.txid, m_history.size());

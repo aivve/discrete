@@ -1,6 +1,6 @@
-// Copyright (c) 2026, The Karbo developers
+// Copyright (c) 2026, The Discrete developers
 //
-// This file is part of Karbo.
+// This file is part of Discrete.
 //
 // Tests for sender-side PQ output construction (spec §6, ownership-fixed).
 // Covers: a deterministic KAT, cross-consistency with PqDerive, end-to-end
@@ -10,6 +10,7 @@
 #include "gtest/gtest.h"
 
 #include "crypto_pq/PqOutputBuilder.h"
+#include "crypto_pq/PqScan.h"
 #include "crypto_pq/PqAead.h"
 #include "crypto_pq/PqSeed.h"
 #include "crypto_pq/PqDerive.h"
@@ -211,6 +212,26 @@ TEST(PqOutputBuilder, AmountTamperBreaksDecrypt) {
     auto rho2 = aead_decrypt(aeadKey2, nonce, aad.data(), aad.size(),
                              o.encPayload.data(), o.encPayload.size());
     EXPECT_FALSE(rho2.has_value());
+}
+
+TEST(PqOutputBuilder, StandardEncapsulationPathFullScans) {
+    auto view = kem_keygen();
+    auto spend = dsa_keygen();
+    Hash256 ih{};
+    ih[0] = 0x31;
+
+    PqBuiltOutput first = buildPqOutput(
+        view.first, spend.first, ih, 3, 12345, 9);
+
+    PqScanOutput candidate;
+    candidate.outputIndex = 3;
+    candidate.amount = 12345;
+    candidate.kemCt = first.kemCt;
+    candidate.encPayload = first.encPayload;
+    candidate.spendCommit = first.spendCommit;
+    const auto shared = kem_decaps(view.second, first.kemCt);
+    EXPECT_TRUE(scanPqOutputWithSharedSecret(
+        shared, spend.first, ih, candidate, 9).has_value());
 }
 
 int main(int argc, char** argv) {

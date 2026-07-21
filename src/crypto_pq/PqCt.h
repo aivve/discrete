@@ -249,13 +249,18 @@ bool verifyCtBalance(const CtBalanceStatement& st,
 // witness data bound to this digest via their Fiat-Shamir context, not signed),
 // and the EXPLICIT public fee, under a new domain tag.
 struct CtDigestOutput {
-  uint8_t                 type = 0x10;  // 0x10 plain | 0x11 hidden
+  // Signing-digest discriminator (NOT the wire variant tag). This is an internal
+  // constant of the v2 signing-digest domain: 0x10 plain, 0x11 hidden. It is
+  // deliberately independent of the on-wire output tag (PqOutput 0x10,
+  // CoinbaseOutput 0x11, PqHiddenOutput 0x12) — the digest only needs plain vs
+  // hidden to be distinct, and both the builder and verifier set it by hand.
+  uint8_t                 type = 0x10;  // digest domain: 0x10 plain | 0x11 hidden
   uint64_t                amount = 0;   // plain value; MUST be 0 for hidden
   uint64_t                unlockHeight = 0;
   KemCiphertext           kemCt{};
   std::vector<uint8_t>    encPayload;   // 56 (plain) or 57 (hidden)
   Hash256                 spendCommit{};
-  Hash256                 valueCommitRoot{};  // hashed only for type 0x11
+  Hash256                 valueCommitRoot{};  // hashed only for hidden (digest type 0x11)
 };
 
 struct UnsignedTxV2 {

@@ -1,24 +1,25 @@
-// Copyright (c) 2026, The Karbo developers
+// Copyright (c) 2026, The Discrete developers
 //
-// This file is part of Karbo.
+// This file is part of Discrete.
 //
-// Karbo is free software: you can redistribute it and/or modify
+// Discrete is free software: you can redistribute it and/or modify
 // it under the terms of the GNU Lesser General Public License as published by
 // the Free Software Foundation, either version 3 of the License, or
 // (at your option) any later version.
 //
-// Karbo is distributed in the hope that it will be useful,
+// Discrete is distributed in the hope that it will be useful,
 // but WITHOUT ANY WARRANTY; without even the implied warranty of
 // MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
 // GNU Lesser General Public License for more details.
 //
 // You should have received a copy of the GNU Lesser General Public License
-// along with Karbo.  If not, see <http://www.gnu.org/licenses/>.
+// along with Discrete.  If not, see <http://www.gnu.org/licenses/>.
 
 #include "PqTransactionBuilder.h"
 
 #include <cstring>
 #include <stdexcept>
+#include <utility>
 
 #include "CryptoNoteConfig.h"
 #include "Denominations.h"
@@ -31,8 +32,32 @@
 #include "crypto_pq/PqCt.h"
 #include "crypto_pq/PqOutputBuilder.h"
 #include "crypto_pq/PqRandom.h"
+#include "crypto/crypto-util.h"
 
 namespace CryptoNote {
+
+PqTransactionBuildResult::~PqTransactionBuildResult() { clearWitnesses(); }
+
+PqTransactionBuildResult::PqTransactionBuildResult(PqTransactionBuildResult&& other) noexcept
+    : tx(std::move(other.tx)), outputRhos(std::move(other.outputRhos)) {}
+
+PqTransactionBuildResult& PqTransactionBuildResult::operator=(
+    PqTransactionBuildResult&& other) noexcept {
+  if (this != &other) {
+    clearWitnesses();
+    tx = std::move(other.tx);
+    outputRhos = std::move(other.outputRhos);
+  }
+  return *this;
+}
+
+void PqTransactionBuildResult::clearWitnesses() noexcept {
+  if (!outputRhos.empty()) {
+    sodium_memzero(outputRhos.data(),
+                   outputRhos.size() * sizeof(outputRhos.front()));
+    outputRhos.clear();
+  }
+}
 
 CryptoPQ::Hash256 pqTransactionInputsHash(const TransactionPrefix& tx) {
   std::vector<CryptoPQ::InputRef> refs;
@@ -56,11 +81,12 @@ CryptoPQ::Hash256 pqTransactionInputsHash(const TransactionPrefix& tx) {
   return CryptoPQ::inputsHash(refs);
 }
 
-Transaction buildPqTransaction(const std::vector<PqSpendInput>& inputs,
-                               const std::vector<PqSendOutput>& outputs,
-                               const std::vector<PqInputAuth>& inputAuth,
-                               uint64_t unlockHeight,
-                               const std::vector<uint8_t>& extra) {
+PqTransactionBuildResult buildPqTransactionWithProof(
+    const std::vector<PqSpendInput>& inputs,
+    const std::vector<PqSendOutput>& outputs,
+    const std::vector<PqInputAuth>& inputAuth,
+    uint64_t unlockHeight,
+    const std::vector<uint8_t>& extra) {
   if (inputs.empty()) {
     throw std::runtime_error("buildPqTransaction: no inputs");
   }
@@ -80,7 +106,8 @@ Transaction buildPqTransaction(const std::vector<PqSpendInput>& inputs,
     throw std::runtime_error("buildPqTransaction: too many outputs");
   }
 
-  Transaction tx;
+  PqTransactionBuildResult result;
+  Transaction& tx = result.tx;
   tx.version = TRANSACTION_VERSION_1;
   tx.txType = TX_PQ;
   tx.unlockHeight = unlockHeight;
@@ -116,6 +143,7 @@ Transaction buildPqTransaction(const std::vector<PqSpendInput>& inputs,
   // Outputs: out_context uses the output's index within tx.outputs (the same
   // index the receiver scans by), so build in order.
   tx.outputs.reserve(outputs.size());
+  result.outputRhos.reserve(outputs.size());
   uint64_t sumOut = 0;
   for (size_t i = 0; i < outputs.size(); ++i) {
     const PqSendOutput& so = outputs[i];
@@ -133,6 +161,7 @@ Transaction buildPqTransaction(const std::vector<PqSpendInput>& inputs,
     out.unlockHeight = so.unlockHeight;  // per-output spend lock (0 for change)
     out.target = std::move(po);
     tx.outputs.push_back(std::move(out));
+    result.outputRhos.push_back(built.rho);
 
     if (sumOut + so.amount < sumOut) {
       throw std::runtime_error("buildPqTransaction: output amount overflow");
@@ -152,6 +181,18 @@ Transaction buildPqTransaction(const std::vector<PqSpendInput>& inputs,
   for (size_t i = 0; i < tx.inputs.size(); ++i)
     tx.pqSignatures[i] = CryptoPQ::dsa_sign(inputAuth[i].spendSk, digest.data(), digest.size());
 
+  return result;
+}
+
+Transaction buildPqTransaction(const std::vector<PqSpendInput>& inputs,
+                               const std::vector<PqSendOutput>& outputs,
+                               const std::vector<PqInputAuth>& inputAuth,
+                               uint64_t unlockHeight,
+                               const std::vector<uint8_t>& extra) {
+  PqTransactionBuildResult result = buildPqTransactionWithProof(
+      inputs, outputs, inputAuth, unlockHeight, extra);
+  Transaction tx = std::move(result.tx);
+  result.clearWitnesses();
   return tx;
 }
 
@@ -364,6 +405,44 @@ Transaction buildPqTransactionV2(const std::vector<PqSpendInput>& inputs,
     a.spendSk = spendSk;
   }
   return buildPqTransactionV2(inputs, hiddenOutputs, plainOutputs, fee, auth, extra);
+}
+
+PqTransactionBuildResult buildPqTransactionWithProof(
+    const std::vector<PqSpendInput>& inputs,
+    const std::vector<PqSendOutput>& outputs,
+    const CryptoPQ::DsaPublicKey& spendPub,
+    const CryptoPQ::DsaSecretKey& spendSk,
+    uint64_t unlockHeight,
+    const std::vector<uint8_t>& extra) {
+  std::vector<PqInputAuth> auth(inputs.size());
+  for (auto& a : auth) {
+    a.spendPub = spendPub;
+    a.spendSk = spendSk;
+  }
+  return buildPqTransactionWithProof(inputs, outputs, auth, unlockHeight, extra);
+}
+
+PqPaymentProofTransaction makePqPaymentProofTransaction(const Transaction& tx) {
+  PqPaymentProofTransaction proofTx;
+  const Crypto::Hash txid = getObjectHash(tx);
+  std::memcpy(proofTx.txid.data(), txid.data, proofTx.txid.size());
+  proofTx.inputsHash = pqTransactionInputsHash(tx);
+  proofTx.outputs.reserve(tx.outputs.size());
+  for (std::size_t i = 0; i < tx.outputs.size(); ++i) {
+    const PqOutput* wire = boost::get<PqOutput>(&tx.outputs[i].target);
+    if (wire == nullptr || wire->kemCt.size() != CryptoPQ::kKemCiphertextBytes ||
+        wire->encPayload.size() != PQ_ENC_PAYLOAD_SIZE) {
+      throw std::runtime_error("makePqPaymentProofTransaction: malformed non-PQ output");
+    }
+    CryptoPQ::PqScanOutput output;
+    output.outputIndex = static_cast<uint32_t>(i);
+    output.amount = tx.outputs[i].amount;
+    std::memcpy(output.kemCt.data(), wire->kemCt.data(), output.kemCt.size());
+    output.encPayload = wire->encPayload;
+    std::memcpy(output.spendCommit.data(), wire->spendCommit.data, output.spendCommit.size());
+    proofTx.outputs.push_back(std::move(output));
+  }
+  return proofTx;
 }
 
 Transaction buildFreeRegTransaction(const CryptoPQ::KemPublicKey& viewPub,

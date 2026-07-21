@@ -33,11 +33,9 @@
 #include "GenesisTreasuryReserve.h"
 #include "TransactionExtra.h"
 #include "UpgradeDetector.h"
-#include "crypto_pq/PqOutputBuilder.h"
 #include "crypto_pq/PqHash.h"
 #include "crypto_pq/PqDsa.h"
 #include "crypto_pq/PqDerive.h"
-#include "crypto_pq/PqKem.h"
 #include "PqTxType.h"
 
 #undef ERROR
@@ -120,10 +118,9 @@ namespace CryptoNote {
 
     m_genesisBlock.majorVersion = BLOCK_MAJOR_VERSION_1;
     m_genesisBlock.minorVersion = BLOCK_MINOR_VERSION_0;
-    // Genesis timestamp: 2026-06-22 16:00:00 UTC — the day Executive Order 14412
-    // ("Securing the Nation Against Advanced Cryptographic Attacks", the headline
-    // embedded in the genesis coinbase) was signed at the White House.
-    m_genesisBlock.timestamp = 1782144000;
+    // Candidate protocol timestamp captured at genesis regeneration. It is
+    // metadata, not proof of public launch or absence of private mining.
+    m_genesisBlock.timestamp = GENESIS_BLOCK_TIMESTAMP;
     m_genesisBlock.nonce = 70;
     if (m_testnet) {
       ++m_genesisBlock.nonce;
@@ -173,7 +170,7 @@ namespace CryptoNote {
   // Per-block emission. Discrete has NO fixed supply cap: the block reward is the
   // larger of a decaying exponential term and a PERPETUAL 2%-per-year tail
   // (Friedman's k-percent rule). See the EMISSION_CURVE_TARGET note in
-  // CryptoNoteConfig.h and docs/EMISSION.md for the full policy rationale.
+  // CryptoNoteConfig.h and https://docs.discrete.cash/#/consensus/emission for the full policy rationale.
   uint64_t Currency::calculateReward(uint64_t alreadyGeneratedCoins) const {
     assert(m_emissionSpeedFactor > 0 && m_emissionSpeedFactor <= 8 * sizeof(uint64_t));
     // Exponential term: decays toward zero as circulating supply approaches
@@ -226,7 +223,6 @@ namespace CryptoNote {
 
     bool Currency::constructMinerTxPq(uint8_t blockMajorVersion, uint32_t height, size_t medianSize,
     uint64_t alreadyGeneratedCoins, size_t currentBlockSize, uint64_t fee,
-    const CryptoPQ::KemPublicKey& minerViewPub,
     const CryptoPQ::DsaPublicKey& minerSpendPub,
     Transaction& tx,
     const BinaryArray& extraNonce) const {
@@ -253,30 +249,22 @@ namespace CryptoNote {
       return false;
     }
 
-    // Single PQ output to the miner's address. inputsHash = zeros (coinbase has
-    // no PQ inputs). The reward recipient MUST be the block signer, so the output
-    // uses the CANONICAL coinbase rho (deterministic from the miner's spend pub +
-    // height): consensus recomputes it and checks the spendCommit, binding the
-    // reward to whoever signs the block (validate_block_signature). kemCt is still
-    // a fresh encapsulation so the miner's wallet recovers the rho normally.
-    CryptoPQ::Hash256 inputsHash{};
-    auto cbEnc = CryptoPQ::kem_encaps(minerViewPub);
-    CryptoPQ::Rho cbRho = CryptoPQ::coinbaseRho(minerSpendPub, height);
-    CryptoPQ::PqBuiltOutput built = CryptoPQ::buildPqOutput(
-        cbEnc.first, cbEnc.second, minerSpendPub, inputsHash, /*outputIndex=*/0,
-        blockReward, cbRho, /*subaddrIndexT=*/0);
+    // Stripped CoinbaseOutput: only spendCommit, no kemCt/encPayload.
+    // rho = coinbaseRho(spendPub, height, 0) is publicly recomputable; the
+    // miner (and any wallet knowing their spendPub) can derive it without
+    // an encrypted delivery. validate_block_signature re-derives and checks it.
+    CryptoPQ::Rho cbRho = CryptoPQ::coinbaseRho(minerSpendPub, height, 0);
+    CryptoPQ::Hash256 sc = CryptoPQ::spendCommit(minerSpendPub, cbRho);
 
-    PqOutput po;
-    po.kemCt.assign(built.kemCt.begin(), built.kemCt.end());
-    po.encPayload = built.encPayload;
-    std::memcpy(po.spendCommit.data, built.spendCommit.data(), 32);
+    CoinbaseOutput co;
+    std::memcpy(co.spendCommit.data, sc.data(), 32);
 
     TransactionOutput out;
     out.amount = blockReward;
     // Per-output coinbase maturity lock (mirrors the per-tx unlockHeight set
     // above). Spend gating in checkPqInputs reads the output's unlockHeight.
     out.unlockHeight = tx.unlockHeight;
-    out.target = std::move(po);
+    out.target = std::move(co);
     tx.outputs.push_back(std::move(out));
 
     // Extra: miner ML-DSA spend pub key (used by validate_block_signature).
@@ -345,13 +333,22 @@ namespace CryptoNote {
 
     assert(timestamps.size() == cumulativeDifficulties.size());
 
+    // Mainnet: difficulty must never fall below the floor, including the
+    // insufficient-history fallbacks below. Without this, blocks 1 and 2 are
+    // mined at difficulty 1 (a free instamine window): the caller can only
+    // supply a 1-block window at heights 1 and 2, tripping the size<=1 guard.
+    // floorDiff == MINIMUM_DIFFICULTY on mainnet (max(1,...) so a 0 setting
+    // disables the floor to 1), and 1 on testnet so a solo CPU bootstraps.
+    const Difficulty floorDiff =
+      isTestnet() ? 1 : std::max<Difficulty>(1, CryptoNote::parameters::MINIMUM_DIFFICULTY);
+
     /*
       Testnet/mainnet safety guard. Original code assumes there are at least
       two cumulative difficulty entries. Without this, size_t underflow is possible:
       cumulativeDifficulties.size() - 1.
     */
     if (timestamps.size() <= 1 || cumulativeDifficulties.size() <= 1) {
-      return 1;
+      return floorDiff;
     }
 
     const int64_t T = static_cast<int64_t>(m_difficultyTarget);
@@ -367,7 +364,7 @@ namespace CryptoNote {
       std::min<uint64_t>(difficultyBlocksCount4(), available - 1);
 
     if (N == 0) {
-      return 1;
+      return floorDiff;
     }
 
     uint64_t L(0), avg_D, next_D, i, this_timestamp(0), previous_timestamp(0);
@@ -392,7 +389,7 @@ namespace CryptoNote {
     }
 
     if (L == 0) {
-      return 1;
+      return floorDiff;
     }
 
     avg_D = (cumulativeDifficulties[N] - cumulativeDifficulties[0]) / N;
@@ -402,7 +399,7 @@ namespace CryptoNote {
       Original mainnet is unlikely to hit this, but returning difficulty 0 is invalid.
     */
     if (avg_D == 0) {
-      return 1;
+      return floorDiff;
     }
 
     // Prevent round off error for small D and overflow for large D.
@@ -428,11 +425,9 @@ namespace CryptoNote {
     // Mainnet difficulty floor (parameters::MINIMUM_DIFFICULTY; 0 disables it). Keeps a
     // young chain costly to reorg and caps the genesis instamine window; it must stay
     // below the honest network hashrate or the chain stalls (see the config comment).
-    if (!isTestnet() && next_D < CryptoNote::parameters::MINIMUM_DIFFICULTY) {
-      next_D = CryptoNote::parameters::MINIMUM_DIFFICULTY;
-    }
-
-    return std::max<Difficulty>(1, next_D);
+    // floorDiff already encodes this (== MINIMUM_DIFFICULTY on mainnet, 1 on testnet),
+    // so the normal path and every early-history fallback share one floor.
+    return std::max<Difficulty>(floorDiff, next_D);
   }
 
   CurrencyBuilder::CurrencyBuilder(Logging::ILogger& log) : m_currency(log) {

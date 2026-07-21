@@ -72,14 +72,14 @@ private:
   friend class Core;
 };
 
-Core::Core(const Currency& currency, i_cryptonote_protocol* pprotocol, Logging::ILogger& logger, System::Dispatcher& dispatcher, uint32_t rejectDeepReorgDepth, bool noBlobs) :
+Core::Core(const Currency& currency, i_cryptonote_protocol* pprotocol, Logging::ILogger& logger, System::Dispatcher& dispatcher) :
   m_dispatcher(dispatcher),
   m_currency(currency),
   logger(logger, "Core"),
   m_mempool(currency, m_blockchain, *this, m_timeProvider, logger),
-  m_blockchain(currency, m_mempool, logger, rejectDeepReorgDepth, noBlobs),
+  m_blockchain(currency, m_mempool, logger),
   m_miner(new miner(currency, *this, logger)),
-  m_checkpoints(logger, rejectDeepReorgDepth) {
+  m_checkpoints(logger) {
     set_cryptonote_protocol(pprotocol);
     m_blockchain.addObserver(this);
     m_mempool.addObserver(this);
@@ -475,7 +475,7 @@ bool Core::add_new_tx(const Transaction& tx, const Crypto::Hash& tx_hash, size_t
   return m_mempool.add_tx(tx, tx_hash, blob_size, tvc, keeped_by_block);
 }
 
-bool Core::get_block_template_pq(Block& b, const CryptoPQ::KemPublicKey& viewPub,
+bool Core::get_block_template_pq(Block& b, const CryptoPQ::KemPublicKey& /*viewPub*/,
                                   const CryptoPQ::DsaPublicKey& spendPub,
                                   Difficulty& diffic, uint32_t& height,
                                   const BinaryArray& ex_nonce) {
@@ -512,31 +512,68 @@ bool Core::get_block_template_pq(Block& b, const CryptoPQ::KemPublicKey& viewPub
     already_generated_coins = m_blockchain.getCoinsInCirculation();
   }
 
-  size_t txs_size;
-  uint64_t fee;
-  if (!m_mempool.fill_block_template(b, median_size, m_currency.maxBlockCumulativeSize(height), already_generated_coins, txs_size, fee)) {
-    return false;
-  }
+  const size_t max_cumulative_size = m_currency.maxBlockCumulativeSize(height);
+  size_t transaction_selection_limit = max_cumulative_size;
 
-  // PQ coinbase construction.
-  bool r = m_currency.constructMinerTxPq(b.majorVersion, height, median_size, already_generated_coins, txs_size, fee, viewPub, spendPub, b.baseTransaction, ex_nonce);
-  if (!r) {
-    logger(ERROR, BRIGHT_RED) << "Failed to construct PQ miner tx (first chance)";
-    return false;
-  }
+  // The generic pool selector reserves CRYPTONOTE_COINBASE_BLOB_RESERVED_SIZE,
+  // but a PQ coinbase carries an ML-DSA public key and is substantially larger.
+  // Select, construct, and measure the real payload; if it is oversized, reduce
+  // the selector's budget by the exact overflow and rebuild. This avoids coupling
+  // consensus safety to a hard-coded estimate of the PQ coinbase size.
+  for (size_t selection_try = 0; selection_try != 10; ++selection_try) {
+    size_t txs_size;
+    uint64_t fee;
+    if (!m_mempool.fill_block_template(b, median_size, transaction_selection_limit,
+                                       already_generated_coins, txs_size, fee)) {
+      return false;
+    }
 
-  size_t cumulative_size = txs_size + getObjectBinarySize(b.baseTransaction);
-  for (size_t try_count = 0; try_count != 10; ++try_count) {
-    r = m_currency.constructMinerTxPq(b.majorVersion, height, median_size, already_generated_coins, cumulative_size, fee, viewPub, spendPub, b.baseTransaction, ex_nonce);
-    if (!r) { logger(ERROR, BRIGHT_RED) << "Failed to construct PQ miner tx (retry)"; return false; }
-    size_t coinbase_blob_size = getObjectBinarySize(b.baseTransaction);
-    if (coinbase_blob_size <= cumulative_size - txs_size) {
+    bool r = m_currency.constructMinerTxPq(b.majorVersion, height, median_size,
+      already_generated_coins, txs_size, fee, spendPub, b.baseTransaction, ex_nonce);
+    if (!r) {
+      logger(ERROR, BRIGHT_RED) << "Failed to construct PQ miner tx (first chance)";
+      return false;
+    }
+
+    size_t cumulative_size = txs_size + getObjectBinarySize(b.baseTransaction);
+    bool size_stabilized = false;
+    for (size_t coinbase_try = 0; coinbase_try != 10; ++coinbase_try) {
+      r = m_currency.constructMinerTxPq(b.majorVersion, height, median_size,
+        already_generated_coins, cumulative_size, fee, spendPub, b.baseTransaction, ex_nonce);
+      if (!r) {
+        logger(ERROR, BRIGHT_RED) << "Failed to construct PQ miner tx (retry)";
+        return false;
+      }
+
+      const size_t measured_size = txs_size + getObjectBinarySize(b.baseTransaction);
+      if (measured_size == cumulative_size) {
+        size_stabilized = true;
+        break;
+      }
+      cumulative_size = measured_size;
+    }
+
+    if (!size_stabilized) {
+      logger(ERROR, BRIGHT_RED) << "Failed to stabilize PQ coinbase size after 10 tries";
+      return false;
+    }
+
+    if (cumulative_size <= max_cumulative_size) {
       return true;
     }
-    cumulative_size = txs_size + coinbase_blob_size;
+
+    const size_t overflow = cumulative_size - max_cumulative_size;
+    if (overflow >= transaction_selection_limit) {
+      logger(ERROR, BRIGHT_RED) << "PQ block template exceeds the cumulative size limit even without transactions";
+      return false;
+    }
+
+    transaction_selection_limit -= overflow;
+    logger(DEBUGGING) << "PQ block template exceeded the cumulative size limit by " << overflow
+      << " bytes; rebuilding with transaction selection limit " << transaction_selection_limit;
   }
 
-  logger(ERROR, BRIGHT_RED) << "Failed to create PQ block template after 10 tries";
+  logger(ERROR, BRIGHT_RED) << "Failed to fit PQ block template within the cumulative size limit after 10 tries";
   return false;
 }
 
@@ -592,6 +629,16 @@ bool Core::handle_block_found(Block& b) {
 
   if (bvc.m_verification_failed) {
     logger(ERROR) << "mined block failed verification";
+  }
+
+  if (bvc.m_added_to_main_chain) {
+    // Notify observers that OUR miner found this block (per-rig attribution the
+    // wallet's coinbase view cannot give). Reward = sum of the coinbase outputs.
+    uint64_t reward = 0;
+    for (const auto& out : b.baseTransaction.outputs) {
+      reward += out.amount;
+    }
+    m_observerManager.notify(&ICoreObserver::blockFoundByMiner, reward);
   }
 
   return bvc.m_added_to_main_chain;
@@ -782,7 +829,8 @@ bool Core::getBlockHeight(const Crypto::Hash& blockId, uint32_t& blockHeight) {
 }
 
 bool Core::getBlockLongHash(Crypto::cn_context &context, const Block& b, Crypto::Hash& res) {
-  return m_blockchain.getBlockLongHash(context, b, res);
+  (void)context;
+  return get_block_longhash(b, res);
 }
 
 //void Core::get_all_known_block_ids(std::list<Crypto::Hash> &main, std::list<Crypto::Hash> &alt, std::list<Crypto::Hash> &invalid) {
@@ -891,7 +939,10 @@ bool Core::findStartAndFullOffsets(const std::vector<Crypto::Hash>& knownBlockId
   }
 
   if (knownBlockIds.back() != m_blockchain.getBlockIdByHeight(0)) {
-    logger(ERROR, BRIGHT_RED) << "knownBlockIds doesn't end with genesis block hash: " << knownBlockIds.back();
+    // Client-side condition (e.g. a wallet holding a stale/foreign chain): the sparse
+    // history it sent ends in a genesis we don't recognize. Not a daemon error, and it
+    // repeats on every sync attempt, so keep it at debug level to avoid log spam.
+    logger(DEBUGGING) << "knownBlockIds doesn't end with genesis block hash: " << knownBlockIds.back();
     return false;
   }
 
@@ -972,6 +1023,12 @@ bool Core::queryBlocksLite(const std::vector<Crypto::Hash>& knownBlockIds, uint6
   }
 
   return true;
+}
+
+bool Core::getWalletSyncBlocks(uint32_t startHeight, uint32_t blockCount,
+                               uint32_t& currentHeight,
+                               std::vector<WalletSyncBlockInfo>& blocks) {
+  return m_blockchain.getWalletSyncBlocks(startHeight, blockCount, currentHeight, blocks);
 }
 
 bool Core::getBackwardBlocksSizes(uint32_t fromHeight, std::vector<size_t>& sizes, size_t count) {
