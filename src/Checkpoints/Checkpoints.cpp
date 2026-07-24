@@ -37,7 +37,6 @@
 #include "Common/StringTools.h"
 #include "Common/DnsTools.h"
 #include "CryptoNoteCore/CryptoNoteBasicImpl.h"
-#include "CryptoNoteCore/CryptoNoteFormatUtils.h"
 #include "PqCheckpointKey.h"
 
 using namespace Logging;
