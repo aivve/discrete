@@ -24,6 +24,7 @@
 #include "PqHash.h"
 #include "PqKem.h"
 #include "PqDsa.h"
+#include "PqDsa44.h"
 
 // Wallet seed -> key derivation chain for the Discrete PQ transaction family.
 // CEMENTED v2 surface: recovery from a seed must always produce the same keys.
@@ -59,6 +60,11 @@ constexpr char kDomainSpendRoot[] = "discrete-pq-spend-root-v1";
 // per deposit index, all sharing the single view key above. CEMENTED recovery
 // contract — see deriveDepositSpendKeys.
 constexpr char kDomainDepositSpendRoot[] = "discrete-pq-deposit-spend-v1";
+// DNS checkpoint signing key (ML-DSA-44, see PqDsa44.h). Maintainer-only: this
+// branch is never used for spending or scanning, so an ordinary wallet never
+// touches it. Deriving it from the same master seed means the maintainer's
+// existing mnemonic recovers the checkpoint key — no extra key file to back up.
+constexpr char kDomainCheckpointRoot[] = "discrete-pq-checkpoint-root-v1";
 
 using SeedMaster = std::array<uint8_t, 32>;
 
@@ -87,5 +93,12 @@ std::pair<DsaPublicKey, DsaSecretKey> deriveSpendKeys(const SeedMaster& seedMast
 DsaKeypairSeed deriveDepositSpendSeed(const SeedMaster& seedMaster, uint32_t depositIndex) noexcept;
 std::pair<DsaPublicKey, DsaSecretKey> deriveDepositSpendKeys(const SeedMaster& seedMaster,
                                                              uint32_t depositIndex);
+
+// DNS checkpoint signing keypair (ML-DSA-44) derived from the master seed via
+// info="discrete-pq-checkpoint-root-v1", L=32 (the ML-DSA xi). CEMENTED: the
+// public key gets baked into DNS_CHECKPOINT_SIGNERS in released binaries, so
+// changing the domain or parameters would invalidate every published checkpoint.
+Dsa44KeypairSeed deriveCheckpointSeed(const SeedMaster& seedMaster) noexcept;
+std::pair<Dsa44PublicKey, Dsa44SecretKey> deriveCheckpointKeys(const SeedMaster& seedMaster);
 
 }  // namespace CryptoPQ

@@ -63,4 +63,15 @@ std::pair<DsaPublicKey, DsaSecretKey> deriveDepositSpendKeys(const SeedMaster& s
   return dsa_keygen_from_seed(deriveDepositSpendSeed(seedMaster, depositIndex));
 }
 
+Dsa44KeypairSeed deriveCheckpointSeed(const SeedMaster& seedMaster) noexcept {
+  // L=32 (the HKDF default) — used directly as the ML-DSA-44 xi (FIPS 204).
+  // Hash256 and Dsa44KeypairSeed are both std::array<uint8_t, 32>.
+  return hkdf_sha3_256(seedMaster.data(), seedMaster.size(),
+                       kDomainCheckpointRoot, sizeof(kDomainCheckpointRoot) - 1);
+}
+
+std::pair<Dsa44PublicKey, Dsa44SecretKey> deriveCheckpointKeys(const SeedMaster& seedMaster) {
+  return dsa44_keygen_from_seed(deriveCheckpointSeed(seedMaster));
+}
+
 }  // namespace CryptoPQ
