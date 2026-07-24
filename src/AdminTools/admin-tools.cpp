@@ -31,6 +31,7 @@
 #include "CryptoNoteCore/Currency.h"
 #include "CryptoNoteCore/GenesisTreasuryReserve.h"
 #include "PqAddress.h"
+#include "PqCheckpointKey.h"
 #include "crypto_pq/PqSeed.h"
 #include "crypto/crypto-util.h"
 #include "Logging/LoggerManager.h"
@@ -53,6 +54,102 @@ namespace command_line
   const command_line::arg_descriptor<int> arg_treasury_reserve = {"treasury-reserve-accounts",
     "Generate N independent PQ accounts for the genesis Treasury Reserve: writes <file>.txt "
     "(mnemonics/secrets) and <file>.inc (GenesisTreasuryReserveKeys.inc with the public keys)", 0};
+  const command_line::arg_descriptor<bool> arg_checkpoint_key = {"checkpoint-key",
+    "Print the ML-DSA-44 DNS checkpoint signing public key ('dcpk1...') derived from a "
+    "mnemonic read from stdin. Paste the result into DNS_CHECKPOINT_SIGNERS.", false};
+  const command_line::arg_descriptor<uint32_t> arg_sign_checkpoint = {"sign-checkpoint",
+    "Sign a checkpoint at the given HEIGHT (requires --block-hash). Reads the maintainer "
+    "mnemonic from stdin and prints the DNS TXT record to publish.", 0};
+  const command_line::arg_descriptor<std::string> arg_block_hash = {"block-hash",
+    "Block hash (64 hex chars) to pin, used with --sign-checkpoint.", ""};
+}
+
+// Read the maintainer's 25-word mnemonic from stdin and recover the 32-byte PQ
+// master seed. Kept off the command line on purpose: an argv mnemonic leaks into
+// shell history and the process table.
+static bool readSeedFromMnemonic(CryptoPQ::SeedMaster& seed) {
+    std::cout << "Enter the maintainer wallet mnemonic (25 words): " << std::flush;
+    std::string mnemonic;
+    if (!std::getline(std::cin, mnemonic) || mnemonic.empty()) {
+        std::cerr << WarningMsg("No mnemonic supplied.") << std::endl;
+        return false;
+    }
+
+    Crypto::SecretKey seedKey;
+    std::string lang;
+    if (!Crypto::ElectrumWords::words_to_bytes(mnemonic, seedKey, lang)) {
+        std::cerr << WarningMsg("Mnemonic is not a valid Electrum-style seed phrase.") << std::endl;
+        return false;
+    }
+    std::memcpy(seed.data(), seedKey.data, seed.size());
+    return true;
+}
+
+// Print the checkpoint signing public key to bake into DNS_CHECKPOINT_SIGNERS.
+bool print_checkpoint_key() {
+    CryptoPQ::SeedMaster seed{};
+    if (!readSeedFromMnemonic(seed)) return false;
+
+    auto keys = CryptoPQ::deriveCheckpointKeys(seed);
+    const std::string encoded = CryptoNote::encodeCheckpointKey(keys.first);
+
+    std::cout << SuccessMsg("\nDNS checkpoint signing key (ML-DSA-44):\n");
+    std::cout << "  " << encoded << "\n\n";
+    std::cout << "Add this to DNS_CHECKPOINT_SIGNERS in src/CryptoNoteConfig.h and rebuild.\n";
+    std::cout << "The matching secret is recoverable from this mnemonic alone — there is no\n";
+    std::cout << "separate key file to back up.\n";
+    return true;
+}
+
+// Sign one checkpoint and print the ready-to-publish DNS TXT record.
+bool sign_checkpoint(const po::variables_map& vm, Currency& currency) {
+    const uint32_t height = command_line::get_arg(vm, command_line::arg_sign_checkpoint);
+    const std::string blockHash = command_line::get_arg(vm, command_line::arg_block_hash);
+
+    if (blockHash.size() != 64) {
+        std::cerr << WarningMsg("--block-hash must be exactly 64 hex characters.") << std::endl;
+        return false;
+    }
+    Crypto::Hash parsed;
+    if (!Common::podFromHex(blockHash, parsed)) {
+        std::cerr << WarningMsg("--block-hash is not valid hex.") << std::endl;
+        return false;
+    }
+    // Normalise to the lowercase form the daemon compares against, so a
+    // hash pasted in uppercase still verifies.
+    const std::string hashHex = Common::podToHex(parsed);
+
+    CryptoPQ::SeedMaster seed{};
+    if (!readSeedFromMnemonic(seed)) return false;
+
+    auto keys = CryptoPQ::deriveCheckpointKeys(seed);
+    const std::string genesisHex = Common::podToHex(currency.genesisBlockHash());
+    const std::string heightStr = std::to_string(height);
+
+    const std::string payload =
+        CryptoNote::checkpointSignedPayload(genesisHex, heightStr, hashHex);
+    const std::string signature = CryptoNote::signCheckpoint(payload, keys.second);
+    const std::string record = heightStr + ":" + hashHex + ":" + signature;
+
+    // A TXT record's RDATA is a series of <=255-byte character-strings, each
+    // with a length prefix; the wire size is what DNS providers limit.
+    const size_t chunks = (record.size() + 254) / 255;
+    const size_t wireBytes = record.size() + chunks;
+
+    std::cout << SuccessMsg("\nDNS TXT record for " +
+                            std::string(CryptoNote::DNS_CHECKPOINTS_HOST) + ":\n");
+    std::cout << record << "\n\n";
+    std::cout << "  signer:  " << CryptoNote::encodeCheckpointKey(keys.first) << "\n";
+    std::cout << "  genesis: " << genesisHex << "\n";
+    std::cout << "  size:    " << record.size() << " chars, " << wireBytes
+              << " wire bytes (DNS limit 4096)\n";
+
+    if (wireBytes >= 4096) {
+        std::cerr << WarningMsg("\nRecord exceeds the 4096-byte DNS limit — do not publish.")
+                  << std::endl;
+        return false;
+    }
+    return true;
 }
 
 // Generate N independent PQ accounts for the genesis Treasury Reserve. Each account
@@ -142,6 +239,9 @@ int main(int argc, char** argv) {
 
         command_line::add_arg(desc_cmd_only, command_line::arg_file);
         command_line::add_arg(desc_cmd_only, command_line::arg_treasury_reserve);
+        command_line::add_arg(desc_cmd_only, command_line::arg_checkpoint_key);
+        command_line::add_arg(desc_cmd_only, command_line::arg_sign_checkpoint);
+        command_line::add_arg(desc_cmd_only, command_line::arg_block_hash);
         command_line::add_arg(desc_cmd_only, command_line::arg_help);
 
         bool r = command_line::handle_error_helper(desc_cmd_only, [&]()
@@ -151,6 +251,14 @@ int main(int argc, char** argv) {
 
             if (command_line::get_arg(vm, command_line::arg_treasury_reserve) > 0) {
                 return generate_treasury_reserve_accounts(vm, currency);
+            }
+
+            if (command_line::get_arg(vm, command_line::arg_checkpoint_key)) {
+                return print_checkpoint_key();
+            }
+
+            if (command_line::get_arg(vm, command_line::arg_sign_checkpoint) > 0) {
+                return sign_checkpoint(vm, currency);
             }
 
             std::cout << desc_cmd_only << std::endl;
