@@ -54,3 +54,25 @@ variant for ML-KEM, not ML-DSA, hence the patch.
 
 Upstream tracking: open-quantum-safe/liboqs#2128 covers a similar request.
 If upstream ships an equivalent API, drop our patch in favour of it.
+
+### 2. ML-DSA-44 deterministic keygen — `_keypair_derand`
+
+Files touched:
+  - src/sig/ml_dsa/pqcrystals-dilithium-standard_ml-dsa-44_ref/sign.h
+  - src/sig/ml_dsa/pqcrystals-dilithium-standard_ml-dsa-44_ref/sign.c
+  - src/sig/ml_dsa/sig_ml_dsa.h
+  - src/sig/ml_dsa/sig_ml_dsa_44.c
+
+What was added: exactly the same delta as patch 1, applied to the ML-DSA-44
+parameter set. The reference `crypto_sign_keypair` bodies for -44 and -65 are
+byte-identical (everything is parameterised through `params.h` macros), so the
+derand variant is a verbatim copy.
+
+Why: the DNS checkpoint signing key is ML-DSA-44, not ML-DSA-65. A -65
+signature is 3309 bytes, which cannot fit a single DNS TXT record under the
+4096-wire-byte limit in any printable encoding (base64 of 3309 is already
+4412 bytes). ML-DSA-44's 2420-byte signature yields a ~3.4 KB record, which
+fits with headroom. The checkpoint keypair is derived from the maintainer
+wallet's master seed (`discrete-pq-checkpoint-root-v1`), so the same mnemonic
+recovers it and there is no separate key file to manage — which requires a
+derand keygen for -44 as well.

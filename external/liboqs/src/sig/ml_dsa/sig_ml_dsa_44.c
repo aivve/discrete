@@ -33,6 +33,7 @@ OQS_SIG *OQS_SIG_ml_dsa_44_new(void) {
 }
 
 extern int pqcrystals_ml_dsa_44_ref_keypair(uint8_t *pk, uint8_t *sk);
+extern int pqcrystals_ml_dsa_44_ref_keypair_derand(uint8_t *pk, uint8_t *sk, const uint8_t *seed);  /* Karbo PQ patch */
 extern int pqcrystals_ml_dsa_44_ref_signature(uint8_t *sig, size_t *siglen, const uint8_t *m, size_t mlen, const uint8_t *ctx, size_t ctxlen, const uint8_t *sk);
 extern int pqcrystals_ml_dsa_44_ref_verify(const uint8_t *sig, size_t siglen, const uint8_t *m, size_t mlen, const uint8_t *ctx, size_t ctxlen, const uint8_t *pk);
 
@@ -56,6 +57,14 @@ OQS_API OQS_STATUS OQS_SIG_ml_dsa_44_keypair(uint8_t *public_key, uint8_t *secre
 #else
 	return (OQS_STATUS) pqcrystals_ml_dsa_44_ref_keypair(public_key, secret_key);
 #endif
+}
+
+/* Karbo PQ patch — deterministic keygen from a 32-byte seed.
+ * See external/liboqs/UPSTREAM.md. The patch routes only to the ref impl
+ * because we build with OQS_DIST_BUILD=OFF (no AVX2 path); if that ever
+ * changes, mirror the dispatch above and add an AVX2 derand variant too. */
+OQS_API OQS_STATUS OQS_SIG_ml_dsa_44_keypair_derand(uint8_t *public_key, uint8_t *secret_key, const uint8_t *seed) {
+	return (OQS_STATUS) pqcrystals_ml_dsa_44_ref_keypair_derand(public_key, secret_key, seed);
 }
 
 OQS_API OQS_STATUS OQS_SIG_ml_dsa_44_sign(uint8_t *signature, size_t *signature_len, const uint8_t *message, size_t message_len, const uint8_t *secret_key) {

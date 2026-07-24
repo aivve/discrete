@@ -67,6 +67,63 @@ int crypto_sign_keypair(uint8_t *pk, uint8_t *sk) {
 }
 
 /*************************************************
+* Name:        crypto_sign_keypair_derand
+*
+* Description: Karbo PQ patch — deterministic variant of crypto_sign_keypair.
+*              Sources the SEEDBYTES (=32) seedbuf from the caller instead of
+*              randombytes(). All subsequent expansion is deterministic, so
+*              this returns a reproducible (pk, sk) pair for a given seed.
+*              Used for the DNS checkpoint signing key, which is derived from
+*              the maintainer wallet's master seed so the same mnemonic
+*              recovers it.
+*
+* Arguments:   - uint8_t *pk:         output public key (CRYPTO_PUBLICKEYBYTES)
+*              - uint8_t *sk:         output secret key (CRYPTO_SECRETKEYBYTES)
+*              - const uint8_t *seed: input seed (SEEDBYTES = 32 bytes)
+*
+* Returns 0 (success)
+**************************************************/
+int crypto_sign_keypair_derand(uint8_t *pk, uint8_t *sk, const uint8_t *seed) {
+  uint8_t seedbuf[2*SEEDBYTES + CRHBYTES];
+  uint8_t tr[TRBYTES];
+  const uint8_t *rho, *rhoprime, *key;
+  polyvecl mat[K];
+  polyvecl s1, s1hat;
+  polyveck s2, t1, t0;
+
+  /* Use caller-provided seed instead of randombytes(). Remainder of the
+   * function is byte-for-byte identical to crypto_sign_keypair. */
+  memcpy(seedbuf, seed, SEEDBYTES);
+  seedbuf[SEEDBYTES+0] = K;
+  seedbuf[SEEDBYTES+1] = L;
+  shake256(seedbuf, 2*SEEDBYTES + CRHBYTES, seedbuf, SEEDBYTES+2);
+  rho = seedbuf;
+  rhoprime = rho + SEEDBYTES;
+  key = rhoprime + CRHBYTES;
+
+  polyvec_matrix_expand(mat, rho);
+  polyvecl_uniform_eta(&s1, rhoprime, 0);
+  polyveck_uniform_eta(&s2, rhoprime, L);
+
+  s1hat = s1;
+  polyvecl_ntt(&s1hat);
+  polyvec_matrix_pointwise_montgomery(&t1, mat, &s1hat);
+  polyveck_reduce(&t1);
+  polyveck_invntt_tomont(&t1);
+
+  polyveck_add(&t1, &t1, &s2);
+
+  polyveck_caddq(&t1);
+  polyveck_power2round(&t1, &t0, &t1);
+  pack_pk(pk, rho, &t1);
+
+  shake256(tr, TRBYTES, pk, CRYPTO_PUBLICKEYBYTES);
+  pack_sk(sk, rho, tr, key, &t0, &s1, &s2);
+
+  return 0;
+}
+
+/*************************************************
 * Name:        crypto_sign_signature_internal
 *
 * Description: Computes signature. Internal API.

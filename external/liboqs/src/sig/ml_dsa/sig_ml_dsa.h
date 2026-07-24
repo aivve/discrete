@@ -9,9 +9,13 @@
 #define OQS_SIG_ml_dsa_44_length_public_key 1312
 #define OQS_SIG_ml_dsa_44_length_secret_key 2560
 #define OQS_SIG_ml_dsa_44_length_signature 2420
+#define OQS_SIG_ml_dsa_44_length_keypair_seed 32  /* Karbo PQ patch */
 
 OQS_SIG *OQS_SIG_ml_dsa_44_new(void);
 OQS_API OQS_STATUS OQS_SIG_ml_dsa_44_keypair(uint8_t *public_key, uint8_t *secret_key);
+/* Karbo PQ patch — deterministic keygen from a 32-byte seed.
+ * See external/liboqs/UPSTREAM.md. */
+OQS_API OQS_STATUS OQS_SIG_ml_dsa_44_keypair_derand(uint8_t *public_key, uint8_t *secret_key, const uint8_t *seed);
 OQS_API OQS_STATUS OQS_SIG_ml_dsa_44_sign(uint8_t *signature, size_t *signature_len, const uint8_t *message, size_t message_len, const uint8_t *secret_key);
 OQS_API OQS_STATUS OQS_SIG_ml_dsa_44_verify(const uint8_t *message, size_t message_len, const uint8_t *signature, size_t signature_len, const uint8_t *public_key);
 OQS_API OQS_STATUS OQS_SIG_ml_dsa_44_sign_with_ctx_str(uint8_t *signature, size_t *signature_len, const uint8_t *message, size_t message_len, const uint8_t *ctx, size_t ctxlen, const uint8_t *secret_key);

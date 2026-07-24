@@ -49,8 +49,11 @@ set(OQS_ENABLE_SIG_MAYO             OFF CACHE BOOL "" FORCE)
 set(OQS_ENABLE_SIG_CROSS            OFF CACHE BOOL "" FORCE)
 set(OQS_ENABLE_SIG_UOV              OFF CACHE BOOL "" FORCE)
 set(OQS_ENABLE_SIG_ML_DSA           ON  CACHE BOOL "" FORCE)
-# Disable ML-DSA variants we don't use
-set(OQS_ENABLE_SIG_ml_dsa_44        OFF CACHE BOOL "" FORCE)
+# ML-DSA variants: -65 is the consensus/wallet signature. -44 is used only for
+# the DNS checkpoint signing key: a -65 signature (3309 B) cannot fit a single
+# DNS TXT record under the 4096-wire-byte limit in any printable encoding,
+# while -44's 2420 B yields a ~3.4 KB record with headroom. -87 is unused.
+set(OQS_ENABLE_SIG_ml_dsa_44        ON  CACHE BOOL "" FORCE)
 set(OQS_ENABLE_SIG_ml_dsa_65        ON  CACHE BOOL "" FORCE)
 set(OQS_ENABLE_SIG_ml_dsa_87        OFF CACHE BOOL "" FORCE)
 # Stateful signatures — both off (we keep sig_stfl/sig_stfl.c as a no-op shim)

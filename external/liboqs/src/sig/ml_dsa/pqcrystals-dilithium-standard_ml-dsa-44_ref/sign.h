@@ -12,6 +12,14 @@
 #define crypto_sign_keypair DILITHIUM_NAMESPACE(keypair)
 int crypto_sign_keypair(uint8_t *pk, uint8_t *sk);
 
+/* Karbo PQ patch: deterministic keygen from a SEEDBYTES-long seed.
+ * Functionally identical to crypto_sign_keypair() except the seedbuf is
+ * sourced from the caller instead of randombytes(). Used for the DNS
+ * checkpoint signing key, which is derived from the maintainer wallet's
+ * master seed. See external/liboqs/UPSTREAM.md. */
+#define crypto_sign_keypair_derand DILITHIUM_NAMESPACE(keypair_derand)
+int crypto_sign_keypair_derand(uint8_t *pk, uint8_t *sk, const uint8_t *seed);
+
 #define crypto_sign_signature_internal DILITHIUM_NAMESPACE(signature_internal)
 OQS_API int crypto_sign_signature_internal(uint8_t *sig,
                                    size_t *siglen,
