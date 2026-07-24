@@ -19,8 +19,8 @@
 #include "Checkpoints/CheckpointsData.h"
 #include "CryptoNoteConfig.h"
 #include "CryptoNoteCore/CryptoNoteFormatUtils.h"
-#include "PqAddress.h"
-#include "crypto_pq/PqDsa.h"
+#include "PqCheckpointKey.h"
+#include "crypto_pq/PqDsa44.h"
 #include <Common/StringTools.h>
 #include <Logging/LoggerGroup.h>
 
@@ -168,8 +168,8 @@ Crypto::Hash patternHash(uint8_t mult, uint8_t add) {
   return h;
 }
 
-CryptoPQ::DsaKeypairSeed fixedSeed(uint8_t base) {
-  CryptoPQ::DsaKeypairSeed s{};
+CryptoPQ::Dsa44KeypairSeed fixedSeed(uint8_t base) {
+  CryptoPQ::Dsa44KeypairSeed s{};
   for (size_t i = 0; i < s.size(); ++i) s[i] = static_cast<uint8_t>(base + i);
   return s;
 }
@@ -181,14 +181,14 @@ struct SignedRecord {
   std::string record;
 };
 
-SignedRecord makeSignedRecord(const CryptoPQ::DsaSecretKey& sk,
+SignedRecord makeSignedRecord(const CryptoPQ::Dsa44SecretKey& sk,
                               const Crypto::Hash& genesis, uint32_t height) {
   SignedRecord r;
   r.height = height;
   r.hashHex = Common::podToHex(patternHash(5, 9));
-  const std::string payload =
-      Common::podToHex(genesis) + ":" + std::to_string(height) + ":" + r.hashHex;
-  r.record = std::to_string(height) + ":" + r.hashHex + ":" + signMessagePq(payload, sk);
+  const std::string payload = checkpointSignedPayload(
+      Common::podToHex(genesis), std::to_string(height), r.hashHex);
+  r.record = std::to_string(height) + ":" + r.hashHex + ":" + signCheckpoint(payload, sk);
   return r;
 }
 
@@ -196,13 +196,13 @@ SignedRecord makeSignedRecord(const CryptoPQ::DsaSecretKey& sk,
 
 TEST(dns_checkpoints, signed_record_round_trip)
 {
-  auto kp = CryptoPQ::dsa_keygen_from_seed(fixedSeed(0x11));
+  auto kp = CryptoPQ::dsa44_keygen_from_seed(fixedSeed(0x11));
   const Crypto::Hash genesis = patternHash(3, 1);
   const SignedRecord sr = makeSignedRecord(kp.second, genesis, 4321);
 
   uint32_t height = 0;
   std::string hashStr, why;
-  EXPECT_EQ(Checkpoints::verify_signed_dns_record(sr.record, {kp.first}, genesis,
+  EXPECT_EQ(Checkpoints::verify_signed_dns_record(sr.record, std::vector<CryptoPQ::Dsa44PublicKey>{kp.first}, genesis,
                                                   height, hashStr, why),
             Checkpoints::DnsRecordStatus::Accepted) << why;
   EXPECT_EQ(height, 4321u);
@@ -213,17 +213,17 @@ TEST(dns_checkpoints, signed_record_round_trip)
 // by a node whose genesis differs — this is the binding the payload prefix buys.
 TEST(dns_checkpoints, record_bound_to_genesis)
 {
-  auto kp = CryptoPQ::dsa_keygen_from_seed(fixedSeed(0x22));
+  auto kp = CryptoPQ::dsa44_keygen_from_seed(fixedSeed(0x22));
   const Crypto::Hash genesisA = patternHash(3, 1);
   const Crypto::Hash genesisB = patternHash(3, 2);
   const SignedRecord sr = makeSignedRecord(kp.second, genesisA, 777);
 
   uint32_t height = 0;
   std::string hashStr, why;
-  EXPECT_EQ(Checkpoints::verify_signed_dns_record(sr.record, {kp.first}, genesisA,
+  EXPECT_EQ(Checkpoints::verify_signed_dns_record(sr.record, std::vector<CryptoPQ::Dsa44PublicKey>{kp.first}, genesisA,
                                                   height, hashStr, why),
             Checkpoints::DnsRecordStatus::Accepted) << why;
-  EXPECT_EQ(Checkpoints::verify_signed_dns_record(sr.record, {kp.first}, genesisB,
+  EXPECT_EQ(Checkpoints::verify_signed_dns_record(sr.record, std::vector<CryptoPQ::Dsa44PublicKey>{kp.first}, genesisB,
                                                   height, hashStr, why),
             Checkpoints::DnsRecordStatus::BadSignature);
 }
@@ -232,9 +232,9 @@ TEST(dns_checkpoints, record_bound_to_genesis)
 // signer outside the list fails.
 TEST(dns_checkpoints, any_of_n_signers)
 {
-  auto kpA = CryptoPQ::dsa_keygen_from_seed(fixedSeed(0x33));
-  auto kpB = CryptoPQ::dsa_keygen_from_seed(fixedSeed(0x44));
-  auto kpEvil = CryptoPQ::dsa_keygen_from_seed(fixedSeed(0x55));
+  auto kpA = CryptoPQ::dsa44_keygen_from_seed(fixedSeed(0x33));
+  auto kpB = CryptoPQ::dsa44_keygen_from_seed(fixedSeed(0x44));
+  auto kpEvil = CryptoPQ::dsa44_keygen_from_seed(fixedSeed(0x55));
   const Crypto::Hash genesis = patternHash(7, 3);
 
   const SignedRecord byB = makeSignedRecord(kpB.second, genesis, 1000);
@@ -242,10 +242,10 @@ TEST(dns_checkpoints, any_of_n_signers)
 
   uint32_t height = 0;
   std::string hashStr, why;
-  EXPECT_EQ(Checkpoints::verify_signed_dns_record(byB.record, {kpA.first, kpB.first},
+  EXPECT_EQ(Checkpoints::verify_signed_dns_record(byB.record, std::vector<CryptoPQ::Dsa44PublicKey>{kpA.first, kpB.first},
                                                   genesis, height, hashStr, why),
             Checkpoints::DnsRecordStatus::Accepted) << why;
-  EXPECT_EQ(Checkpoints::verify_signed_dns_record(byEvil.record, {kpA.first, kpB.first},
+  EXPECT_EQ(Checkpoints::verify_signed_dns_record(byEvil.record, std::vector<CryptoPQ::Dsa44PublicKey>{kpA.first, kpB.first},
                                                   genesis, height, hashStr, why),
             Checkpoints::DnsRecordStatus::BadSignature);
 }
@@ -253,13 +253,13 @@ TEST(dns_checkpoints, any_of_n_signers)
 // Every malformed-record class fails closed, before any signature work.
 TEST(dns_checkpoints, malformed_records_rejected)
 {
-  auto kp = CryptoPQ::dsa_keygen_from_seed(fixedSeed(0x66));
+  auto kp = CryptoPQ::dsa44_keygen_from_seed(fixedSeed(0x66));
   const Crypto::Hash genesis = patternHash(9, 5);
   const std::string hash64 = Common::podToHex(patternHash(5, 9));
 
   uint32_t height = 0;
   std::string hashStr, why;
-  const std::vector<CryptoPQ::DsaPublicKey> signers{kp.first};
+  const std::vector<CryptoPQ::Dsa44PublicKey> signers{kp.first};
 
   // No delimiter at all.
   EXPECT_EQ(Checkpoints::verify_signed_dns_record("junk", signers, genesis,
@@ -288,17 +288,17 @@ TEST(dns_checkpoints, malformed_records_rejected)
             Checkpoints::DnsRecordStatus::BadSignature);
 }
 
-// The signer list shipped in CryptoNoteConfig.h must contain only valid mainnet
-// PQ addresses — a typo here would silently fail-close DNS checkpoints in a
+// The signer list shipped in CryptoNoteConfig.h must contain only valid
+// checkpoint keys — a typo here would silently fail-close DNS checkpoints in a
 // release build (the loader logs and drops unparseable entries).
-TEST(dns_checkpoints, provisioned_signer_addresses_decode)
+TEST(dns_checkpoints, provisioned_signer_keys_decode)
 {
   for (size_t i = 0; i < CryptoNote::DNS_CHECKPOINT_SIGNERS_COUNT; ++i) {
     const char* entry = CryptoNote::DNS_CHECKPOINT_SIGNERS[i];
     ASSERT_NE(entry, nullptr) << "sentinel inside the counted range at index " << i;
-    PqAddress addr;
-    EXPECT_TRUE(decodePqAddress(std::string(entry), /*testnet=*/false, addr))
-        << "DNS_CHECKPOINT_SIGNERS[" << i << "] is not a valid mainnet PQ address";
+    CryptoPQ::Dsa44PublicKey key{};
+    EXPECT_TRUE(decodeCheckpointKey(std::string(entry), key))
+        << "DNS_CHECKPOINT_SIGNERS[" << i << "] is not a valid checkpoint key (dcpk1...)";
   }
   // The sentinel itself sits one past the counted range.
   EXPECT_EQ(CryptoNote::DNS_CHECKPOINT_SIGNERS[CryptoNote::DNS_CHECKPOINT_SIGNERS_COUNT],

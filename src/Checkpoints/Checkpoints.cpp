@@ -38,7 +38,7 @@
 #include "Common/DnsTools.h"
 #include "CryptoNoteCore/CryptoNoteBasicImpl.h"
 #include "CryptoNoteCore/CryptoNoteFormatUtils.h"
-#include "PqAddress.h"
+#include "PqCheckpointKey.h"
 
 using namespace Logging;
 #undef ERROR
@@ -167,7 +167,7 @@ std::vector<uint32_t> Checkpoints::getCheckpointHeights() const {
 //---------------------------------------------------------------------------
 Checkpoints::DnsRecordStatus Checkpoints::verify_signed_dns_record(
     const std::string& record,
-    const std::vector<CryptoPQ::DsaPublicKey>& signerSpendPubs,
+    const std::vector<CryptoPQ::Dsa44PublicKey>& signerKeys,
     const Crypto::Hash& genesisBlockHash,
     uint32_t& height, std::string& hash_str, std::string& reject_reason) {
   // Required wire format: "<height>:<block_hash_64hex>:<signature>"
@@ -210,16 +210,15 @@ Checkpoints::DnsRecordStatus Checkpoints::verify_signed_dns_record(
     return DnsRecordStatus::Malformed;
   }
 
-  // Verify the ML-DSA signature against any one of the approved signers. The
-  // signed payload is genesis-bound: "<genesis_hex>:<height>:<hash>". The
-  // maintainer produces it with simplewallet's sign_message (which signs with
-  // the wallet's ML-DSA spend key; see CryptoNoteFormatUtils::signMessagePq),
-  // prefixing this network's genesis block hash so the signature is worthless
-  // on any other chain that trusts the same signer key.
-  const std::string signed_payload =
-      Common::podToHex(genesisBlockHash) + ":" + height_str + ":" + hash_str;
-  for (const auto& spendPub : signerSpendPubs) {
-    if (CryptoNote::verifyMessagePq(signed_payload, spendPub, sig_str)) {
+  // Verify the ML-DSA-44 signature against any one of the approved checkpoint
+  // keys. The signed payload is genesis-bound: "<genesis_hex>:<height>:<hash>".
+  // The maintainer produces it with `admin-tools --sign-checkpoint`, prefixing
+  // this network's genesis block hash so the signature is worthless on any
+  // other chain that trusts the same signer key.
+  const std::string signed_payload = CryptoNote::checkpointSignedPayload(
+      Common::podToHex(genesisBlockHash), height_str, hash_str);
+  for (const auto& signerKey : signerKeys) {
+    if (CryptoNote::verifyCheckpoint(signed_payload, signerKey, sig_str)) {
       return DnsRecordStatus::Accepted;
     }
   }
@@ -276,25 +275,25 @@ bool Checkpoints::load_checkpoints_from_dns(const Crypto::Hash& genesisBlockHash
     return true;
   }
 
-  // Pre-parse the approved PQ signer addresses once per DNS fetch. Each signer is
-  // a Discrete PQ address; we keep its ML-DSA-65 spend public key, which
-  // verifyMessagePq checks the record signature against. A mistyped/invalid PQ
-  // address is logged and dropped (it can't open the verifier — decodePqAddress
-  // rejects it — but the diagnostic points at the bad entry).
-  std::vector<CryptoPQ::DsaPublicKey> signerSpendPubs;
-  signerSpendPubs.reserve(CryptoNote::DNS_CHECKPOINT_SIGNERS_COUNT);
+  // Pre-parse the approved checkpoint keys once per DNS fetch. Each entry is a
+  // bech32m "dcpk1..." string wrapping a bare ML-DSA-44 public key, which
+  // verifyCheckpoint checks the record signature against. A mistyped entry is
+  // logged and dropped (decodeCheckpointKey rejects it on the bech32m or the
+  // inner SHA3 checksum), and the diagnostic points at the bad entry.
+  std::vector<CryptoPQ::Dsa44PublicKey> signerKeys;
+  signerKeys.reserve(CryptoNote::DNS_CHECKPOINT_SIGNERS_COUNT);
   for (size_t i = 0; i < CryptoNote::DNS_CHECKPOINT_SIGNERS_COUNT; ++i) {
     const std::string entry(CryptoNote::DNS_CHECKPOINT_SIGNERS[i]);
-    CryptoNote::PqAddress addr;
-    if (CryptoNote::decodePqAddress(entry, addr)) {
-      signerSpendPubs.push_back(addr.spendPub);
+    CryptoPQ::Dsa44PublicKey key{};
+    if (CryptoNote::decodeCheckpointKey(entry, key)) {
+      signerKeys.push_back(key);
     } else {
       logger(Logging::ERROR, BRIGHT_RED)
           << "DNS_CHECKPOINT_SIGNERS[" << i << "]='" << entry
-          << "' is not a valid Discrete PQ address; skipping.";
+          << "' is not a valid Discrete checkpoint key (dcpk1...); skipping.";
     }
   }
-  if (signerSpendPubs.empty()) {
+  if (signerKeys.empty()) {
     logger(Logging::WARNING) << "No usable DNS checkpoint signers after parsing; "
                                 "ignoring all DNS records.";
     return true;
@@ -304,7 +303,7 @@ bool Checkpoints::load_checkpoints_from_dns(const Crypto::Hash& genesisBlockHash
     uint32_t height = 0;
     std::string hash_str;
     std::string reject_reason;
-    switch (verify_signed_dns_record(record, signerSpendPubs, genesisBlockHash,
+    switch (verify_signed_dns_record(record, signerKeys, genesisBlockHash,
                                      height, hash_str, reject_reason)) {
       case DnsRecordStatus::Malformed:
         logger(Logging::WARNING) << "Malformed DNS checkpoint (" << reject_reason

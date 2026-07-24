@@ -26,7 +26,7 @@
 
 #include <CryptoNoteCore/CryptoNoteBasicImpl.h>
 #include <Logging/LoggerRef.h>
-#include "crypto_pq/PqDsa.h"
+#include "crypto_pq/PqDsa44.h"
 
 namespace CryptoNote
 {
@@ -56,15 +56,16 @@ namespace CryptoNote
     enum class DnsRecordStatus { Accepted, Malformed, BadSignature };
 
     // Parse one DNS TXT record "<height>:<block_hash_64hex>:<signature>" and
-    // verify its ML-DSA signature against any of the approved signer spend keys.
-    // The signed payload is genesis-bound — "<genesis_hex>:<height>:<hash_hex>"
-    // — so a record signed for any other deployment (testnet, a fork reusing
-    // this code and signer key) can never be replayed onto this chain via the
-    // shared DNS host. On Accepted, height/hash_str carry the parsed values;
-    // otherwise reject_reason says why. Pure function; no DNS, no logging.
+    // verify its ML-DSA-44 signature against any of the approved checkpoint
+    // keys. The signed payload is genesis-bound —
+    // "<genesis_hex>:<height>:<hash_hex>" — so a record signed for any other
+    // deployment (testnet, a fork reusing this code and signer key) can never be
+    // replayed onto this chain via the shared DNS host. On Accepted,
+    // height/hash_str carry the parsed values; otherwise reject_reason says why.
+    // Pure function; no DNS, no logging.
     static DnsRecordStatus verify_signed_dns_record(
         const std::string& record,
-        const std::vector<CryptoPQ::DsaPublicKey>& signerSpendPubs,
+        const std::vector<CryptoPQ::Dsa44PublicKey>& signerKeys,
         const Crypto::Hash& genesisBlockHash,
         uint32_t& height, std::string& hash_str, std::string& reject_reason);
 
