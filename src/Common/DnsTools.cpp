@@ -23,6 +23,7 @@
 #include <iostream>
 #include <cstring>
 #include <string>
+#include <vector>
 #include <map>
 #include <boost/program_options/variables_map.hpp>
 #include <iostream>
@@ -45,6 +46,23 @@
 #include "DnsTools.h"
 
 namespace Common {
+
+bool joinTxtRdata(const unsigned char* rdata, size_t rdlen, std::string& out) {
+  out.clear();
+  size_t pos = 0;
+  while (pos < rdlen) {
+    const size_t chunk = rdata[pos];
+    if (pos + 1 + chunk > rdlen) {
+      // A length byte runs past the end of the record. Refuse the whole record
+      // rather than reading out of bounds or returning a partial signature.
+      out.clear();
+      return false;
+    }
+    out.append(reinterpret_cast<const char*>(rdata + pos + 1), chunk);
+    pos += 1 + chunk;
+  }
+  return true;
+}
 
 #if defined(__ANDROID__)
   // Android API 28 does not expose res_query in the public NDK headers.
@@ -105,28 +123,39 @@ namespace Common {
     res_init();
     ns_msg nsMsg;
     int response;
-    unsigned char query_buffer[4096];
+    // A signed checkpoint record is ~3.4 KB, and several of them (one per
+    // pinned height) are served from the same name, so the whole response can
+    // run to tens of kilobytes. The old 4096-byte buffer truncated that. Size
+    // it to the DNS protocol maximum for a single message (65535 bytes over
+    // TCP); the resolver falls back to TCP on its own when the UDP answer comes
+    // back with the TC bit set. Heap-allocated to keep it off the stack.
+    std::vector<unsigned char> query_buffer(65536);
     {
       ns_type type = ns_t_txt;
 
       const char * c_domain = (domain).c_str();
-      response = res_query(c_domain, 1, type, query_buffer, sizeof(query_buffer));
+      response = res_query(c_domain, 1, type, query_buffer.data(),
+                           static_cast<int>(query_buffer.size()));
 
       if (response < 0)
         return false;
+      if (static_cast<size_t>(response) > query_buffer.size())
+        return false;  // answer did not fit; treat as a failed lookup
     }
 
-    ns_initparse(query_buffer, response, &nsMsg);
+    ns_initparse(query_buffer.data(), response, &nsMsg);
 
     map<ns_type, function<void(const ns_rr &rr)>> callbacks;
 
     callbacks[ns_t_txt] = [&nsMsg, &records](const ns_rr &rr) -> void {
-      int txt_len = *(unsigned char *) ns_rr_rdata(rr);
-      char txt[256];
-      memset(txt, 0, 256);
-      if (txt_len <= 255){
-        memcpy(txt, ns_rr_rdata(rr) + 1, txt_len);
-        records.push_back(txt);
+      // Join every character-string in this record. Reading only the first
+      // chunk — as this did previously — silently truncated every signed
+      // checkpoint record to 255 bytes on Linux/macOS, so the signature never
+      // verified there. The Windows path above already concatenates, which is
+      // why this only ever broke on POSIX.
+      std::string record;
+      if (joinTxtRdata(ns_rr_rdata(rr), ns_rr_rdlen(rr), record) && !record.empty()) {
+        records.push_back(record);
       }
     };
 

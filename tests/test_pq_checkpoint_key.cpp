@@ -17,8 +17,11 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <string>
+#include <vector>
 
+#include "Common/DnsTools.h"
 #include "PqCheckpointKey.h"
 #include "crypto_pq/PqSeed.h"
 
@@ -179,6 +182,84 @@ TEST(PqCheckpointKey, RecordFitsSingleDnsTxtRecord) {
   // Guard the headroom too, so a future encoding change that silently inflates
   // the record trips here instead of at publish time.
   EXPECT_LT(record.size(), 3600u) << "record grew unexpectedly: " << record.size();
+}
+
+// ─── DNS TXT chunk reassembly ───────────────────────────────────────────────
+// A TXT record's RDATA is a sequence of <=255-byte character-strings. Every
+// signed checkpoint record spans ~14 of them, so joining them correctly is what
+// makes the signature verify at all. This path was previously broken on
+// Linux/macOS (only the first chunk was read).
+
+namespace {
+
+// Encode `content` the way a nameserver puts it on the wire.
+std::vector<unsigned char> asTxtRdata(const std::string& content) {
+  std::vector<unsigned char> rdata;
+  size_t pos = 0;
+  while (pos < content.size()) {
+    const size_t chunk = std::min<size_t>(255, content.size() - pos);
+    rdata.push_back(static_cast<unsigned char>(chunk));
+    rdata.insert(rdata.end(), content.begin() + pos, content.begin() + pos + chunk);
+    pos += chunk;
+  }
+  return rdata;
+}
+
+}  // namespace
+
+TEST(DnsTxtRdata, JoinsShortSingleChunk) {
+  const std::string content = "1:abc";
+  const auto rdata = asTxtRdata(content);
+  std::string out;
+  ASSERT_TRUE(Common::joinTxtRdata(rdata.data(), rdata.size(), out));
+  EXPECT_EQ(out, content);
+}
+
+TEST(DnsTxtRdata, JoinsExactly255Bytes) {
+  const std::string content(255, 'x');
+  const auto rdata = asTxtRdata(content);
+  ASSERT_EQ(rdata.size(), 256u);
+  std::string out;
+  ASSERT_TRUE(Common::joinTxtRdata(rdata.data(), rdata.size(), out));
+  EXPECT_EQ(out, content);
+}
+
+TEST(DnsTxtRdata, JoinsAcrossChunkBoundary) {
+  const std::string content(256, 'y');
+  const auto rdata = asTxtRdata(content);
+  std::string out;
+  ASSERT_TRUE(Common::joinTxtRdata(rdata.data(), rdata.size(), out));
+  EXPECT_EQ(out.size(), 256u) << "truncated at the 255-byte chunk boundary";
+  EXPECT_EQ(out, content);
+}
+
+TEST(DnsTxtRdata, RejectsMalformedLengthByte) {
+  // Length byte claims 200 bytes but only 3 follow.
+  std::vector<unsigned char> rdata{200, 'a', 'b', 'c'};
+  std::string out;
+  EXPECT_FALSE(Common::joinTxtRdata(rdata.data(), rdata.size(), out));
+  EXPECT_TRUE(out.empty());
+}
+
+// The real thing: a full signed checkpoint record must survive the round trip
+// through TXT wire chunking byte-for-byte, and still verify.
+TEST(DnsTxtRdata, RealCheckpointRecordSurvivesChunking) {
+  auto keys = CryptoPQ::deriveCheckpointKeys(testSeed());
+  const std::string payload = checkpointSignedPayload(kGenesisHex, "1", kBlockHex);
+  const std::string sig = signCheckpoint(payload, keys.second);
+  const std::string record = std::string("1:") + kBlockHex + ":" + sig;
+
+  const auto rdata = asTxtRdata(record);
+  EXPECT_GT(rdata.size() - record.size(), 1u) << "expected multiple chunks";
+
+  std::string joined;
+  ASSERT_TRUE(Common::joinTxtRdata(rdata.data(), rdata.size(), joined));
+  ASSERT_EQ(joined, record);
+
+  // And the signature still verifies out of the reassembled record.
+  const size_t d1 = joined.find(':');
+  const size_t d2 = joined.find(':', d1 + 1);
+  EXPECT_TRUE(verifyCheckpoint(payload, keys.first, joined.substr(d2 + 1)));
 }
 
 int main(int argc, char** argv) {
