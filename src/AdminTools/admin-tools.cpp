@@ -30,6 +30,7 @@
 #include "Common/StringTools.h"
 #include "CryptoNoteCore/Currency.h"
 #include "CryptoNoteCore/GenesisTreasuryReserve.h"
+#include "Checkpoints/Checkpoints.h"
 #include "PqAddress.h"
 #include "PqCheckpointKey.h"
 #include "crypto_pq/PqSeed.h"
@@ -62,6 +63,13 @@ namespace command_line
     "mnemonic from stdin and prints the DNS TXT record to publish.", 0};
   const command_line::arg_descriptor<std::string> arg_block_hash = {"block-hash",
     "Block hash (64 hex chars) to pin, used with --sign-checkpoint.", ""};
+  const command_line::arg_descriptor<std::string> arg_verify_checkpoint = {"verify-checkpoint",
+    "Verify a published DNS checkpoint record end-to-end, exactly as a node would. "
+    "Pass the full \"<height>:<hash>:<sig>\" record; supply the signer with "
+    "--checkpoint-signer (a dcpk1... key), else the baked-in DNS_CHECKPOINT_SIGNERS are used.", ""};
+  const command_line::arg_descriptor<std::string> arg_checkpoint_signer = {"checkpoint-signer",
+    "A dcpk1... checkpoint key to verify --verify-checkpoint against (repeatable is not "
+    "needed for a single signer).", ""};
 }
 
 // Read the maintainer's 25-word mnemonic from stdin and recover the 32-byte PQ
@@ -224,6 +232,63 @@ bool generate_treasury_reserve_accounts(const po::variables_map& vm, Currency& c
     return true;
 }
 
+// Verify a published record with the daemon's own code path, so a "valid" here
+// means the node will accept it — no reimplementation to drift out of sync.
+bool verify_checkpoint(const po::variables_map& vm, Currency& currency) {
+    const std::string record = command_line::get_arg(vm, command_line::arg_verify_checkpoint);
+    const std::string signerArg = command_line::get_arg(vm, command_line::arg_checkpoint_signer);
+
+    // Collect the signer key(s): an explicit --checkpoint-signer overrides the
+    // baked-in list (handy before the config is provisioned).
+    std::vector<CryptoPQ::Dsa44PublicKey> signers;
+    if (!signerArg.empty()) {
+        CryptoPQ::Dsa44PublicKey key{};
+        if (!CryptoNote::decodeCheckpointKey(signerArg, key)) {
+            std::cerr << WarningMsg("--checkpoint-signer is not a valid dcpk1... key.") << std::endl;
+            return false;
+        }
+        signers.push_back(key);
+    } else {
+        for (size_t i = 0; i < CryptoNote::DNS_CHECKPOINT_SIGNERS_COUNT; ++i) {
+            CryptoPQ::Dsa44PublicKey key{};
+            if (CryptoNote::decodeCheckpointKey(CryptoNote::DNS_CHECKPOINT_SIGNERS[i], key)) {
+                signers.push_back(key);
+            }
+        }
+        if (signers.empty()) {
+            std::cerr << WarningMsg("No signer given and DNS_CHECKPOINT_SIGNERS is empty; "
+                                    "pass --checkpoint-signer <dcpk1...>.") << std::endl;
+            return false;
+        }
+    }
+
+    const size_t chunks = (record.size() + 254) / 255;
+    const size_t wireBytes = record.size() + chunks;
+
+    uint32_t height = 0;
+    std::string hashStr, why;
+    const auto status = CryptoNote::Checkpoints::verify_signed_dns_record(
+        record, signers, currency.genesisBlockHash(), height, hashStr, why);
+
+    std::cout << "  genesis: " << Common::podToHex(currency.genesisBlockHash()) << "\n";
+    std::cout << "  size:    " << record.size() << " chars, " << wireBytes << " wire bytes\n";
+
+    switch (status) {
+      case CryptoNote::Checkpoints::DnsRecordStatus::Accepted:
+        std::cout << SuccessMsg("  VALID — a node would accept this checkpoint: height "
+                                + std::to_string(height) + " -> " + hashStr + "\n");
+        return true;
+      case CryptoNote::Checkpoints::DnsRecordStatus::Malformed:
+        std::cerr << WarningMsg("  MALFORMED (" + why + ")") << std::endl;
+        return false;
+      case CryptoNote::Checkpoints::DnsRecordStatus::BadSignature:
+        std::cerr << WarningMsg("  BAD SIGNATURE (" + why + ") — wrong signer, wrong genesis, "
+                                "or the record was altered.") << std::endl;
+        return false;
+    }
+    return false;
+}
+
 int main(int argc, char** argv) {
     LoggerManager logManager;
     LoggerRef logger(logManager, "admin-tools");
@@ -242,6 +307,8 @@ int main(int argc, char** argv) {
         command_line::add_arg(desc_cmd_only, command_line::arg_checkpoint_key);
         command_line::add_arg(desc_cmd_only, command_line::arg_sign_checkpoint);
         command_line::add_arg(desc_cmd_only, command_line::arg_block_hash);
+        command_line::add_arg(desc_cmd_only, command_line::arg_verify_checkpoint);
+        command_line::add_arg(desc_cmd_only, command_line::arg_checkpoint_signer);
         command_line::add_arg(desc_cmd_only, command_line::arg_help);
 
         bool r = command_line::handle_error_helper(desc_cmd_only, [&]()
@@ -259,6 +326,10 @@ int main(int argc, char** argv) {
 
             if (command_line::get_arg(vm, command_line::arg_sign_checkpoint) > 0) {
                 return sign_checkpoint(vm, currency);
+            }
+
+            if (!command_line::get_arg(vm, command_line::arg_verify_checkpoint).empty()) {
+                return verify_checkpoint(vm, currency);
             }
 
             std::cout << desc_cmd_only << std::endl;

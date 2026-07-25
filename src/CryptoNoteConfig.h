@@ -326,18 +326,8 @@ const char     DNS_CHECKPOINTS_HOST[]                        = "checkpoints.disc
 // and works for any count including zero (MSVC rejects zero-element C
 // arrays, but a one-element `{ nullptr }` is well-formed).
 constexpr const char* const DNS_CHECKPOINT_SIGNERS[]         = {
-  // Maintainer checkpoint signer #1 — RE-PROVISION REQUIRED before launch.
-  //
-  // The previous entry here was an ML-DSA-65 PQ wallet address, which this
-  // loader can no longer use: checkpoint records are now signed with an
-  // ML-DSA-44 key so they fit a single DNS TXT record. The SAME offline signer
-  // wallet still works — its checkpoint key is derived from the same seed — so
-  // recovery is just: `admin-tools --checkpoint-key`, paste the existing
-  // mnemonic, and put the printed "dcpk1..." key here.
-  //
-  // Until then this list is empty and DNS checkpoint loading fail-closes: every
-  // record is ignored, which is the safe state (an unauthenticated DNS record
-  // must never be able to pin a block).
+  // Maintainer checkpoint signer #1
+  "dcpk1qyqzq4ekwh7muwrts5txpnvfeyuj96ufcc79smwz07chn3l3zudtsc7gvrm0zysda4a4kk6sxynvf3ha9dhsu5wfqcemxnllkwdr9ftkt923kmdcjdmzvgnm7k59j23sw4wwvsy9w8nvw7x2qzmrvpcel22mdrsmjkdkq58zu873dla2qmrt7hp70umc64qcllwzkdrlem8gf5eth0kak5awuc82se4kuhaa98z690282runqazgzng6s2f54hyrx6lttpjeu9rlgj7pxj7gktlcy6q946yu96uces33g5rghc0v5q87amaz7x92gdy5rc3k8zjsvdxfkdqhnjwe3htkkj2mnwnu2jk6l086r9ghhyn4070pu647d870qwlnv54pnsr3cxaylh6uxxwg7l4uuhwkvja0nhlregxlu6yhlersrq96nap88shxc08zagf554ryjxhv22sssjd08r06hey6lmpcv8qclwrf0m0xcmeqn7zm5d3x6rmtecl7evglnppdmfdyssnv9upjecl2sstamqs9vzt9wja76qeyee0y3qr7rvx0pyw4zkh4h8ehqmz80tg78fzquf3wvahje22cw7sfu83qenjtwhu3cttmq7yf8g7k5awp2xqpr4jm5c3u3zyq75llfrfpkx8rfa9msswgwr283gc5459xycckqh2c9qrzvm80qwcjsglkea8gtdxc5udf7euh2d6ksw2tnhjtpftdxnah7kx4l9ddcxfptuvs8uqvdwt0wnwjtrmndvxmq4cw4tjnsd6rqe0j6x5x8yycz63z9tqrmdgxx2uj0gea5dfae8asphhzykp3pnhp0fqpyh655w0w5ugsd4t07j2vzfr72ey4hrwft094kvu7lj5t38vjzhhwpfpadt34rqgme5avlejx9qjjv8mgdhgdysxv752yg6uhqx9fl8j6uedkvems2w5swrh27228w0a96c0wlllk5h6cytg2uyqll3nk87eppflszgmrzvqzcnpg7qukqpxmvfp4yxusygmd9amg0sakzgw8q7cla7664mkzaelpjp3dl64vgatspewyw3kjwtq42jp4s2ys5xljhsv57rxp607n9xfeet8mp5ayljs76lu9s2yrzff78emv3dtzysj2qyewnv8ec7lavwjxfs5g3p44q4kuvcalj6z0svqnxuzrlqn39cu6y26snx2jt3vunn6xtkpg0uhdfgmwq4k5fmu2xzrms2ud0lx05ugf9er6l462xecjn5zmkvu0w2dpynwsg8fnk7ufqa64uwcccrckwyfp7gnv0twu24y49uykffzydjllmhpczul5jmtakwy34znuejsalf7nswswtncg5clru46jv6pjpm2j6dhkpzkr3wh8tknje37n9f65awducveerlrgcerv6emrcv6x5mwcjgarj8mctqcnuktadjt4epf7peulnn6n9q0zr2cpayudr8c6afskm3qgwu9mcmj6h99x4ghdhhqjys8srd5kjdzrhsr3lvkmkauedekh2ttkync2mza720eqtw7gf5z9wqv4k3ranjjcajn9g4zhxuf937xxpkuveynar6czpzgd8nmd6ztkmvx49uucrpst0kjl5m3zgjtjjnqw3xwfwscl54z8xvuhv29d7sgu44phnfqzfspyt65hr2srz9sympxh0rj2qms4qf6vr3aglqw9583wyljxprq5q7435k3rdcxurzykn9an24vs3d8hfckdlxadt6hjw4sxs52pclkfwvhqusdauu699q86euracahuf98z832fuz3nr7tfc44857f7xtcjesse9hqm2xfjycl60m4z52h2w77z7gdrq8gmr740m5ukk0a4vd8unrdj68ds2yqnml9hrngpl5ms4ctp5x6sre232qt76dauzwnkqkke7uqvthkun9kj4p9jkptlrnaq8wyt7p7uhr554e96tjup45mx2kf4f00hy9xpvv0dadjp20aqev77eca66l2tlrexqn0gv55gr788tgkvfr4w3r5jwfy0vj0rq5ecpn856mjz5hrz03rpvj5nm3hulm9evf8spa55f6lnwf6svagxv7",
   nullptr   // sentinel — keeps DNS_CHECKPOINT_SIGNERS_COUNT auto-tracking
 };
 constexpr size_t DNS_CHECKPOINT_SIGNERS_COUNT                =
