@@ -14,6 +14,7 @@
 #include <boost/filesystem.hpp>
 
 #include "crypto_pq/PqPaymentProof.h"
+#include "CompactPqPaymentProof.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -167,6 +168,15 @@ bool PaymentProofArchive::decodeRecord(const std::string& bytes, Crypto::Hash& g
   for (auto& e : decoded.recipients) {
     if (!takeString(bytes, p, kMaxAddress, e.address) || !take64(bytes, p, e.amount) ||
         !takeString(bytes, p, kMaxProof, e.proof)) return fail("malformed entry");
+#ifdef DISCRETE_COMPACT_PQ
+    CompactPqPaymentProof compact;
+    if (decodeCompactPqPaymentProof(e.proof, compact)) {
+      if (std::memcmp(compact.genesisId.data(), genesisId.data, 32) ||
+          std::memcmp(compact.txid.data(), txid.data, 32))
+        return fail("confidential proof binding mismatch");
+      continue;
+    }
+#endif
     PqPaymentProof proof;
     if (!decodePqPaymentProof(e.proof, proof) ||
         std::memcmp(proof.genesisId.data(), genesisId.data, 32) != 0 ||

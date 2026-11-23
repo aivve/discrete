@@ -140,6 +140,13 @@ bool Blockchain::checkTransactionInputs(const CryptoNote::Transaction& tx, Block
     maxUsedBlock.clear(); lastFailed.clear();
     return checkTransactionInputs(tx, maxUsedBlock.height, maxUsedBlock.id, &tail);
   }
+  if(tx.txType==TX_COMPACT_PQ){
+    // Activation, maturity and pool reserve can change while the previously
+    // failed block remains an ancestor. A failed-block cache is not a validity
+    // witness for this family; resolve against the current state every time.
+    const bool valid=checkTransactionInputs(tx,maxUsedBlock.height,maxUsedBlock.id,&tail);
+    lastFailed=valid?BlockInfo{}:tail;return valid;
+  }
 
   if (maxUsedBlock.empty()) {
     if (!lastFailed.empty() && getCurrentBlockchainHeight() > lastFailed.height &&
@@ -797,8 +804,8 @@ Difficulty Blockchain::getDifficultyForNextBlock(const Crypto::Hash& prevHash) {
     timestamps.reserve(metas.size());
     cumulative_difficulties.reserve(metas.size());
     for (const auto& m : metas) {
-      timestamps.push_back(m.timestamp);
-      cumulative_difficulties.push_back(m.cumulativeDifficulty);
+      timestamps.push_back(static_cast<uint64_t>(m.timestamp));
+      cumulative_difficulties.push_back(static_cast<uint64_t>(m.cumulativeDifficulty));
     }
 
     return m_currency.nextDifficulty(chainHeight, BlockMajorVersion,
@@ -862,7 +869,7 @@ bool Blockchain::getBackwardBlocksSize(size_t from_height, std::vector<size_t>& 
   // Read the range in a single cursor scan instead of one txn per block.
   std::vector<DbBlockMeta> metas;
   m_db.getBlockMetaRange(start_offset, static_cast<uint32_t>(from_height), metas);
-  for (const auto& m : metas) sz.push_back(m.blockCumulativeSize);
+  for (const auto& m : metas) sz.push_back(static_cast<size_t>(m.blockCumulativeSize));
   return true;
 }
 
@@ -946,7 +953,7 @@ bool Blockchain::complete_timestamps_vector(uint8_t blockMajorVersion,
   do {
     DbBlockMeta meta{};
     m_db.getBlockMeta(static_cast<uint32_t>(start_top_height), meta);
-    timestamps.push_back(meta.timestamp);
+    timestamps.push_back(static_cast<uint64_t>(meta.timestamp));
     if (start_top_height == 0) break;
     --start_top_height;
   } while (start_top_height != stop_offset);
@@ -974,7 +981,9 @@ bool Blockchain::check_block_timestamp_main(const Block& b) {
 
   std::vector<uint64_t> timestamps;
   timestamps.reserve(metas.size());
-  for (const auto& m : metas) timestamps.push_back(m.timestamp);
+  // DbBlockMeta is a packed 100-byte disk record. Materialize the value before
+  // passing it to push_back(const uint64_t&), which requires aligned storage.
+  for (const auto& m : metas) timestamps.push_back(static_cast<uint64_t>(m.timestamp));
 
   return check_block_timestamp(std::move(timestamps), b);
 }
@@ -1913,7 +1922,7 @@ bool Blockchain::checkTransactionInputs(const Transaction& tx, const Crypto::Has
     // runs at pool admission and again when the block template is filled, before a
     // miner spends any work on it. Paid registrations ride on TX_PQ, free ones on
     // TX_FREE_REG — both are covered.
-    if ((isPqTransfer(tx.txType) || tx.txType == TX_FREE_REG) && isPqAccountAlreadyRegistered(tx)) {
+    if ((isPqTransfer(tx.txType) || tx.txType == TX_COMPACT_PQ || tx.txType == TX_FREE_REG) && isPqAccountAlreadyRegistered(tx)) {
       logger(INFO, BRIGHT_WHITE) << "Account already registered, rejecting tx " << getObjectHash(tx);
       return false;
     }
@@ -1937,6 +1946,8 @@ bool Blockchain::checkTransactionInputs(const Transaction& tx, const Crypto::Has
         return false;
       }
       return checkPqInputs(tx, pmax_used_block_height);
+    } else if (tx.txType == TX_COMPACT_PQ) {
+      return checkCompactPqInputs(tx,pmax_used_block_height,nullptr,validationHeight);
     } else if (tx.txType == TX_FREE_REG) {
       return checkFreeRegInputs(tx, pmax_used_block_height);
     } else if (tx.txType == TX_COINBASE) {
@@ -2090,12 +2101,52 @@ uint64_t Blockchain::pqReferencedInputAmount(const Transaction& tx) {
   return sum;
 }
 
+bool Blockchain::getCompactPqReserve(uint64_t& reserve) {
+  std::lock_guard<decltype(m_blockchain_lock)> lk(m_blockchain_lock);
+  return m_db.getCompactReserve(reserve);
+}
+
+bool Blockchain::checkCompactPqInputs(const Transaction& tx,uint32_t* maxHeight,CompactPqDelta* delta,
+                                    uint32_t validationHeight) {
+  std::lock_guard<decltype(m_blockchain_lock)> lk(m_blockchain_lock);
+  if(maxHeight)*maxHeight=0;
+  const uint32_t at=validationHeight==AT_TIP?getCurrentBlockchainHeight():validationHeight;
+  if(at==0 || !compactPqSupported() || !m_currency.compactPqActive(at) || !checkCompactPqSemantic(tx))return false;
+  std::vector<CompactPqResolvedInput> resolved;uint32_t highest=0;
+  for(const auto& input:tx.inputs){
+    const auto& i=boost::get<PqInput>(input);CompactPqResolvedInput r;r.prevTxid=i.prevTxid;r.prevOutIndex=i.prevOutIndex;
+    uint32_t height;uint16_t slot;
+    if(m_db.getTxIndex(i.prevTxid,height,slot) && height<at){
+      try{
+        const auto parent=transactionByIndex(TransactionIndex{height,slot});
+        if(i.prevOutIndex<parent.tx.outputs.size()){
+          r.output=parent.tx.outputs[i.prevOutIndex];r.exists=true;
+          r.spendable=is_tx_spendheight_unlocked(r.output.unlockHeight,at) && !m_db.hasSpentKey(pqInputNullifierAsKeyImage(i));
+          highest=std::max(highest,height);
+        }
+      }catch(const std::exception&){r.exists=false;r.spendable=false;}
+    }
+    resolved.push_back(std::move(r));
+  }
+  CompactPqDelta checked;std::string error;
+  const uint64_t floor=parameters::pqTxFeeFloor(parameters::MINIMUM_FEE,tx.extra.size());
+  if(!CryptoNote::checkCompactPqInputs(tx,resolved,m_currency.genesisBlockHash(),floor,checked,&error))return false;
+  uint64_t reserve,next;
+  if(!m_db.getCompactReserve(reserve) || !compactPqNextReserve(reserve,checked,next) || next>m_currency.moneySupply())return false;
+  if(delta)*delta=std::move(checked);
+  if(maxHeight)*maxHeight=highest;return true;
+}
+
 bool Blockchain::getPqTransactionFee(const Transaction& tx, uint64_t& fee) {
   std::lock_guard<decltype(m_blockchain_lock)> lk(m_blockchain_lock);
   if (isSwapTransaction(tx)) {
     std::string error;
     return checkSwapTransactionSemantic(tx, &error) &&
       swapResolvedFee(tx, resolveSwapInputs(tx, getCurrentBlockchainHeight(), nullptr), fee, &error);
+  }
+  if(tx.txType==TX_COMPACT_PQ){
+    if(!m_currency.compactPqActive(getCurrentBlockchainHeight()) || !checkCompactPqSemantic(tx))return false;
+    fee=tx.compactFee;return true; // conservation is independently checked at input validation.
   }
   const uint64_t inAmount = pqReferencedInputAmount(tx);
   const uint64_t outAmount = getOutputAmount(tx);
@@ -2632,7 +2683,7 @@ bool Blockchain::pushBlock(const Block& blockData, const std::vector<Transaction
       // getInputAmount would read 0 and the fee would underflow. Resolve the
       // referenced amounts instead.
       const bool pqOnlyInputs = curTx.version >= TRANSACTION_VERSION_1 &&
-        (isPqTransfer(curTx.txType) || isSwapTransaction(curTx));
+        (isPqTransfer(curTx.txType) || isSwapTransaction(curTx) || curTx.txType == TX_COMPACT_PQ);
       uint64_t fee = 0;
       if (pqOnlyInputs) {
         if (!getPqTransactionFee(curTx, fee)) {
@@ -2658,7 +2709,7 @@ bool Blockchain::pushBlock(const Block& blockData, const std::vector<Transaction
       // Under a confirmed checkpoint the block hash has already been verified by
       // the network. Skip the expensive per-input validation (key-image domain
       // check, output-key LMDB scans) - pushTransaction still records everything.
-      if (!inCheckpoint &&
+      if ((!inCheckpoint || curTx.txType == TX_COMPACT_PQ) &&
           !checkTransactionInputs(block.transactions.back().tx, nullptr, block.height)) {
         logger(INFO, BRIGHT_WHITE) << "Block " << blockHash
           << " has at least one transaction with wrong inputs: " << tx_id;
@@ -2875,6 +2926,11 @@ bool Blockchain::pushTransaction(BlockEntry& block, const Crypto::Hash& transact
   }
 
   Transaction& tx = block.transactions[transactionIndex.transaction].tx;
+  if(tx.txType==TX_COMPACT_PQ){
+    CompactPqDelta delta;uint64_t before,after;
+    if(!checkCompactPqInputs(tx,nullptr,&delta,block.height) || !m_db.getCompactReserve(before) ||
+       !compactPqNextReserve(before,delta,after) || !m_db.putCompactReserve(transactionHash,before,after))return false;
+  }
 
   // Record spent images for BOTH classical KeyInput key images and v2 PqInput
   // nullifiers in the one type-agnostic spent-key set (they are 32-byte spend
@@ -2959,6 +3015,8 @@ bool Blockchain::pushTransaction(BlockEntry& block, const Crypto::Hash& transact
 void Blockchain::popTransaction(const Transaction& transaction,
                                  const Crypto::Hash& transactionHash,
                                  uint32_t blockHeight) {
+  if(transaction.txType==TX_COMPACT_PQ && !m_db.undoCompactReserve(transactionHash))
+    throw std::runtime_error("compact reserve undo is missing or inconsistent");
   // Discrete: no KeyOutput global index to roll back — all outputs are PqOutput.
   // Remove spent tags (PQ nullifiers) from the single
   // spent-key set. After this a rolled-back KeyInput's key image or a PqInput's
@@ -3061,6 +3119,7 @@ void Blockchain::removeLastBlock() {
     m_db.beginWriteTxn();
   }
 
+  try {
   // Pop transactions in reverse (last non-coinbase first, coinbase last)
   for (int i = static_cast<int>(txToRemove.size()) - 1; i >= 0; --i) {
     popTransaction(txToRemove[i].second, txToRemove[i].first, height);
@@ -3077,6 +3136,10 @@ void Blockchain::removeLastBlock() {
 
   if (ownTxn) {
     m_db.commitTxn();
+  }
+  } catch (...) {
+    if (ownTxn) m_db.abortTxn();
+    throw;
   }
 }
 

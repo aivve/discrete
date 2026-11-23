@@ -1,0 +1,41 @@
+{
+  "commit": "ca7933e47d3a3451d81e72ac174dcb5aa28b59d1",
+  "files": {
+    "int_lib.h": {
+      "url": "https://raw.githubusercontent.com/llvm/llvm-project/ca7933e47d3a3451d81e72ac174dcb5aa28b59d1/compiler-rt/lib/builtins/int_lib.h",
+      "sha256": "d79f2a9f4756e89fdd7a786fea5361720f40563a6d7c34d078505a236892d28f"
+    },
+    "int_types.h": {
+      "url": "https://raw.githubusercontent.com/llvm/llvm-project/ca7933e47d3a3451d81e72ac174dcb5aa28b59d1/compiler-rt/lib/builtins/int_types.h",
+      "sha256": "bc956eca1626fee5b6242053bafd92bf0b1def230140ee36a9725034aeb02fa8"
+    },
+    "int_util.h": {
+      "url": "https://raw.githubusercontent.com/llvm/llvm-project/ca7933e47d3a3451d81e72ac174dcb5aa28b59d1/compiler-rt/lib/builtins/int_util.h",
+      "sha256": "63d06198ab720a75c20bfd84be895c2746581b129168bae6201e7384bbb0473b"
+    },
+    "int_endianness.h": {
+      "url": "https://raw.githubusercontent.com/llvm/llvm-project/ca7933e47d3a3451d81e72ac174dcb5aa28b59d1/compiler-rt/lib/builtins/int_endianness.h",
+      "sha256": "ec5175561075845b7b16a92ad5ecdfd42a284de2736dd07e4ca7011b75c37709"
+    },
+    "int_div_impl.inc": {
+      "url": "https://raw.githubusercontent.com/llvm/llvm-project/ca7933e47d3a3451d81e72ac174dcb5aa28b59d1/compiler-rt/lib/builtins/int_div_impl.inc",
+      "sha256": "833906405d418f0f421d6155acc5abf79d9902ed37a44903d01c95ff55d3a010"
+    },
+    "modti3.c": {
+      "url": "https://raw.githubusercontent.com/llvm/llvm-project/ca7933e47d3a3451d81e72ac174dcb5aa28b59d1/compiler-rt/lib/builtins/modti3.c",
+      "sha256": "23b5f5af57a8a3ccdab785eec6e486bffef932cee87ff1152b3beedaa6296414"
+    },
+    "umodti3.c": {
+      "url": "https://raw.githubusercontent.com/llvm/llvm-project/ca7933e47d3a3451d81e72ac174dcb5aa28b59d1/compiler-rt/lib/builtins/umodti3.c",
+      "sha256": "3d88088419d87b486858a4bf54ff08209944ae526c77b8dc5e0c0b6b8001c1e9"
+    },
+    "udivmodti4.c": {
+      "url": "https://raw.githubusercontent.com/llvm/llvm-project/ca7933e47d3a3451d81e72ac174dcb5aa28b59d1/compiler-rt/lib/builtins/udivmodti4.c",
+      "sha256": "2fb3eb297e006000935452cb34622b389c5ce39af6e1416b4a11398b78142251"
+    },
+    "LICENSE.TXT": {
+      "url": "https://raw.githubusercontent.com/llvm/llvm-project/ca7933e47d3a3451d81e72ac174dcb5aa28b59d1/compiler-rt/LICENSE.TXT",
+      "sha256": "1a8f1058753f1ba890de984e48f0242a3a5c29a6a8f2ed9fd813f36985387e8d"
+    }
+  }
+}

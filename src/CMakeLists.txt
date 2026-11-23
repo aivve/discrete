@@ -73,6 +73,10 @@ target_include_directories(CryptoPq PUBLIC
 add_library(CryptoNoteCore ${CryptoNoteCore})
 # CryptoPq provides PQ derivations (nullifiers) used by consensus state.
 target_link_libraries(CryptoNoteCore PUBLIC Checkpoints CryptoPq ${LMDB_LIBRARY})
+if(BUILD_COMPACT_PQ)
+  target_compile_definitions(CryptoNoteCore PUBLIC DISCRETE_COMPACT_PQ=1)
+  target_link_libraries(CryptoNoteCore PUBLIC CompactPQTransaction)
+endif()
 add_library(Http ${Http})
 add_library(InProcessNode ${InProcessNode})
 add_library(Logging ${Logging})
@@ -123,6 +127,10 @@ add_library(JsonRpcServer ${JsonRpcServer})
 # them (MSVC resolves regardless of order).
 target_link_libraries(Rpc Wallet)
 target_link_libraries(Wallet Rpc)
+if(BUILD_COMPACT_PQ)
+  target_link_libraries(Wallet CryptoNoteCore)
+  target_compile_definitions(Wallet PUBLIC DISCRETE_COMPACT_PQ=1)
+endif()
 
 if (MSVC)
   add_executable(Daemon ${Daemon} BinaryInfo/daemon.rc)

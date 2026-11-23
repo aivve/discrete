@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "abi": "x86_64 Windows UCRT, 64-bit GMP limbs, MPFR TLS",
+  "packages": {
+    "gmp": {
+      "version": "6.3.0-2",
+      "url": "https://repo.msys2.org/mingw/clang64/mingw-w64-clang-x86_64-gmp-6.3.0-2-any.pkg.tar.zst",
+      "archive_sha256": "69f2f77c6c25e9f6bb0fed4ce0df1883054282236857cd17e6eb1aa0e717470e",
+      "signature_url": "https://repo.msys2.org/mingw/clang64/mingw-w64-clang-x86_64-gmp-6.3.0-2-any.pkg.tar.zst.sig",
+      "signer_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57",
+      "files": {
+        "include/gmp.h": "749679971adcd5a6313a0c605487a5d8250e0c5cb62427f78e6c953ef3e53de4",
+        "bin/libgmp-10.dll": "3f3482cc32744fbdfa8f816e9345ab29f75db0b14ee50fb0f429b6b7f85310e8"
+      }
+    },
+    "mpfr": {
+      "version": "4.2.2-3",
+      "url": "https://repo.msys2.org/mingw/clang64/mingw-w64-clang-x86_64-mpfr-4.2.2-3-any.pkg.tar.zst",
+      "archive_sha256": "6f9c91c4d0326ae2794914499a3a776a317361061be62f51193c15fc2571b8f5",
+      "signature_url": "https://repo.msys2.org/mingw/clang64/mingw-w64-clang-x86_64-mpfr-4.2.2-3-any.pkg.tar.zst.sig",
+      "signer_fingerprint": "5F944B027F7FE2091985AA2EFA11531AA0AA7F57",
+      "files": {
+        "include/mpfr.h": "588c2bd606cba060afb49cd024f9119e996089a341a99d1dc7e0367622335a13",
+        "bin/libmpfr-6.dll": "253a0c7cc5551cc893da7d3147736d9c568eb5c9d8466a9477d20066c330fbe7"
+      }
+    }
+  }
+}

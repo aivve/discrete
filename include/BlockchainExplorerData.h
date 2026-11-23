@@ -99,6 +99,7 @@ struct KeyInputDetails {
 struct PqInputDetails {
   PqInput input;
   uint64_t amount = 0;
+  bool amountHidden = false; // presentation metadata; derived from referenced output
   Crypto::Hash nullifier;
   TransactionOutputReferenceDetails output;
 };
@@ -129,6 +130,7 @@ struct TransactionDetails {
   uint64_t timestamp = 0;
   uint8_t version = 0;
   uint8_t txType = 0;
+  bool hasHiddenAmounts = false; // when true, totals contain public amounts only
   Crypto::Hash paymentId;
   bool hasPaymentId = false;
   bool inBlockchain = false;

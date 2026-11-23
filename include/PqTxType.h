@@ -44,6 +44,8 @@ enum PqTxType : uint8_t {
   // records using that byte are not compatible with this profile.
   TX_SWAP_FUND = 0x06,
   TX_SWAP_SPEND = 0x05,
+  // Candidate confidential-amount family; requires explicit fork activation.
+  TX_COMPACT_PQ = 0x20,
 };
 
 static_assert(TX_SWAP_FUND != TX_PQ_V2 && TX_SWAP_SPEND != TX_PQ_V2 &&

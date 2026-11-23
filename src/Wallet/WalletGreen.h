@@ -35,6 +35,7 @@
 #include "Wallet/WalletLedgerConsumer.h"
 #include "Wallet/PqTransactionBuilder.h"
 #include "Wallet/PqSender.h"
+#include "Wallet/CompactPqSender.h"
 #include "Wallet/PaymentProofArchive.h"
 #include "../CryptoNoteConfig.h"
 
@@ -114,6 +115,10 @@ public:
   // Returns the built+relayed result. Throws on a tracking wallet / insufficient
   // funds. (The fee-free alternative is buildPqFreeRegTransaction.)
   PqSendResult registerPqAccountPaid();
+#ifdef DISCRETE_COMPACT_PQ
+  CompactPqSendResult prepareCompactPqTransfer(const PqSendRequest&,bool publicRecipients=false);
+  CompactPqSendResult sendCompactPqTransfer(const PqSendRequest&,bool publicRecipients=false,const std::vector<std::string>& recipientAddresses = {});
+#endif
 
   // --- Deposit-wallet scheme (Spec 1 aggregated-multikey / Spec 2 single-key-index)
   // The scheme is chosen ONCE at container creation and persisted; it cannot be

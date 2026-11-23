@@ -237,8 +237,21 @@ bool BlockchainExplorerDataBuilder::fillTransactionDetails(const Transaction& tr
 
   const bool pqOnlyInputs = transaction.version >= TRANSACTION_VERSION_1 &&
     (isPqTransfer(transaction.txType) || isSwapTransaction(transaction));
+  const bool compactInputs = transaction.version == TRANSACTION_VERSION_1 && transaction.txType == TX_COMPACT_PQ;
+  transactionDetails.hasHiddenAmounts = compactInputs;
   const bool freeRegTransaction = transaction.version >= TRANSACTION_VERSION_1 && transaction.txType == TX_FREE_REG;
-  if (pqOnlyInputs) {
+  if (compactInputs) {
+    transactionDetails.fee=transaction.compactFee;
+    transactionDetails.totalInputsAmount=0;
+    for(const auto& input:transaction.inputs){
+      if(input.type()!=typeid(PqInput))return false;
+      const auto& in=boost::get<PqInput>(input);Transaction parent;
+      if(!m_core.getTransaction(in.prevTxid,parent,true)||in.prevOutIndex>=parent.outputs.size())return false;
+      const auto amount=parent.outputs[in.prevOutIndex].amount;
+      if(amount>UINT64_MAX-transactionDetails.totalInputsAmount)return false;
+      transactionDetails.totalInputsAmount+=amount;
+    }
+  } else if (pqOnlyInputs) {
     uint64_t fee = 0;
     if (!m_core.getPqTransactionFee(transaction, fee)) {
       return false;
@@ -301,6 +314,7 @@ bool BlockchainExplorerDataBuilder::fillTransactionDetails(const Transaction& tr
       if (m_core.getTransaction(txInPq.prevTxid, referencedTx, true) &&
           txInPq.prevOutIndex < referencedTx.outputs.size()) {
         txInPqDetails.amount = referencedTx.outputs[txInPq.prevOutIndex].amount;
+        txInPqDetails.amountHidden = referencedTx.outputs[txInPq.prevOutIndex].target.type()==typeid(PqCompactOutput);
       }
       txInDetails = txInPqDetails;
     } else if (txIn.type() == typeid(SwapInput)) {

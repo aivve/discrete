@@ -1,0 +1,41 @@
+#ifndef XDS_COMPACT_PQ_MIXED_PROOF_H
+#define XDS_COMPACT_PQ_MIXED_PROOF_H
+#include <stddef.h>
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+enum { XDS_CPQ_COMMIT_BYTES=336, XDS_CPQ_MASK_COEFFS=768, XDS_CPQ_MAX_PROOF=32768 };
+typedef enum {
+  XDS_CPQ_OK=0, XDS_CPQ_ARGUMENT=1, XDS_CPQ_STATEMENT=2,
+  XDS_CPQ_WITNESS=3, XDS_CPQ_CAPACITY=4, XDS_CPQ_INVALID_PROOF=5,
+  XDS_CPQ_UNSUPPORTED=6
+} xds_cpq_result;
+/* Slots are in0,in1,out0,out1. Inactive slots MUST be all zero.
+ * public_in/out are checked aggregates from the resolved transaction, in atomic
+ * units. prefix_hash binds network, version, real outpoints and complete outputs.
+ * This type is an API object, never a wire struct (padding is not serialized).
+ */
+typedef struct {
+  uint8_t input_count, output_count;
+  uint64_t public_in, public_out, fee;
+  uint8_t prefix_hash[32];
+  uint8_t commitments[4][XDS_CPQ_COMMIT_BYTES];
+} xds_cpq_statement;
+typedef struct {
+  uint64_t amounts[4];
+  int16_t masks[4][XDS_CPQ_MASK_COEFFS];
+} xds_cpq_witness;
+/* No filesystem, subprocess, node state or RNG calls. coins must be fresh CSPRNG
+ * output for each proof. Caller retains ownership of, and must erase, witness.
+ * Output buffers must not overlap inputs. *proof_size is zero on every failure.
+ */
+xds_cpq_result xds_cpq_prove(const xds_cpq_statement *, const xds_cpq_witness *,
+  const uint8_t coins[32], uint8_t *proof, size_t capacity, size_t *proof_size);
+xds_cpq_result xds_cpq_verify(const xds_cpq_statement *, const uint8_t *proof, size_t proof_size);
+xds_cpq_result xds_cpq_commit(uint64_t amount, const int16_t *mask, size_t mask_count,
+  uint8_t *commitment, size_t commitment_size);
+#ifdef __cplusplus
+}
+#endif
+#endif

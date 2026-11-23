@@ -51,11 +51,15 @@ std::pair<DsaPublicKey, DsaSecretKey> dsa_keygen_from_seed(const DsaKeypairSeed&
 }
 
 DsaSignature dsa_sign(const DsaSecretKey& sk, const void* msg, std::size_t msg_len) {
+    const uint8_t empty = 0;
+    if (msg_len != 0 && msg == nullptr) throw std::runtime_error("null ML-DSA message");
     DsaSignature sig;
     std::size_t  sig_len = sig.size();
-    OQS_STATUS rc = OQS_SIG_ml_dsa_65_sign(
+    // The transcript still has a zero-length context. Supply a valid address:
+    // the pinned backend copies the context even when its length is zero.
+    OQS_STATUS rc = OQS_SIG_ml_dsa_65_sign_with_ctx_str(
         sig.data(), &sig_len,
-        static_cast<const uint8_t*>(msg), msg_len,
+        msg_len ? static_cast<const uint8_t*>(msg) : &empty, msg_len, &empty, 0,
         sk.data());
     if (rc != OQS_SUCCESS) {
         throw std::runtime_error("OQS_SIG_ml_dsa_65_sign failed");
@@ -72,9 +76,12 @@ DsaSignature dsa_sign(const DsaSecretKey& sk, const void* msg, std::size_t msg_l
 bool dsa_verify(const DsaPublicKey& pub,
                 const void* msg, std::size_t msg_len,
                 const DsaSignature& sig) noexcept {
-    OQS_STATUS rc = OQS_SIG_ml_dsa_65_verify(
-        static_cast<const uint8_t*>(msg), msg_len,
+    const uint8_t empty = 0;
+    if (msg_len != 0 && msg == nullptr) return false;
+    OQS_STATUS rc = OQS_SIG_ml_dsa_65_verify_with_ctx_str(
+        msg_len ? static_cast<const uint8_t*>(msg) : &empty, msg_len,
         sig.data(), sig.size(),
+        &empty, 0,
         pub.data());
     return rc == OQS_SUCCESS;
 }

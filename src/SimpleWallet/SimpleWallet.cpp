@@ -461,6 +461,10 @@ simple_wallet::simple_wallet(System::Dispatcher& dispatcher, const CryptoNote::C
   m_consoleHandler.setHandler("bc_height", std::bind(&simple_wallet::show_blockchain_height, this, std::placeholders::_1), "Show blockchain height");
   m_consoleHandler.setHandler("transfer", std::bind(&simple_wallet::pq_transfer, this, std::placeholders::_1),
     "transfer <address> <amount> [-p <payment_id>] - Send funds to an address (or account number)");
+#ifdef DISCRETE_COMPACT_PQ
+  m_consoleHandler.setHandler("confidential_transfer", std::bind(&simple_wallet::confidential_transfer, this, std::placeholders::_1),
+    "confidential_transfer <address|account_number> <amount> [public] - Send with a hidden amount, or explicitly withdraw to a public output");
+#endif
   m_consoleHandler.setHandler("prepare", std::bind(&simple_wallet::pq_prepare, this, std::placeholders::_1),
     "prepare <address> <amount> [-p <payment_id>] - Build and print a raw transaction without relaying it");
   m_consoleHandler.setHandler("payment_proof", std::bind(&simple_wallet::payment_proof, this, std::placeholders::_1),
@@ -2127,6 +2131,32 @@ bool simple_wallet::pq_transfer(const std::vector<std::string> &args) {
   return true;
 }
 //----------------------------------------------------------------------------------------------------
+#ifdef DISCRETE_COMPACT_PQ
+bool simple_wallet::confidential_transfer(const std::vector<std::string> &args) {
+  if((args.size()!=2&&args.size()!=3)||(args.size()==3&&args[2]!="public")) {
+    fail_msg_writer()<<"usage: confidential_transfer <address|account_number> <amount> [public]";return true;
+  }
+  auto* wallet=dynamic_cast<CryptoNote::WalletLegacy*>(m_wallet.get());
+  if(m_trackingWallet||!wallet||!wallet->pqEnabled()) {
+    fail_msg_writer()<<"This wallet cannot spend.";return true;
+  }
+  CryptoNote::PqSendOutput recipient;
+  if(!m_currency.parseAmount(args[1],recipient.amount)||!recipient.amount) {
+    fail_msg_writer()<<"Invalid amount.";return true;
+  }
+  if(!resolvePqRecipient(args[0],recipient.recipientViewPub,recipient.recipientSpendPub,recipient.subaddrIndexT)) {
+    fail_msg_writer()<<"Recipient is not a valid address or account number.";return true;
+  }
+  try {
+    CryptoNote::PqSendRequest request;request.recipients={recipient};
+    auto result=wallet->sendCompactPqTransfer(request,args.size()==3,{args[0]});
+    success_msg_writer()<<"Sent "<<m_currency.formatAmount(result.sent)<<" (fee "<<m_currency.formatAmount(result.fee)<<").";
+    success_msg_writer(true)<<"Transaction hash: "<<Common::podToHex(CryptoNote::getObjectHash(result.tx));
+    success_msg_writer()<<"Amount and spend-authority proof: "<<CryptoNote::encodeCompactPqPaymentProof(result.proofs.at(0),m_currency.isTestnet());
+  } catch(const std::exception& e) {fail_msg_writer()<<"Cannot send: "<<e.what();}
+  return true;
+}
+#endif
 bool simple_wallet::pq_prepare(const std::vector<std::string> &args) {
   if (args.size() != 2 && args.size() != 4) {
     fail_msg_writer() << "usage: prepare <address> <amount> [-p <payment_id>]";

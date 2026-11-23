@@ -56,6 +56,7 @@ struct BinaryVariantTagGetter: boost::static_visitor<uint8_t> {
   // KeyOutput stub — should never be serialised on Discrete.
   uint8_t operator()(const CryptoNote::KeyOutput&) { throw std::runtime_error("KeyOutput not allowed in Discrete"); }
   uint8_t operator()(const CryptoNote::PqOutput&) { return  0x10; }
+  uint8_t operator()(const CryptoNote::PqCompactOutput&) { return 0x20; }
   // CoinbaseOutput: stripped form (spendCommit only), tag 0x11.
   uint8_t operator()(const CryptoNote::CoinbaseOutput&) { return  0x11; }
   uint8_t operator()(const CryptoNote::Transaction&) { return  0xcc; }
@@ -120,6 +121,12 @@ void getVariantValue(CryptoNote::ISerializer& serializer, uint8_t tag, CryptoNot
   }
   case 0x12: {
     CryptoNote::SwapOutput v;
+    serializer(v, "data");
+    out = v;
+    break;
+  }
+  case 0x20: {
+    CryptoNote::PqCompactOutput v;
     serializer(v, "data");
     out = v;
     break;
@@ -192,6 +199,25 @@ bool serialize(EllipticCurvePoint& ecPoint, Common::StringView name, CryptoNote:
 
 namespace CryptoNote {
 
+template<class T>
+static void serializeCompactArray(std::vector<T>& items, Common::StringView name, ISerializer& s) {
+  size_t n = items.size();
+  if (!s.beginArray(n, name) || n == 0 || n > 2)
+    throw std::runtime_error("compact input/output count outside [1,2]");
+  if (s.type() == ISerializer::INPUT) items.resize(n);
+  for (auto& item : items) s(item, "");
+  s.endArray();
+}
+
+static void serializeCompactBytes(std::vector<uint8_t>& bytes, size_t maximum,
+                                 Common::StringView name, ISerializer& s) {
+  uint64_t n = bytes.size();
+  s(n, name);
+  if (n > maximum) throw std::runtime_error("compact blob exceeds limit");
+  if (s.type() == ISerializer::INPUT) bytes.resize(static_cast<size_t>(n));
+  if (n) s.binary(bytes.data(), static_cast<size_t>(n), name);
+}
+
 void serialize(TransactionPrefix& txP, ISerializer& serializer) {
   serializer(txP.version, "version");
 
@@ -201,6 +227,8 @@ void serialize(TransactionPrefix& txP, ISerializer& serializer) {
   }
 
   serializer(txP.txType, "tx_type");
+  if (txP.txType == TX_COMPACT_PQ) serializer(txP.compactFee, "compact_fee");
+  else if (serializer.type() == ISerializer::INPUT) txP.compactFee = 0;
   serializer(txP.unlockHeight, "unlock_height");
   if (txP.txType == TX_SWAP_FUND || txP.txType == TX_SWAP_SPEND) {
     // Bound new-family counts before allocation; historical serializers stay byte-identical.
@@ -218,6 +246,10 @@ void serialize(TransactionPrefix& txP, ISerializer& serializer) {
     // This profile has no tx_extra field, eliminating an unbounded auxiliary payload.
     if (serializer.type() == ISerializer::INPUT) txP.extra.clear();
     else if (!txP.extra.empty()) throw std::runtime_error("swap extra must be empty");
+  } else if (txP.txType == TX_COMPACT_PQ) {
+    serializeCompactArray(txP.inputs, "vin", serializer);
+    serializeCompactArray(txP.outputs, "vout", serializer);
+    serializeCompactBytes(txP.extra, 4096, "extra", serializer);
   } else {
     serializer(txP.inputs, "vin");
     serializer(txP.outputs, "vout");
@@ -227,12 +259,18 @@ void serialize(TransactionPrefix& txP, ISerializer& serializer) {
 
 void serialize(Transaction& tx, ISerializer& serializer) {
   serialize(static_cast<TransactionPrefix&>(tx), serializer);
+  if (tx.txType == TX_COMPACT_PQ) {
+    serializeCompactBytes(tx.compactProof, PQ_COMPACT_MAX_PROOF_SIZE, "compact_proof", serializer);
+    if (tx.compactProof.empty()) throw std::runtime_error("empty compact proof");
+  } else if (serializer.type() == ISerializer::INPUT) tx.compactProof.clear();
   // Count PqInputs: each gets one ML-DSA-65 signature blob after the prefix
   // (analogous to CN's per-input ring-sig vectors).
   size_t pqCount = 0;
   for (const auto& in : tx.inputs)
     if (in.type() == typeid(PqInput) || in.type() == typeid(SwapInput)) ++pqCount;
   if (serializer.type() == ISerializer::OUTPUT) {
+    if (tx.txType == TX_COMPACT_PQ && tx.pqSignatures.size() != pqCount)
+      throw std::runtime_error("compact signature count mismatch");
     for (auto& sig : tx.pqSignatures)
       serializer.binary(sig.data(), PQ_SIGNATURE_SIZE, "pq_sig");
   } else {
@@ -337,6 +375,13 @@ void serialize(KeyOutput& /*key*/, ISerializer& /*serializer*/) {
 void serialize(PqOutput& output, ISerializer& serializer) {
   serializePqBlob(output.kemCt,      PQ_KEM_CIPHERTEXT_SIZE, "kem_ct",      serializer);
   serializePqBlob(output.encPayload, PQ_ENC_PAYLOAD_SIZE,    "enc_payload", serializer);
+  serializer(output.spendCommit, "spend_commit");
+}
+
+void serialize(PqCompactOutput& output, ISerializer& serializer) {
+  serializer.binary(output.amountCommitment.data(), output.amountCommitment.size(), "amount_commitment");
+  serializePqBlob(output.kemCt, PQ_KEM_CIPHERTEXT_SIZE, "kem_ct", serializer);
+  serializePqBlob(output.encPayload, PQ_COMPACT_PAYLOAD_SIZE, "enc_payload", serializer);
   serializer(output.spendCommit, "spend_commit");
 }
 

@@ -546,6 +546,11 @@ endif()
 
 message(STATUS "Boost Found: ${Boost_INCLUDE_DIRS}")
 include_directories(SYSTEM ${Boost_INCLUDE_DIRS})
+if(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+  # CMake already supplies the selected Boost libraries. clang-cl's implicit
+  # clangw name would bypass that selection when using MSVC-ABI Boost builds.
+  add_definitions(-DBOOST_ALL_NO_LIB)
+endif()
 
 set(CMAKE_FIND_LIBRARY_SUFFIXES ${OLD_LIB_SUFFIXES})
 if(NOT Boost_FOUND)
@@ -660,10 +665,15 @@ add_subdirectory(include)
 treat_warnings_as_errors(src)
 
 option(BUILD_TESTS "Build tests." OFF)
+option(BUILD_COMPACT_PQ "Build compact confidential-amount qualification module (no consensus activation)." OFF)
 
 if(BUILD_TESTS)
   enable_testing()
   add_subdirectory(tests)
+endif()
+
+if(BUILD_COMPACT_PQ)
+  add_subdirectory(external/compact-pq)
 endif()
 
 set(COMMIT_ID_IN_VERSION ON CACHE BOOL "Include commit ID in version")

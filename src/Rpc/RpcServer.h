@@ -73,6 +73,7 @@ public:
   size_t getRpcConnectionsCount();
 
 private:
+  friend struct CompactPqRpcTestAccess; // in-process handler qualification, no listener
 
   template <class Handler>
   struct RpcHandler {

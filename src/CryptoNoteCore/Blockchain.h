@@ -42,6 +42,7 @@
 #include "CryptoNoteCore/CryptoNoteFormatUtils.h"
 #include "CryptoNoteCore/CryptoNoteTools.h"
 #include "CryptoNoteCore/TransactionPool.h"
+#include "CryptoNoteCore/CompactPqValidation.h"
 
 #include "CryptoNoteCore/MessageQueue.h"
 #include "CryptoNoteCore/BlockchainMessages.h"
@@ -135,6 +136,7 @@ namespace CryptoNote {
     uint64_t getCoinsInCirculation();
     uint64_t getCoinsInCirculation(uint32_t height);
     bool getPqTransactionFee(const Transaction& tx, uint64_t& fee);
+    bool getCompactPqReserve(uint64_t& reserve);
     uint8_t getBlockMajorVersionForHeight(uint32_t height) const;
     bool addNewBlock(const Block& bl, block_verification_context& bvc,
                      const PrevalidatedBlockProof* prevalidatedProof = nullptr);
@@ -441,6 +443,8 @@ namespace CryptoNote {
     bool checkPqInputs(const Transaction& tx, uint32_t* pmax_used_block_height);
     bool checkSwapInputs(const Transaction& tx, uint32_t height, uint32_t* maxRef);
     std::vector<SwapResolvedInput> resolveSwapInputs(const Transaction& tx, uint32_t height, uint32_t* maxRef);
+    bool checkCompactPqInputs(const Transaction& tx,uint32_t* maxHeight,
+                              CompactPqDelta* delta=nullptr,uint32_t validationHeight=AT_TIP);
     // Sum of a TX_PQ's referenced-output amounts (resolved from the chain) — the
     // input-side value for fee/reward accounting, since PQ inputs carry no amount.
     uint64_t pqReferencedInputAmount(const Transaction& tx);
@@ -505,6 +509,7 @@ namespace CryptoNote {
     void sendMessage(const BlockchainMessage& message);
 
     friend class LockedBlockchainStorage;
+    friend struct CompactPqChainTestAccess;
   };
 
   class LockedBlockchainStorage : boost::noncopyable {

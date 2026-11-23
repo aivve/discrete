@@ -24,6 +24,7 @@
 #include <boost/variant/apply_visitor.hpp>
 
 #include "CryptoNoteCore/CryptoNoteSerialization.h"
+#include "PqTxType.h"
 
 #include "Serialization/SerializationOverloads.h"
 
@@ -165,6 +166,8 @@ void serialize(TransactionDetails& transaction, ISerializer& serializer) {
   serializer(transaction.timestamp, "timestamp");
   serializer(transaction.version, "version");
   serializer(transaction.txType, "txType");
+  if(transaction.txType==TX_COMPACT_PQ)serializer(transaction.hasHiddenAmounts,"hasHiddenAmounts");
+  else if(serializer.type()==ISerializer::INPUT)transaction.hasHiddenAmounts=false;
   serializePod(transaction.paymentId, "paymentId", serializer);
   serializer(transaction.inBlockchain, "inBlockchain");
   serializePod(transaction.blockHash, "blockHash", serializer);
