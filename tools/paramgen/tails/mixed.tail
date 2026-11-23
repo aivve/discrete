@@ -1,0 +1,16 @@
+
+static const unsigned int mixed_param_Ps[10] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+static const unsigned int mixed_param_Es0[12] = {10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21};
+static const unsigned int mixed_param_Es1[12] = {22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33};
+static const unsigned int mixed_param_Es2[12] = {34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45};
+static const unsigned int mixed_param_Es3[12] = {46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57};
+static const unsigned int *mixed_param_Es[4] = { mixed_param_Es0, mixed_param_Es1, mixed_param_Es2, mixed_param_Es3, };
+static const unsigned int mixed_param_Es_nrows[4] = {12, 12, 12, 12};
+
+static const limb_t mixed_param_p_limbs[] = {12289UL};
+static const int_t mixed_param_p = {{(limb_t *)mixed_param_p_limbs, 1, 0}};
+static const limb_t mixed_param_pinv_limbs[] = {579773402899UL};
+static const int_t mixed_param_pinv = {{(limb_t *)mixed_param_pinv_limbs, 1, 0}};
+static const unsigned int mixed_param_s1_indices[58] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57};
+static const lin_params_t mixed_param = {{ _mixed_param, 64, mixed_param_p, mixed_param_pinv, 1, mixed_param_s1_indices, 58, NULL, 0,  mixed_param_Ps, 10, mixed_param_Es, mixed_param_Es_nrows, NULL, NULL }};
+
