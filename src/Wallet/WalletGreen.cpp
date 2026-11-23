@@ -19,6 +19,8 @@
 // along with Karbo.  If not, see <http://www.gnu.org/licenses/>.
 
 #include "WalletGreen.h"
+#include "PqTxType.h"
+#include "Wallet/CompactPqRelay.h"
 
 #include <algorithm>
 #include <ctime>
@@ -2196,6 +2198,9 @@ void WalletGreen::initPqConsumer(const CryptoPQ::SeedMaster& seedMaster,
   }
   PqWalletKeys pqKeys = derivePqWalletKeys(seedMaster);
   m_pqConsumer.reset(new WalletLedgerConsumer(pqKeys, syncStart, m_logger.getLogger()));
+#ifdef DISCRETE_COMPACT_PQ
+  m_pqConsumer->state().setCompactChainId(m_currency.genesisBlockHash());
+#endif
   m_blockchainSynchronizer.addConsumer(m_pqConsumer.get());
   m_pqConsumer->addObserver(this);  // m_blockchain (block list) is fed from here
   syncPqDepositConfigToState();
@@ -2213,6 +2218,9 @@ void WalletGreen::initPqConsumer(const PqTrackingKeys& pqTrackingKeys,
     return;
   }
   m_pqConsumer.reset(new WalletLedgerConsumer(pqTrackingKeys, syncStart, m_logger.getLogger()));
+#ifdef DISCRETE_COMPACT_PQ
+  m_pqConsumer->state().setCompactChainId(m_currency.genesisBlockHash());
+#endif
   m_blockchainSynchronizer.addConsumer(m_pqConsumer.get());
   m_pqConsumer->addObserver(this);  // m_blockchain (block list) is fed from here
   syncPqDepositConfigToState();
@@ -2763,6 +2771,37 @@ PqConsolidationResult WalletGreen::consolidatePqOutputs(const std::vector<std::s
   m_logger(INFO) << "PQ consolidation relay accepted: " << Common::podToHex(txid);
   return result;
 }
+#ifdef DISCRETE_COMPACT_PQ
+CompactPqSendResult WalletGreen::sendCompactPqTransfer(const PqSendRequest& requested,bool publicRecipients,const std::vector<std::string>& recipientAddresses) {
+  auto result=prepareCompactPqTransfer(requested,publicRecipients);
+  CryptoPQ::Hash256 genesis;std::copy(m_currency.genesisBlockHash().data,m_currency.genesisBlockHash().data+32,genesis.begin());
+  const auto record=makeCompactPqSentRecord(result,requested.recipients,genesis,m_currency.isTestnet(),recipientAddresses);
+  const auto txid=getObjectHash(result.tx);
+  relayCompactPqTransaction(result.tx,[&]{
+    System::EventLock lock(m_readyEvent);
+    throwIfNotInitialized();throwIfStopped();
+    if(!pqEnabled()||!m_currency.compactPqActive(pqSigningHeight()))throw std::runtime_error("confidential transfers are not active");
+    reserveCompactPqTransaction(*m_pqConsumer,result.tx);
+    try {
+      if(!m_sentPayments.recordChecked(txid,record))throw PqPaymentProofError("conflicting in-wallet payment-proof record");
+    } catch(...) {m_pqConsumer->removeUnconfirmedTransaction(txid);throw;}
+  },[&]{System::EventLock lock(m_readyEvent);m_pqConsumer->removeUnconfirmedTransaction(txid);},
+  [&](const Transaction& tx,const CompactPqRelayCallback& callback){m_node.relayTransaction(tx,callback);});
+  return result;
+}
+CompactPqSendResult WalletGreen::prepareCompactPqTransfer(const PqSendRequest& requested,bool publicRecipients) {
+  throwIfNotInitialized();throwIfStopped();
+  if(!pqEnabled()||!m_currency.compactPqActive(pqSigningHeight()))throw std::runtime_error("compact transfers are not active for this wallet and height");
+  auto seed=primarySeedMaster();Tools::SecretLock clearSeed(seed.data(),seed.size());
+  if(seed==CryptoPQ::SeedMaster{})throw std::runtime_error("tracking wallet cannot spend");
+  auto keys=derivePqWalletKeys(seed);Tools::SecretLock clearKeys(&keys,sizeof(keys));
+  auto request=requested;request.scheme=m_pqDepositScheme;request.signingHeight=pqSigningHeight();
+  std::copy(m_currency.genesisBlockHash().data,m_currency.genesisBlockHash().data+32,request.genesisId.begin());
+  std::vector<CompactPqSpendInput> available;
+  {System::EventLock lock(m_readyEvent);available=m_pqConsumer->state().compactSpendableInputs();}
+  return buildCompactPqSend(available,keys,request,publicRecipients);
+}
+#endif
 
 PqSendResult WalletGreen::preparePqTransfer(const std::vector<PqSendOutput>& recipients,
                                             uint64_t fee, uint64_t unlockHeight,
@@ -2863,7 +2902,6 @@ Crypto::Hash WalletGreen::importPaymentProofs(const std::string& bytes) {
   if (ec) throw std::system_error(ec, "cannot fetch payment-proof transaction");
   if (std::memcmp(getObjectHash(tx).data, txid.data, 32) != 0)
     throw std::runtime_error("fetched transaction does not match payment-proof txid");
-  const PqPaymentProofTransaction proofTx = makePqPaymentProofTransaction(tx);
   CryptoPQ::Hash256 expectedGenesis{};
   std::memcpy(expectedGenesis.data(), genesis.data, expectedGenesis.size());
   for (const auto& entry : record.recipients) {
@@ -2873,11 +2911,22 @@ Crypto::Hash WalletGreen::importPaymentProofs(const std::string& bytes) {
     if (!resolvePqRecipient(m_node, m_currency.isTestnet(), entry.address,
                             viewPub, spendPub, subaddrT))
       throw std::runtime_error("payment-proof recipient cannot be resolved");
-    PqPaymentProof proof;
-    if (!decodePqPaymentProof(entry.proof, m_currency.isTestnet(), proof) ||
-        verifyPqPaymentProof(proof, expectedGenesis, proofTx,
-                             ResolvedRecipient{viewPub, spendPub, subaddrT}) != entry.amount)
-      throw std::runtime_error("payment-proof import verification failed");
+#ifdef DISCRETE_COMPACT_PQ
+    if (tx.txType == TX_COMPACT_PQ) {
+      CompactPqPaymentProof proof;
+      if (!decodeCompactPqPaymentProof(entry.proof, m_currency.isTestnet(), proof) ||
+          verifyCompactPqPaymentProof(proof, expectedGenesis, tx,
+            ResolvedRecipient{viewPub, spendPub, subaddrT}) != entry.amount)
+        throw std::runtime_error("confidential payment-proof import verification failed");
+    } else
+#endif
+    {
+      PqPaymentProof proof;
+      if (!decodePqPaymentProof(entry.proof, m_currency.isTestnet(), proof) ||
+          verifyPqPaymentProof(proof, expectedGenesis, makePqPaymentProofTransaction(tx),
+                               ResolvedRecipient{viewPub, spendPub, subaddrT}) != entry.amount)
+        throw std::runtime_error("payment-proof import verification failed");
+    }
   }
   System::EventLock lk(m_readyEvent);
   if (!m_sentPayments.recordChecked(txid, record))

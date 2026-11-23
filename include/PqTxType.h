@@ -39,6 +39,8 @@ enum PqTxType : uint8_t {
   TX_PQ       = 0x01,
   TX_FREE_REG = 0x03,
   TX_PQ_V2    = 0x04,
+  // Candidate confidential-amount family; requires explicit fork activation.
+  TX_COMPACT_PQ = 0x20,
 };
 
 // True for the ordinary transfer family (PqInput -> PqOutput), whichever

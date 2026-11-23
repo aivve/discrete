@@ -73,6 +73,9 @@ uint64_t power_integral(uint64_t a, uint64_t b) {
 }
 
 bool get_tx_fee(const Transaction& tx, uint64_t & fee) {
+  if(tx.version==TRANSACTION_VERSION_1 && tx.txType==TX_COMPACT_PQ){
+    fee=tx.compactFee;return true; // extraction only; input validation proves conservation.
+  }
   uint64_t amount_in = 0;
   uint64_t amount_out = 0;
 
@@ -116,7 +119,7 @@ uint32_t get_block_height(const Block& b) {
 }
 
 bool check_inputs_types_supported(const TransactionPrefix& tx) {
-  const bool pqInputs = tx.version >= TRANSACTION_VERSION_1 && isPqTransfer(tx.txType);
+  const bool pqInputs = tx.version >= TRANSACTION_VERSION_1 && (isPqTransfer(tx.txType) || tx.txType == TX_COMPACT_PQ);
   for (const auto& in : tx.inputs) {
     if (pqInputs) {
       if (in.type() != typeid(PqInput)) return false;
@@ -131,12 +134,19 @@ bool check_outs_valid(const TransactionPrefix& tx, std::string* error) {
   for (const TransactionOutput& out : tx.outputs) {
     if (tx.version >= TRANSACTION_VERSION_1) {
       if (out.target.type() == typeid(PqOutput)) {
-        if (!isPqTransfer(tx.txType)) {
+        if (!isPqTransfer(tx.txType) && tx.txType != TX_COMPACT_PQ) {
           if (error) *error = "PqOutput is not allowed for this tx type";
           return false;
         }
         if (out.amount == 0) {
           if (error) *error = "Zero amount output";
+          return false;
+        }
+        continue;
+      }
+      if (out.target.type() == typeid(PqCompactOutput)) {
+        if (tx.txType != TX_COMPACT_PQ || out.amount != 0) {
+          if (error) *error = "Confidential output requires compact family and zero public amount";
           return false;
         }
         continue;

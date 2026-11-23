@@ -309,7 +309,7 @@ bool Core::check_tx_fee(const Transaction& tx, const Crypto::Hash& txHash, size_
   const uint8_t blockMajorVersion = m_blockchain.getBlockMajorVersionForHeight(height);
   const bool isPqTx = tx.version >= TRANSACTION_VERSION_1;
   const bool isFreeRegTransaction = isPqTx && tx.txType == TX_FREE_REG;
-  if (isPqTx && isPqTransfer(tx.txType)) {
+  if (isPqTx && (isPqTransfer(tx.txType) || tx.txType == TX_COMPACT_PQ)) {
     return true;
   }
 
@@ -368,6 +368,12 @@ bool Core::check_tx_semantic(const Transaction& tx, const Crypto::Hash& txHash, 
     if (isPqTransfer(tx.txType)) {
       if (!checkPqTransactionSemantic(tx, &pqErr)) {
         logger(ERROR) << "PQ tx semantic check failed (" << pqErr << ") for tx id= " << Common::podToHex(txHash);
+        return false;
+      }
+      return true;
+    } else if (tx.txType == TX_COMPACT_PQ) {
+      if (!m_currency.compactPqActive(m_blockchain.getCurrentBlockchainHeight()) || !checkCompactPqSemantic(tx,&pqErr)) {
+        logger(ERROR) << "Compact PQ transaction rejected: " << pqErr;
         return false;
       }
       return true;
@@ -1269,7 +1275,7 @@ bool Core::handleIncomingTransaction(const Transaction& tx, const Crypto::Hash& 
     // Legacy fee/accounting reads classical KeyInput amounts and decoy-set sizes.
     // TX_PQ has neither; its fee floor (flat MINIMUM_FEE + tx_extra surcharge) and
     // the value balance are enforced in checkPqTransactionInputs.
-    const bool pqOnlyInputs = tx.version >= TRANSACTION_VERSION_1 && isPqTransfer(tx.txType);
+    const bool pqOnlyInputs = tx.version >= TRANSACTION_VERSION_1 && (isPqTransfer(tx.txType) || tx.txType == TX_COMPACT_PQ);
     // The decomposed-amount rule is a classical-output rule; PQ outputs carry
     // arbitrary plain amounts.
     const bool hasPqOutputs = tx.version >= TRANSACTION_VERSION_1;

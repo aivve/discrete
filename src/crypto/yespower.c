@@ -751,8 +751,14 @@ typedef struct {
 #define FORCE_REGALLOC_2 \
     __asm__("" : : "c" (lo));
 #else
+#if defined(__clang__) && defined(_MSC_VER)
+/* clang-cl defines __x86_64__ unlike cl.exe. Smask2 is selected per yespower
+ * pass below, so expand it at the function using this macro, not here. */
+#define DECL_SMASK2REG uint64_t Smask2reg = Smask2;
+#else
 static volatile uint64_t Smask2var = Smask2;
 #define DECL_SMASK2REG uint64_t Smask2reg = Smask2var;
+#endif
 #define FORCE_REGALLOC_1 /* empty */
 #define FORCE_REGALLOC_2 /* empty */
 #endif

@@ -59,6 +59,7 @@
 #include "Wallet/WalletLedgerConsumer.h"
 #include "Wallet/PqTransactionBuilder.h"
 #include "Wallet/PqSender.h"
+#include "Wallet/CompactPqSender.h"
 #include "Wallet/SentPaymentsStore.h"
 #include "Wallet/PaymentProofArchive.h"
 
@@ -178,6 +179,16 @@ public:
                                          const std::vector<PqSendOutput>& recipients,
                                          uint64_t fee = 0, uint64_t unlockHeight = 0,
                                          const std::vector<uint8_t>& extra = {});
+#ifdef DISCRETE_COMPACT_PQ
+  CompactPqSendResult prepareCompactPqTransfer(const PqSendRequest&,bool publicRecipients=false);
+  TransactionId sendCompactTransaction(const std::vector<WalletLegacyTransfer>&,uint64_t fee,
+      bool publicRecipients=false,const CryptoPQ::SeedMaster* unlockedSeed=nullptr);
+  std::string prepareRawCompactTransaction(const std::vector<WalletLegacyTransfer>&,uint64_t fee,
+      bool publicRecipients=false,const CryptoPQ::SeedMaster* unlockedSeed=nullptr);
+  CompactPqSendResult prepareCompactPqTransferWithSeed(const CryptoPQ::SeedMaster&,const PqSendRequest&,bool publicRecipients=false);
+  CompactPqSendResult sendCompactPqTransferWithSeed(const CryptoPQ::SeedMaster&,const PqSendRequest&,bool publicRecipients=false,const std::vector<std::string>& recipientAddresses = {});
+  CompactPqSendResult sendCompactPqTransfer(const PqSendRequest&,bool publicRecipients=false,const std::vector<std::string>& recipientAddresses = {});
+#endif
   // Build (select inputs, flat fee, sign) and relay a PQ transfer to already-resolved
   // recipients via the common sender — the same deterministic path WalletGreen uses.
   // Throws on a tracking wallet, insufficient funds, or relay failure.

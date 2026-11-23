@@ -37,6 +37,7 @@
 #include "crypto_pq/PqDsa.h"
 
 #include <cstdint>
+#include <chrono>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
@@ -1439,8 +1440,7 @@ bool runMinerBinding() {
   // identity to `miner` and re-sign with miner's key. Now recipient != signer.
   Block bad = good;
   bad.baseTransaction.extra.clear();
-  std::array<uint8_t, PQ_AUTH_PUB_SIZE> minerPub{};
-  std::copy(miner.pqSpendPk().begin(), miner.pqSpendPk().end(), minerPub.begin());
+  const auto minerPub = miner.pqSpendPk();
   addPqMinerSpendPubToExtra(bad.baseTransaction.extra, minerPub);
   if (!expect(refreshBlockProofForTest(core, bad, miner), "binding: bad proof")) { core.deinit(); return false; }
 
@@ -1583,7 +1583,8 @@ bool runDeliveryV2HistoricalSpend() {
   const Currency currency = CurrencyBuilder(logger).testnet(true)
       .upgradeHeightV2(1).upgradeHeightV3(1).upgradeHeightV4(1)
       .upgradeHeightV5(11).upgradeHeightV6(12).pqDeliveryV2Height(15).currency();
-  const std::filesystem::path dataDir("pq_delivery_v2_positive_test_data");
+  const auto dataDir = std::filesystem::temp_directory_path() /
+      (std::string("pq_delivery_v2_positive_") + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
   std::error_code ec;
   std::filesystem::remove_all(dataDir, ec);
   std::filesystem::create_directories(dataDir, ec);
