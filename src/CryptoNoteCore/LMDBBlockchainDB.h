@@ -167,6 +167,12 @@ public:
   bool getTxIndex(const Crypto::Hash& txHash, uint32_t& block, uint16_t& txSlot) const;
   bool removeTxIndex(const Crypto::Hash& txHash);
 
+  // Confidential reserve and per-transaction undo share the caller's LMDB
+  // transaction with outputs and spent markers. Values use explicit LE64.
+  bool getCompactReserve(uint64_t& reserve) const;
+  bool putCompactReserve(const Crypto::Hash& txHash,uint64_t before,uint64_t after);
+  bool undoCompactReserve(const Crypto::Hash& txHash);
+
   // ── payment_id_idx (DUPSORT) ──────────────────────────────────────────────
   bool putPaymentId(const Crypto::Hash& paymentId, const Crypto::Hash& txHash);
   bool getPaymentIdTxHashes(const Crypto::Hash& paymentId,
@@ -237,6 +243,8 @@ private:
   MDB_dbi m_dbiPaymentIdIdx;
   MDB_dbi m_dbiTimestampIdx;
   MDB_dbi m_dbiGenTxIdx;
+  MDB_dbi m_dbiCompactState;
+  MDB_dbi m_dbiCompactUndo;
 
   // RAII guard for read transactions.  If a write txn is active the guard
   // borrows it (no cleanup); otherwise it opens a temporary read-only txn

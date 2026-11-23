@@ -29,6 +29,8 @@
 // THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include "WalletLegacy.h"
+#include "PqTxType.h"
+#include "Wallet/CompactPqRelay.h"
 
 #include <algorithm>
 #include <cstring>
@@ -549,6 +551,9 @@ void WalletLegacy::initSync() {
     // SingleKeyIndex ignores the deposit count (T is read out of the decrypted
     // payload), so this only selects the scheme.
     m_pqConsumer->state().setDepositConfig(PqDepositScheme::SingleKeyIndex, 0);
+#ifdef DISCRETE_COMPACT_PQ
+    m_pqConsumer->state().setCompactChainId(m_currency.genesisBlockHash());
+#endif
     m_pqConsumer->state().setLegacyTWindowRescan(m_pqLegacyScanWindow);
   }
 
@@ -1470,6 +1475,97 @@ PqSendResult WalletLegacy::preparePqTransfer(const std::vector<PqSendOutput>& re
                                    recipients, fee, unlockHeight, extra);
 }
 
+#ifdef DISCRETE_COMPACT_PQ
+CompactPqSendResult WalletLegacy::sendCompactPqTransfer(const PqSendRequest& requested,bool publicRecipients,const std::vector<std::string>& recipientAddresses) {
+  if(!pqEnabled())throw std::runtime_error("spending is unavailable for this wallet");
+  AccountKeys account;getAccountKeys(account);
+  Tools::SecretLock clearAccount(&account,sizeof(account));
+  if(account.spendSecretKey==NULL_SECRET_KEY)throw std::runtime_error("tracking wallet cannot spend");
+  auto seed=pqSeedMasterFromSpendSecret(account.spendSecretKey);Tools::SecretLock clearSeed(seed.data(),seed.size());
+  return sendCompactPqTransferWithSeed(seed,requested,publicRecipients,recipientAddresses);
+}
+CompactPqSendResult WalletLegacy::sendCompactPqTransferWithSeed(const CryptoPQ::SeedMaster& seed,const PqSendRequest& requested,bool publicRecipients,const std::vector<std::string>& recipientAddresses) {
+  auto result=prepareCompactPqTransferWithSeed(seed,requested,publicRecipients);
+  CryptoPQ::Hash256 genesis;std::copy(m_currency.genesisBlockHash().data,m_currency.genesisBlockHash().data+32,genesis.begin());
+  const auto record=makeCompactPqSentRecord(result,requested.recipients,genesis,m_currency.isTestnet(),recipientAddresses);
+  const auto txid=getObjectHash(result.tx);
+  relayCompactPqTransaction(result.tx,[&]{
+    std::unique_lock<std::mutex> lock(m_cacheMutex);
+    if(!pqEnabled()||!m_currency.compactPqActive(pqSigningHeight()))throw std::runtime_error("confidential transfers are not active");
+    reserveCompactPqTransaction(*m_pqConsumer,result.tx);
+    try {
+      if(!m_sentPayments.recordChecked(txid,record))throw PqPaymentProofError("conflicting in-wallet payment-proof record");
+    } catch(...) {m_pqConsumer->removeUnconfirmedTransaction(txid);throw;}
+  },[&]{std::unique_lock<std::mutex> lock(m_cacheMutex);m_pqConsumer->removeUnconfirmedTransaction(txid);},
+  [&](const Transaction& tx,const CompactPqRelayCallback& callback){m_node.relayTransaction(tx,callback);});
+  return result;
+}
+CompactPqSendResult WalletLegacy::prepareCompactPqTransfer(const PqSendRequest& request,bool publicRecipients) {
+  if(!pqEnabled())throw std::runtime_error("spending is unavailable for this wallet");
+  AccountKeys account;getAccountKeys(account);Tools::SecretLock clearAccount(&account,sizeof(account));
+  if(account.spendSecretKey==NULL_SECRET_KEY)throw std::runtime_error("tracking wallet cannot spend");
+  auto seed=pqSeedMasterFromSpendSecret(account.spendSecretKey);Tools::SecretLock clearSeed(seed.data(),seed.size());
+  return prepareCompactPqTransferWithSeed(seed,request,publicRecipients);
+}
+namespace {
+PqSendRequest compactGuiRequest(INode& node,bool testnet,const std::vector<WalletLegacyTransfer>& transfers,uint64_t fee) {
+  if(transfers.empty()||transfers.size()>2)throw std::runtime_error("confidential transfer requires one or two recipients");
+  PqSendRequest request;request.explicitFee=fee;
+  for(const auto& transfer:transfers){
+    if(transfer.amount<=0)throw std::system_error(make_error_code(error::WRONG_AMOUNT));
+    PqSendOutput recipient;recipient.amount=static_cast<uint64_t>(transfer.amount);
+    if(!resolvePqRecipient(node,testnet,transfer.address,recipient.recipientViewPub,
+        recipient.recipientSpendPub,recipient.subaddrIndexT))
+      throw std::system_error(make_error_code(error::BAD_ADDRESS));
+    request.recipients.push_back(recipient);
+  }
+  return request;
+}
+}
+TransactionId WalletLegacy::sendCompactTransaction(const std::vector<WalletLegacyTransfer>& transfers,
+ uint64_t fee,bool publicRecipients,const CryptoPQ::SeedMaster* unlockedSeed){
+  throwIfNotInitialised();
+  auto request=compactGuiRequest(m_node,m_currency.isTestnet(),transfers,fee);
+  std::vector<std::string> addresses;for(const auto& t:transfers)addresses.push_back(t.address);
+  const auto result=unlockedSeed?sendCompactPqTransferWithSeed(*unlockedSeed,request,publicRecipients,addresses):
+      sendCompactPqTransfer(request,publicRecipients,addresses);
+  const auto hash=getObjectHash(result.tx);TransactionId id=WALLET_LEGACY_INVALID_TRANSACTION_ID;
+  {
+    std::unique_lock<std::mutex> lock(m_cacheMutex);
+    const auto& history=m_pqConsumer->state().history();
+    for(size_t i=0;i<history.size();++i)if(history[i].txid==hash){id=i;break;}
+  }
+  notifyExternalTransactions();notifyIfBalanceChanged();
+  std::deque<std::shared_ptr<WalletLegacyEvent>> events;
+  events.push_back(std::make_shared<WalletSendTransactionCompletedEvent>(id,std::error_code()));
+  notifyClients(events);return id;
+}
+std::string WalletLegacy::prepareRawCompactTransaction(const std::vector<WalletLegacyTransfer>& transfers,
+ uint64_t fee,bool publicRecipients,const CryptoPQ::SeedMaster* unlockedSeed){
+  throwIfNotInitialised();
+  auto request=compactGuiRequest(m_node,m_currency.isTestnet(),transfers,fee);
+  const auto result=unlockedSeed?prepareCompactPqTransferWithSeed(*unlockedSeed,request,publicRecipients):
+      prepareCompactPqTransfer(request,publicRecipients);
+  std::vector<std::string> addresses;for(const auto& t:transfers)addresses.push_back(t.address);
+  CryptoPQ::Hash256 genesis;std::copy(m_currency.genesisBlockHash().data,m_currency.genesisBlockHash().data+32,genesis.begin());
+  const auto record=makeCompactPqSentRecord(result,request.recipients,genesis,m_currency.isTestnet(),addresses);
+  const auto raw=Common::toHex(toBinaryArray(result.tx));
+  std::unique_lock<std::mutex> lock(m_cacheMutex);
+  if(!m_sentPayments.recordChecked(getObjectHash(result.tx),record))
+    throw PqPaymentProofError("conflicting in-wallet payment-proof record");
+  return raw;
+}
+CompactPqSendResult WalletLegacy::prepareCompactPqTransferWithSeed(const CryptoPQ::SeedMaster& seed,const PqSendRequest& requested,bool publicRecipients) {
+  if(!pqEnabled()||!m_currency.compactPqActive(pqSigningHeight()))throw std::runtime_error("compact transfers are not active for this wallet and height");
+  auto keys=deriveVerifiedSpendKeys(seed);Tools::SecretLock clearKeys(&keys,sizeof(keys));
+  auto request=requested;request.scheme=PqDepositScheme::SingleKeyIndex;request.signingHeight=pqSigningHeight();
+  std::copy(m_currency.genesisBlockHash().data,m_currency.genesisBlockHash().data+32,request.genesisId.begin());
+  std::vector<CompactPqSpendInput> available;
+  {std::unique_lock<std::mutex> lock(m_cacheMutex);available=m_pqConsumer->state().compactSpendableInputs();}
+  return buildCompactPqSend(available,keys,request,publicRecipients);
+}
+#endif
+
 PqSendResult WalletLegacy::preparePqTransferWithSeed(
     const CryptoPQ::SeedMaster& seedMaster,
     const std::vector<PqSendOutput>& recipients,
@@ -1558,7 +1654,6 @@ Crypto::Hash WalletLegacy::importPaymentProofs(const std::string& path) {
   if (ec) throw std::system_error(ec, "cannot fetch payment-proof transaction");
   if (std::memcmp(getObjectHash(tx).data, txid.data, 32) != 0)
     throw std::runtime_error("fetched transaction does not match payment-proof txid");
-  const PqPaymentProofTransaction proofTx = makePqPaymentProofTransaction(tx);
   CryptoPQ::Hash256 expectedGenesis{};
   std::memcpy(expectedGenesis.data(), genesis.data, expectedGenesis.size());
   for (const auto& entry : record.recipients) {
@@ -1568,11 +1663,22 @@ Crypto::Hash WalletLegacy::importPaymentProofs(const std::string& path) {
     if (!resolvePqRecipient(m_node, m_currency.isTestnet(), entry.address,
                             viewPub, spendPub, subaddrT))
       throw std::runtime_error("payment-proof recipient cannot be resolved");
-    PqPaymentProof proof;
-    if (!decodePqPaymentProof(entry.proof, m_currency.isTestnet(), proof) ||
-        verifyPqPaymentProof(proof, expectedGenesis, proofTx,
-                             ResolvedRecipient{viewPub, spendPub, subaddrT}) != entry.amount)
-      throw std::runtime_error("payment-proof import verification failed");
+#ifdef DISCRETE_COMPACT_PQ
+    if (tx.txType == TX_COMPACT_PQ) {
+      CompactPqPaymentProof proof;
+      if (!decodeCompactPqPaymentProof(entry.proof, m_currency.isTestnet(), proof) ||
+          verifyCompactPqPaymentProof(proof, expectedGenesis, tx,
+            ResolvedRecipient{viewPub, spendPub, subaddrT}) != entry.amount)
+        throw std::runtime_error("confidential payment-proof import verification failed");
+    } else
+#endif
+    {
+      PqPaymentProof proof;
+      if (!decodePqPaymentProof(entry.proof, m_currency.isTestnet(), proof) ||
+          verifyPqPaymentProof(proof, expectedGenesis, makePqPaymentProofTransaction(tx),
+                               ResolvedRecipient{viewPub, spendPub, subaddrT}) != entry.amount)
+        throw std::runtime_error("payment-proof import verification failed");
+    }
   }
   std::unique_lock<std::mutex> lock(m_cacheMutex);
   if (!m_sentPayments.recordChecked(txid, record))

@@ -155,6 +155,8 @@ bool LMDBBlockchainDB::open(const std::string& path) {
     openDb(setupTxn, "payment_id_idx",    MDB_DUPSORT | MDB_DUPFIXED, m_dbiPaymentIdIdx);
     openDb(setupTxn, "timestamp_idx",     0,                         m_dbiTimestampIdx);
     openDb(setupTxn, "gen_tx_idx",        0,                         m_dbiGenTxIdx);
+    openDb(setupTxn, "compact_state",     0,                         m_dbiCompactState);
+    openDb(setupTxn, "compact_undo",      0,                         m_dbiCompactUndo);
   } catch (...) {
     mdb_txn_abort(setupTxn);
     close();
@@ -217,6 +219,8 @@ void LMDBBlockchainDB::clear() {
   dropDb(m_dbiPaymentIdIdx);
   dropDb(m_dbiTimestampIdx);
   dropDb(m_dbiGenTxIdx);
+  dropDb(m_dbiCompactState);
+  dropDb(m_dbiCompactUndo);
 
   rc = mdb_txn_commit(txn);
   checkRc(rc, "clear:commit");
@@ -857,7 +861,8 @@ bool LMDBBlockchainDB::putTimestamp(uint64_t timestamp, const Crypto::Hash& bloc
   encBE64(keyBuf, timestamp);
   std::memcpy(keyBuf + 8, blockHash.data, 32);
   MDB_val k = {40, keyBuf};
-  MDB_val v = {0, nullptr};
+  uint8_t empty = 0; // LMDB may call memcpy even for an empty value.
+  MDB_val v = {0, &empty};
   int rc = mdb_put(m_writeTxn, m_dbiTimestampIdx, &k, &v, 0);
   checkRc(rc, "putTimestamp");
   return true;
@@ -939,6 +944,44 @@ bool LMDBBlockchainDB::removeGeneratedTxCount(uint32_t height) {
   if (rc == MDB_NOTFOUND) return false;
   checkRc(rc, "removeGeneratedTxCount");
   return true;
+}
+
+namespace {
+void compactEncode64(uint8_t* p,uint64_t n){for(unsigned i=0;i<8;i++)p[i]=static_cast<uint8_t>(n>>(8*i));}
+uint64_t compactDecode64(const uint8_t* p){uint64_t n=0;for(unsigned i=0;i<8;i++)n|=uint64_t(p[i])<<(8*i);return n;}
+}
+bool LMDBBlockchainDB::getCompactReserve(uint64_t& reserve) const {
+  auto guard=readTxn();uint8_t key=0;MDB_val k{1,&key},v{};
+  int rc=mdb_get(guard.txn,m_dbiCompactState,&k,&v);
+  if(rc==MDB_NOTFOUND){
+    MDB_stat stat{};checkRc(mdb_stat(guard.txn,m_dbiCompactUndo,&stat),"compact reserve absence check");
+    if(stat.ms_entries)return false;
+    reserve=0;return true;
+  }
+  checkRc(rc,"get compact reserve");if(v.mv_size!=8)return false;
+  reserve=compactDecode64(static_cast<const uint8_t*>(v.mv_data));return true;
+}
+bool LMDBBlockchainDB::putCompactReserve(const Crypto::Hash& txHash,uint64_t before,uint64_t after){
+  if(!m_writeTxn)return false;
+  uint64_t current;if(!getCompactReserve(current) || current!=before)return false;
+  uint8_t undo[16];compactEncode64(undo,before);compactEncode64(undo+8,after);
+  MDB_val k{32,const_cast<uint8_t*>(txHash.data)},v{16,undo};
+  int rc=mdb_put(m_writeTxn,m_dbiCompactUndo,&k,&v,MDB_NOOVERWRITE);
+  if(rc==MDB_KEYEXIST)return false;checkRc(rc,"put compact undo");
+  uint8_t key=0,value[8];compactEncode64(value,after);MDB_val sk{1,&key},sv{8,value};
+  checkRc(mdb_put(m_writeTxn,m_dbiCompactState,&sk,&sv,0),"put compact reserve");return true;
+}
+bool LMDBBlockchainDB::undoCompactReserve(const Crypto::Hash& txHash){
+  if(!m_writeTxn)return false;
+  MDB_val k{32,const_cast<uint8_t*>(txHash.data)},v{};
+  int rc=mdb_get(m_writeTxn,m_dbiCompactUndo,&k,&v);
+  if(rc==MDB_NOTFOUND)return false;checkRc(rc,"read compact undo");if(v.mv_size!=16)return false;
+  const auto* undo=static_cast<const uint8_t*>(v.mv_data);
+  const uint64_t before=compactDecode64(undo),after=compactDecode64(undo+8);
+  uint64_t current;if(!getCompactReserve(current) || current!=after)return false;
+  uint8_t key=0,value[8];compactEncode64(value,before);MDB_val sk{1,&key},sv{8,value};
+  checkRc(mdb_put(m_writeTxn,m_dbiCompactState,&sk,&sv,0),"restore compact reserve");
+  checkRc(mdb_del(m_writeTxn,m_dbiCompactUndo,&k,nullptr),"remove compact undo");return true;
 }
 
 } // namespace CryptoNote

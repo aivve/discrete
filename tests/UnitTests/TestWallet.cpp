@@ -46,6 +46,8 @@
 #include "Wallet/WalletIndices.h"
 #include "Wallet/PqWallet.h"
 #include "Wallet/PqTransactionBuilder.h"
+#include "Wallet/CompactPqSender.h"
+#include "Wallet/PaymentProofArchive.h"
 #include "crypto_pq/PqAead.h"
 #include "crypto_pq/PqOutputBuilder.h"
 #include "crypto_pq/PqDerive.h"
@@ -3335,3 +3337,160 @@ TEST(PqWalletIntegration, ChangingThePasswordDoesNotStrandTheOldKey) {
 
   boost::filesystem::remove(path);
 }
+
+
+#ifdef DISCRETE_COMPACT_PQ
+class CompactProofNode : public INodeTrivialRefreshStub {
+public:
+  explicit CompactProofNode(TestBlockchainGenerator& generator):INodeTrivialRefreshStub(generator),chain(generator){}
+  bool failFetch=false,wrongTransaction=false;
+  void getTransaction(const Crypto::Hash& id,Transaction& tx,const Callback& callback) override {
+    if(failFetch||!chain.getTransactionByHash(id,tx,true)){
+      callback(std::make_error_code(std::errc::no_such_file_or_directory));return;
+    }
+    if(wrongTransaction)tx.extra.push_back(1);
+    callback({});
+  }
+private:
+  TestBlockchainGenerator& chain;
+};
+TEST(CompactPqWalletIntegration, GreenRelayRetryConfirmReloadAndRespend) {
+  System::Dispatcher dispatcher;Logging::ConsoleLogger logger(Logging::ERROR);
+  const auto currency=CurrencyBuilder(logger).testnet(true).compactPqActivationHeight(0)
+    .upgradeHeightV2(1).upgradeHeightV3(1).upgradeHeightV4(1)
+    .upgradeHeightV5(1000000).upgradeHeightV6(1000000).currency();
+  TestBlockchainGenerator generator(currency);CompactProofNode node(generator);
+  const std::string path="compact_green_integration.wallet";
+  boost::filesystem::remove(path);
+  WalletGreen wallet(dispatcher,currency,node,logger);wallet.initialize(path,"pass");wallet.createAddress();
+  auto mine=pqKeysFromWalletSeed(wallet.getAddressSpendKey(0).secretKey);
+  auto them=derivePqWalletKeys(CryptoPQ::SeedMaster{{131}});
+  auto funding=makePqPayTo(them,mine,1000000,800000,0x67);
+  generator.setTxFee(getObjectHash(funding),200000);generator.addTxToBlockchain(funding);node.updateObservers();
+  pumpUntil(dispatcher,wallet,[&]{return wallet.getActualBalance()==800000u;});ASSERT_EQ(wallet.getActualBalance(),800000u);
+  PqSendRequest request;request.recipients={{them.viewPub,them.spendPub,300000}};
+  node.setNextTransactionError();EXPECT_THROW(wallet.sendCompactPqTransfer(request),std::system_error);
+  EXPECT_EQ(wallet.getActualBalance(),800000u);EXPECT_EQ(wallet.getPendingBalance(),0u);
+  node.setNextTransactionToPool();auto sent=wallet.sendCompactPqTransfer(request);
+  EXPECT_EQ(sent.sent,300000u);EXPECT_EQ(wallet.getActualBalance(),0u);EXPECT_EQ(wallet.getPendingBalance(),sent.change);
+  generator.setTxFee(getObjectHash(sent.tx),sent.fee);generator.putTxPoolToBlockchain();node.updateObservers();
+  pumpUntil(dispatcher,wallet,[&]{return wallet.getActualBalance()==sent.change;});ASSERT_EQ(wallet.getActualBalance(),sent.change);
+  const auto txid=getObjectHash(sent.tx);SentPaymentRecord record;
+  ASSERT_TRUE(wallet.copyPaymentProofs(txid,record));ASSERT_EQ(record.recipients.size(),1u);
+  EXPECT_EQ(record.recipients[0].amount,300000u);
+  const auto archive=PaymentProofArchive::encodeRecord(currency.genesisBlockHash(),txid,record);
+  EXPECT_EQ(wallet.importPaymentProofs(archive),txid); // idempotent import
+  node.wrongTransaction=true;EXPECT_THROW(wallet.importPaymentProofs(archive),std::runtime_error);node.wrongTransaction=false;
+  node.failFetch=true;EXPECT_THROW(wallet.importPaymentProofs(archive),std::system_error);node.failFetch=false;
+  wallet.save();wallet.shutdown();
+  WalletGreen reopened(dispatcher,currency,node,logger);reopened.load(path,"pass");
+  EXPECT_EQ(reopened.getActualBalance(),sent.change);
+  SentPaymentRecord restored;ASSERT_TRUE(reopened.copyPaymentProofs(txid,restored));
+  EXPECT_EQ(restored.recipients[0].proof,record.recipients[0].proof);
+  ASSERT_TRUE(reopened.deletePaymentProofs(txid));EXPECT_FALSE(reopened.copyPaymentProofs(txid,restored));
+  EXPECT_EQ(reopened.importPaymentProofs(archive),txid);
+  ASSERT_TRUE(reopened.copyPaymentProofs(txid,restored));
+  EXPECT_EQ(restored.recipients[0].proof,record.recipients[0].proof);
+  PqSendRequest withdrawal;withdrawal.recipients={{them.viewPub,them.spendPub,100000}};
+  node.setNextTransactionToPool();auto spent=reopened.sendCompactPqTransfer(withdrawal,true);
+  ASSERT_EQ(spent.selected.size(),1u);EXPECT_NE(boost::get<PqCompactOutput>(&spent.selected[0].source.output.target),nullptr);
+  EXPECT_NE(boost::get<PqOutput>(&spent.tx.outputs[0].target),nullptr);
+  EXPECT_EQ(reopened.getActualBalance(),0u);EXPECT_EQ(reopened.getPendingBalance(),spent.change);
+  reopened.shutdown();boost::filesystem::remove(path);
+}
+
+TEST(CompactPqWalletIntegration, LegacyProtectedGuiBridgeAndPreparedProof) {
+  Logging::ConsoleLogger logger(Logging::ERROR);
+  const auto currency=CurrencyBuilder(logger).testnet(true).compactPqActivationHeight(0)
+    .upgradeHeightV2(1).upgradeHeightV3(1).upgradeHeightV4(1)
+    .upgradeHeightV5(1000000).upgradeHeightV6(1000000).currency();
+  TestBlockchainGenerator generator(currency);CompactProofNode node(generator);
+  WalletLegacy wallet(currency,node,logger);wallet.initAndGenerate("pass");
+  AccountKeys account;wallet.getAccountKeys(account);auto mine=derivePqWalletKeys(account.spendSecretKey);
+  auto them=derivePqWalletKeys(CryptoPQ::SeedMaster{{133}});
+  auto funding=makePqPayTo(them,mine,1000000,800000,0x69);
+  generator.setTxFee(getObjectHash(funding),200000);generator.addTxToBlockchain(funding);node.updateObservers();
+  const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(20);
+  while(wallet.pqUnlockedBalance()!=800000u&&std::chrono::steady_clock::now()<deadline)
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  ASSERT_EQ(wallet.pqUnlockedBalance(),800000u);
+  const auto address=encodePqAddress(pqWalletAddress(them,parameters::CRYPTONOTE_PUBLIC_ADDRESS_BASE58_PREFIX),pqBech32Hrp(true));
+  const std::vector<WalletLegacyTransfer> transfers{{address,300000}};
+  CryptoPQ::SeedMaster seed;ASSERT_TRUE(wallet.detachPqSpendSeed(seed));
+  EXPECT_THROW(wallet.prepareRawCompactTransaction(transfers,0),std::runtime_error);
+  auto wrongSeed=seed;wrongSeed[0]^=1;
+  EXPECT_THROW(wallet.prepareRawCompactTransaction(transfers,0,false,&wrongSeed),std::runtime_error);
+  const auto before=node.relayCount();
+  const auto raw=wallet.prepareRawCompactTransaction(transfers,0,false,&seed);
+  BinaryArray bytes;ASSERT_TRUE(Common::fromHex(raw,bytes));Transaction prepared;
+  ASSERT_TRUE(fromBinaryArray(prepared,bytes));EXPECT_EQ(node.relayCount(),before);
+  EXPECT_EQ(wallet.pqUnlockedBalance(),800000u);
+  SentPaymentRecord record;ASSERT_TRUE(wallet.copyPaymentProofs(getObjectHash(prepared),record));
+  ASSERT_EQ(record.recipients.size(),1u);EXPECT_EQ(record.recipients[0].address,address);
+  CompactPQ::Opening opening;ASSERT_TRUE(scanCompactPqOutput(prepared,0,them.viewSk,them.spendPub,currency.genesisBlockHash(),opening));
+  EXPECT_EQ(opening.amount,300000u);
+  node.setNextTransactionError();EXPECT_THROW(wallet.sendCompactTransaction(transfers,0,false,&seed),std::system_error);
+  EXPECT_EQ(wallet.pqUnlockedBalance(),800000u);
+  WalletHelper::SendCompleteResultObserver observer;WalletHelper::IWalletRemoveObserverGuard guard(wallet,observer);
+  node.setNextTransactionToPool();const auto id=wallet.sendCompactTransaction(transfers,0,false,&seed);
+  ASSERT_NE(id,WALLET_LEGACY_INVALID_TRANSACTION_ID);EXPECT_FALSE(observer.wait(id));
+  WalletLegacyTransaction tx;ASSERT_TRUE(wallet.getTransaction(id,tx));
+  ASSERT_TRUE(wallet.copyPaymentProofs(tx.hash,record));EXPECT_EQ(record.recipients[0].address,address);
+  wallet.getAccountKeys(account);EXPECT_EQ(account.spendSecretKey,NULL_SECRET_KEY);
+  EXPECT_FALSE(wallet.pqScannerHasSpendSeed());
+  wallet.shutdown();
+}
+
+TEST(CompactPqWalletIntegration, LegacyRelayRetryConfirmAndHiddenRespend) {
+  Logging::ConsoleLogger logger(Logging::ERROR);
+  const auto currency=CurrencyBuilder(logger).testnet(true).compactPqActivationHeight(0)
+    .upgradeHeightV2(1).upgradeHeightV3(1).upgradeHeightV4(1)
+    .upgradeHeightV5(1000000).upgradeHeightV6(1000000).currency();
+  TestBlockchainGenerator generator(currency);CompactProofNode node(generator);
+  WalletLegacy wallet(currency,node,logger);wallet.initAndGenerate("pass");
+  AccountKeys account;wallet.getAccountKeys(account);auto mine=derivePqWalletKeys(account.spendSecretKey);
+  auto them=derivePqWalletKeys(CryptoPQ::SeedMaster{{132}});
+  auto funding=makePqPayTo(them,mine,1000000,800000,0x68);
+  generator.setTxFee(getObjectHash(funding),200000);generator.addTxToBlockchain(funding);node.updateObservers();
+  auto waitBalance=[&](uint64_t expected){
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(20);
+    while(wallet.pqUnlockedBalance()!=expected&&std::chrono::steady_clock::now()<deadline)
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    return wallet.pqUnlockedBalance()==expected;
+  };
+  ASSERT_TRUE(waitBalance(800000));
+  PqSendRequest request;request.recipients={{them.viewPub,them.spendPub,300000}};
+  node.setNextTransactionError();EXPECT_THROW(wallet.sendCompactPqTransfer(request),std::system_error);
+  EXPECT_EQ(wallet.pqUnlockedBalance(),800000u);
+  node.setNextTransactionToPool();auto sent=wallet.sendCompactPqTransfer(request);EXPECT_EQ(wallet.pqUnlockedBalance(),0u);
+  generator.setTxFee(getObjectHash(sent.tx),sent.fee);generator.putTxPoolToBlockchain();node.updateObservers();ASSERT_TRUE(waitBalance(sent.change));
+  const auto txid=getObjectHash(sent.tx);SentPaymentRecord record;
+  ASSERT_TRUE(wallet.copyPaymentProofs(txid,record));ASSERT_EQ(record.recipients.size(),1u);
+  const std::string proofPath="compact_legacy_integration.proof";
+  wallet.exportPaymentProofs(txid,proofPath);
+  EXPECT_EQ(wallet.importPaymentProofs(proofPath),txid);
+  node.wrongTransaction=true;EXPECT_THROW(wallet.importPaymentProofs(proofPath),std::runtime_error);node.wrongTransaction=false;
+  node.failFetch=true;EXPECT_THROW(wallet.importPaymentProofs(proofPath),std::system_error);node.failFetch=false;
+  std::stringstream snapshot;WalletHelper::SaveWalletResultObserver saveObserver;
+  {WalletHelper::IWalletRemoveObserverGuard guard(wallet,saveObserver);
+   auto saved=saveObserver.saveResult.get_future();wallet.save(snapshot,true,true);ASSERT_FALSE(saved.get());}
+  wallet.shutdown();snapshot.seekg(0);
+  WalletLegacy reopened(currency,node,logger);WalletHelper::InitWalletResultObserver initObserver;
+  {WalletHelper::IWalletRemoveObserverGuard guard(reopened,initObserver);
+   auto loaded=initObserver.initResult.get_future();reopened.initAndLoad(snapshot,"pass");ASSERT_FALSE(loaded.get());}
+  SentPaymentRecord restored;ASSERT_TRUE(reopened.copyPaymentProofs(txid,restored));
+  EXPECT_EQ(restored.recipients[0].proof,record.recipients[0].proof);
+  ASSERT_TRUE(reopened.deletePaymentProofs(txid));EXPECT_FALSE(reopened.copyPaymentProofs(txid,restored));
+  EXPECT_EQ(reopened.importPaymentProofs(proofPath),txid);
+  ASSERT_TRUE(reopened.copyPaymentProofs(txid,restored));
+  EXPECT_EQ(restored.recipients[0].proof,record.recipients[0].proof);
+  EXPECT_EQ(reopened.pqUnlockedBalance(),sent.change);
+  PqSendRequest withdrawal;withdrawal.recipients={{them.viewPub,them.spendPub,100000}};
+  node.setNextTransactionToPool();auto spent=reopened.sendCompactPqTransfer(withdrawal,true);
+  ASSERT_EQ(spent.selected.size(),1u);EXPECT_NE(boost::get<PqCompactOutput>(&spent.selected[0].source.output.target),nullptr);
+  EXPECT_NE(boost::get<PqOutput>(&spent.tx.outputs[0].target),nullptr);EXPECT_EQ(reopened.pqUnlockedBalance(),0u);
+  ASSERT_TRUE(reopened.copyPaymentProofs(getObjectHash(spent.tx),restored));
+  EXPECT_EQ(restored.recipients[0].amount,100000u);
+  reopened.shutdown();boost::filesystem::remove(proofPath);
+}
+#endif

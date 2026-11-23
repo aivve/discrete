@@ -95,6 +95,7 @@ const char* txTypeName(uint8_t txType) {
     case TX_COINBASE: return "coinbase";
     case TX_PQ:
     case TX_PQ_V2:    return "transfer";
+    case TX_COMPACT_PQ: return "confidential transfer";
     case TX_FREE_REG: return "account registration";
     default:          return "unknown";
   }
@@ -518,11 +519,12 @@ bool BuiltinExplorer::on_get_explorer_block_by_hash(const COMMAND_EXPLORER_GET_B
     auto appendTxRow = [&](const Transaction& tx) {
       const std::string hashStr = Common::podToHex(getObjectHash(tx));
       uint64_t fee = 0;
-      const bool paysFee = isPqTransfer(tx.txType) && m_core.getPqTransactionFee(tx, fee);
+      const bool paysFee = (isPqTransfer(tx.txType) || tx.txType == TX_COMPACT_PQ) &&
+        m_core.getPqTransactionFee(tx, fee);
       body += "  <tr>\n";
       body += "    <td><a class=\"wrap\" href=\"/explorer/tx/" + hashStr + "\">" + hashStr + "</a></td>\n";
       body += "    <td>" + std::string(txTypeName(tx.txType)) + "</td>\n";
-      body += "    <td>" + m_core.currency().formatAmount(get_outs_money_amount(tx)) + "</td>\n";
+      body += "    <td>" + (tx.txType==TX_COMPACT_PQ ? std::string("Confidential") : m_core.currency().formatAmount(get_outs_money_amount(tx))) + "</td>\n";
       body += "    <td>" + (paysFee ? m_core.currency().formatAmount(fee) : std::string("&mdash;")) + "</td>\n";
       body += "    <td>" + std::to_string(getObjectBinarySize(tx)) + "</td>\n";
       body += "  </tr>\n";
@@ -611,9 +613,9 @@ bool BuiltinExplorer::on_get_explorer_tx_by_hash(const COMMAND_EXPLORER_GET_TRAN
     body += "    Type: " + std::string(txTypeName(transactionsDetails.txType)) + " (v" + std::to_string(transactionsDetails.version) + ")\n";
     body += "  </li>\n";
     body += "  <li>\n";
-    body += std::string(isCoinbase ? "    Reward: " : "    Sum of outputs: ") + m_core.currency().formatAmount(transactionsDetails.totalOutputsAmount) + "\n";
+    body += std::string(isCoinbase ? "    Reward: " : (transactionsDetails.hasHiddenAmounts ? "    Public outputs only (other amounts confidential): " : "    Sum of outputs: ")) + m_core.currency().formatAmount(transactionsDetails.totalOutputsAmount) + "\n";
     body += "  </li>\n";
-    if (isPqTransfer(transactionsDetails.txType)) {
+    if (isPqTransfer(transactionsDetails.txType) || transactionsDetails.txType == TX_COMPACT_PQ) {
       body += "  <li>\n";
       body += "    Fee: " + m_core.currency().formatAmount(transactionsDetails.fee) + "\n";
       body += "  </li>\n";
@@ -721,7 +723,7 @@ bool BuiltinExplorer::on_get_explorer_tx_by_hash(const COMMAND_EXPLORER_GET_TRAN
       }
       else if (in.type() == typeid(PqInputDetails)) {
         PqInputDetails p = boost::get<PqInputDetails>(in);
-        body += m_core.currency().formatAmount(p.amount);
+        body += p.amountHidden ? "Confidential" : m_core.currency().formatAmount(p.amount);
         body += "</td>\n    <td class=\"wrap\">";
         body += Common::podToHex(p.nullifier);
         body += "</td>\n    <td>";
@@ -755,7 +757,7 @@ bool BuiltinExplorer::on_get_explorer_tx_by_hash(const COMMAND_EXPLORER_GET_TRAN
       body += "  <tr>\n";
       body += "    <td>" + std::to_string(i) + ")</td>";
       body += "    <td>";
-      body += m_core.currency().formatAmount(o.output.amount);
+      body += o.output.target.type()==typeid(PqCompactOutput) ? "Confidential" : m_core.currency().formatAmount(o.output.amount);
       body += "</td>\n    <td class=\"wrap\">";
       if (o.output.target.type() == typeid(KeyOutput)) {
         KeyOutput ko = boost::get<KeyOutput>(o.output.target);
@@ -765,6 +767,8 @@ bool BuiltinExplorer::on_get_explorer_tx_by_hash(const COMMAND_EXPLORER_GET_TRAN
         body += "spend commit: " + Common::podToHex(po.spendCommit);
         body += foldedHex("Key encapsulation, ML-KEM-768", po.kemCt.data(), po.kemCt.size());
         body += foldedHex("Encrypted payload", po.encPayload.data(), po.encPayload.size());
+      } else if(o.output.target.type()==typeid(PqCompactOutput)) {
+        body += "Confidential output";
       }
       body += "</td>\n    <td>";
       if (o.output.unlockHeight != 0) {

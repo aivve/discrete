@@ -37,6 +37,9 @@ class AccountBase;
 
 class Currency {
 public:
+  bool compactPqActive(uint32_t height) const {
+    return m_compactPqActivationHeight != UINT32_MAX && height >= m_compactPqActivationHeight;
+  }
   uint64_t maxBlockHeight() const { return m_maxBlockHeight; }
   size_t maxBlockBlobSize() const { return m_maxBlockBlobSize; }
   size_t maxTxSize() const { return m_maxTxSize; }
@@ -217,6 +220,7 @@ private:
   uint32_t m_upgradeHeightV6;
   uint32_t m_upgradeHeightV7;
   uint32_t m_upgradeHeightV8;
+  uint32_t m_compactPqActivationHeight = UINT32_MAX;
   unsigned int m_upgradeVotingThreshold;
   uint32_t m_upgradeVotingWindow;
   uint32_t m_upgradeWindow;
@@ -304,6 +308,7 @@ public:
   CurrencyBuilder& upgradeHeightV6(uint64_t val) { m_currency.m_upgradeHeightV6 = static_cast<uint32_t>(val); return *this; }
   CurrencyBuilder& upgradeHeightV7(uint64_t val) { m_currency.m_upgradeHeightV7 = static_cast<uint32_t>(val); return *this; }
   CurrencyBuilder& upgradeHeightV8(uint64_t val) { m_currency.m_upgradeHeightV8 = static_cast<uint32_t>(val); return *this; }
+  CurrencyBuilder& compactPqActivationHeight(uint32_t val) { m_currency.m_compactPqActivationHeight = val; return *this; }
   CurrencyBuilder& upgradeVotingThreshold(unsigned int val);
   CurrencyBuilder& upgradeVotingWindow(size_t val) { m_currency.m_upgradeVotingWindow = static_cast<uint32_t>(val); return *this; }
   CurrencyBuilder& upgradeWindow(size_t val);

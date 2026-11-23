@@ -20,12 +20,14 @@
 #include <cstdint>
 #include <iosfwd>
 #include <map>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
 #include "CryptoNote.h"
 #include "PqWallet.h"
 #include "PqTransactionBuilder.h"
+#include "CompactPqTransactionBuilder.h"
 #include "crypto/hash.h"
 #include "crypto_pq/PqDsa.h"
 
@@ -50,6 +52,13 @@ namespace CryptoNote {
 // One PQ output this wallet owns. Holds no secret key: the spend secret is
 // re-derived from the seed on demand at spend time.
 struct PqWalletOutput {
+#ifdef DISCRETE_COMPACT_PQ
+  struct Confidential {
+    std::array<uint8_t,PQ_COMPACT_COMMITMENT_SIZE> commitment{};
+    CompactPQ::Opening opening;
+  };
+  std::optional<Confidential> confidential;
+#endif
   Crypto::Hash  txid{};
   uint32_t      outputIndex = 0;
   uint64_t      amount = 0;
@@ -108,6 +117,12 @@ public:
   // how many subaddress indices T to try. Idempotent and cheap to re-call as the
   // deposit count grows.
   void setDepositConfig(PqDepositScheme scheme, uint32_t depositCount);
+#ifdef DISCRETE_COMPACT_PQ
+  void setCompactChainId(const Crypto::Hash& chain) { m_compactChainId = chain; m_compactConfigured = true; }
+  // Includes public and hidden funds for the compact builder. The established
+  // spendableInputs() deliberately supplies only the public TX_PQ builder.
+  std::vector<CompactPqSpendInput> compactSpendableInputs() const;
+#endif
 
   // MANUAL LEGACY RECOVERY WINDOW — OFF by default (maxT=0), and off means off:
   // the issued deposit cursor does NOT widen it. Historical TX_PQ scanning
@@ -204,6 +219,10 @@ private:
   CryptoPQ::DsaPublicKey m_spendPub;
   CryptoPQ::SeedMaster   m_seedMaster;  // to derive deposit spend keys on demand
   bool                   m_hasSeedMaster = false;
+#ifdef DISCRETE_COMPACT_PQ
+  Crypto::Hash m_compactChainId{};
+  bool m_compactConfigured = false;
+#endif
 
   PqDepositScheme m_depositScheme = PqDepositScheme::AggregatedMultikey;
   uint32_t        m_depositCount = 0;

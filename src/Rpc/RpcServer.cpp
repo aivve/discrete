@@ -21,6 +21,7 @@
 // along with Karbo.  If not, see <http://www.gnu.org/licenses/>.
 
 #include "RpcServer.h"
+#include "Wallet/CompactPqPaymentProof.h"
 #include "BuiltinExplorer.h"
 #include "version.h"
 
@@ -2079,7 +2080,13 @@ bool RpcServer::on_check_transaction_proof(
   }
 
   PqPaymentProof proof;
-  if (!decodePqPaymentProof(req.signature, m_core.currency().isTestnet(), proof)) {
+  bool decoded = decodePqPaymentProof(req.signature, m_core.currency().isTestnet(), proof);
+#ifdef DISCRETE_COMPACT_PQ
+  CompactPqPaymentProof compactProof;
+  const bool compact = !decoded && decodeCompactPqPaymentProof(req.signature, m_core.currency().isTestnet(), compactProof);
+  decoded = decoded || compact;
+#endif
+  if (!decoded) {
     throw JsonRpc::JsonRpcError{
         CORE_RPC_ERROR_CODE_WRONG_PARAM, "Payment proof decoding error"};
   }
@@ -2107,18 +2114,23 @@ bool RpcServer::on_check_transaction_proof(
 
   try {
     const Transaction& transaction = transactions.front();
-    if (!isPqTransfer(transaction.txType)) {
-      res.status = CORE_RPC_STATUS_OK;
-      return true;
-    }
-    const PqPaymentProofTransaction proofTransaction =
-        makePqPaymentProofTransaction(transaction);
     CryptoPQ::Hash256 expectedGenesis{};
     const Crypto::Hash genesis = m_core.currency().genesisBlockHash();
     std::memcpy(expectedGenesis.data(), genesis.data, expectedGenesis.size());
 
-    res.received_amount = verifyPqPaymentProof(
-        proof, expectedGenesis, proofTransaction, recipient);
+#ifdef DISCRETE_COMPACT_PQ
+    if (compact) {
+      if (transaction.txType != TX_COMPACT_PQ) { res.status = CORE_RPC_STATUS_OK; return true; }
+      res.received_amount = verifyCompactPqPaymentProof(compactProof, expectedGenesis, transaction, recipient);
+      for (const auto& entry : compactProof.entries) res.output_indices.push_back(entry.outputIndex);
+    } else
+#endif
+    {
+      if (!isPqTransfer(transaction.txType)) { res.status = CORE_RPC_STATUS_OK; return true; }
+      res.received_amount = verifyPqPaymentProof(
+          proof, expectedGenesis, makePqPaymentProofTransaction(transaction), recipient);
+      for (const auto& entry : proof.entries) res.output_indices.push_back(entry.outputIndex);
+    }
     res.spend_authority_valid = true;
     // Fail closed on the legacy field when the caller asserted a deposit route.
     //
@@ -2130,12 +2142,8 @@ bool RpcServer::on_check_transaction_proof(
     // client settle the wrong invoice. A modern client still gets the whole
     // picture from spend_authority_valid, route_verified, and the amount.
     res.signature_valid = !destinationAssertsRoute;
-    res.output_indices.reserve(proof.entries.size());
-    res.outputs.reserve(proof.entries.size());
-    for (const PqPaymentProofEntry& entry : proof.entries) {
-      res.output_indices.push_back(entry.outputIndex);
-      res.outputs.push_back(transaction.outputs[entry.outputIndex]);
-    }
+    res.outputs.reserve(res.output_indices.size());
+    for (uint32_t index : res.output_indices) res.outputs.push_back(transaction.outputs[index]);
   } catch (const PqPaymentProofError&) {
     res.status = CORE_RPC_STATUS_OK;
     return true;

@@ -90,6 +90,18 @@ struct PqOutput {
   Crypto::Hash         spendCommit; // SHA3-256(spend_pub || rho)
 };
 
+// Confidential amount output. Its enclosing TransactionOutput.amount is zero.
+// Ownership retains the existing long-term ML-DSA spend commitment.
+constexpr size_t PQ_COMPACT_COMMITMENT_SIZE = 336;
+constexpr size_t PQ_COMPACT_PAYLOAD_SIZE = 64;
+constexpr size_t PQ_COMPACT_MAX_PROOF_SIZE = 32768;
+struct PqCompactOutput {
+  std::array<uint8_t, PQ_COMPACT_COMMITMENT_SIZE> amountCommitment{};
+  std::vector<uint8_t> kemCt;
+  std::vector<uint8_t> encPayload;
+  Crypto::Hash spendCommit{};
+};
+
 // ---------------------------------------------------------------------------
 // Coinbase output (miner reward / genesis Treasury Reserve batch).
 // Stripped form: only the spend commitment, no KEM ciphertext or AEAD payload.
@@ -109,7 +121,7 @@ struct CoinbaseOutput {
 // Blockchain::checkTransactionInputs rejects any tx whose outputs aren't PqOutput.
 // ---------------------------------------------------------------------------
 typedef boost::variant<BaseInput, PqInput> TransactionInput;
-typedef boost::variant<KeyOutput, PqOutput, CoinbaseOutput> TransactionOutputTarget;
+typedef boost::variant<KeyOutput, PqOutput, CoinbaseOutput, PqCompactOutput> TransactionOutputTarget;
 
 struct TransactionOutput {
   uint64_t amount;
@@ -131,9 +143,11 @@ struct TransactionPrefix {
   TransactionInputs inputs;
   std::vector<TransactionOutput> outputs;
   std::vector<uint8_t> extra;
+  uint64_t compactFee = 0; // serialized only for TX_COMPACT_PQ
 };
 
 struct Transaction : public TransactionPrefix {
+  std::vector<uint8_t> compactProof; // TX_COMPACT_PQ only; before signatures
   // ML-DSA-65 signatures: one fixed-size array per KEY-CARRYING input (PqInput
   // with keyRef == PQ_NO_KEY_REF), in input order. Key-reference
   // inputs have none. Analogous to CN's ring-sig vector; size enforced at
