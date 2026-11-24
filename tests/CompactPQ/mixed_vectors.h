@@ -1,19 +1,49 @@
 #pragma once
-// Frozen known-answer vectors agreed by Windows clang-cl, Linux GCC and
-// Linux ASan/UBSan qualification on 2026-09-10. Test-only deterministic coins.
-// Never regenerate these constants as part of a test run.
-//
-// Stage-2 prep note (2026-11-24): these are PRE-HARDENING (v1-era) vectors.
-// They are retained deliberately in two roles: (1) the last known-good KAT
-// for the September package, and (2) negative cross-version reference --
-// hardened-package proofs differ in size and domain, and v1 proofs must
-// reject under the hardened verifier (the standalone harness cross-version
-// modes exercise that mechanism). Regeneration against the hardened package
-// is BLOCKED by the shape1 finding in docs/COMPACT-PQ-HARDENING.md
-// (Stage-2 prep section): mixed_test fails its first case at verify, so
-// these constants stay frozen until that is fixed.
+// Known-answer vectors for the HARDENED package, regenerated
+// 2026-11-24 after the shape1 pinv fix (see
+// docs/COMPACT-PQ-HARDENING.md, "Shape1 production-mask fix").
+// Deterministic: mixed_test drives every case from one fixed PRNG
+// stream with test-only coins, so these constants are stable
+// across runs and platforms for the same package code. Only the
+// 4-note entries are asserted as KAT by mixed_test; every entry
+// is asserted for count and every case for verify/negatives.
 struct CompactProofVector { size_t size; const char* sha3; };
 static const CompactProofVector compactProofVectors[] = {
+  {23347, "24e7d27eaa34783e294e259522b8e52f468a1efa15ba674255504c251e4ecd6a"},
+  {25676, "b8b8c41fa34c7b61f5bb2bc98558ab208efc8d314e1b5d6076ee8991c320e950"},
+  {23320, "7d782fefaeaa616cc05a92774a940220508f3ddf8d2360c562d7522604ba9044"},
+  {25659, "ca097e33f3f300a94ed8160f2bae6ff28adf2dd014995bf17fc1bb1aa871bed9"},
+  {28617, "30a5144b13232fc6e6a9b6f351862a807aa6cfcf7c8a16ae46f51ef4c7e23a94"},
+  {25655, "3134884e716145c52b21ef6514b39ebf3ce5e6d9dfb320f1255d3199d06f0b1b"},
+  {28619, "24baad84a3fc82668bbcff34fd1ad958218ecc3910b17c3588d2be5b6f233f94"},
+  {30833, "d33baa430bb3f18326c352d2e2aa521bad3d66999d9de7660f6be4a27b03b3dd"},
+  {25662, "5df2914c21d5d84c1bfa13b700ee5b0569ec5ec42630e1a5b79705c41c88bc06"},
+  {25646, "928e701e1b4e7d91512c9cb925343f05f98f3786acaff5e0ef5a705975339b17"},
+  {30852, "9e9b5e33f31121cb025cb2f8ae88723c562aca3d3e2d7b8880f040a7665c4ecc"},
+  {28607, "566ad993a7fe7089e84948c8bc9571a467cc91486411de391c68c4795bc527a9"},
+  {30862, "e120260a7f84725c5d6af7a4d794302f2ccc331e58bf34de331c4ae3ba5d9aa2"},
+  {30829, "a598384e3d212557de2b647be6a0a7f08ff93761690aa04273cd2f2086f95806"},
+  {30826, "2dc14ea4d1f485cd7352c1e5751312b8126ebff4ec155b79ac67b6b34a39b4b7"},
+  {30846, "f68b41ce8935269d3abf65e9d846e7984cea096ff6d0d1f76df9c7faf7f5a50e"},
+  {30851, "d07ad4aba81c0f8126180a68cd8932a415c1c4f7b63573cf874325a4922e2c3f"},
+  {30839, "8df1f8700a59de9a07c78023f20f4e5cd5d8f0acebb467058adb71e2346ddf64"},
+  {30843, "4c8831123d448d41adf1249e4e32b8ec4d937061291eb91fe6e2fef4b6299622"},
+  {30841, "3039aa671d6db81cdd832ee11ec2f195488a42883c2c7dec8105c545f35f3177"},
+  {30835, "a311f156e2ddf60ac152e6a5046904a1ebca1cecd1044ed736f57215f80d6302"},
+  {30846, "cf80f8c30d671e09ee0dde148908db4c241e23e9f26261dfd1899a4a87f8af8e"},
+  {30840, "8f8f217ec69a398bc48b8ede3de1c2b9c0c4f979cc4c8e78b749e10bec8c7d8f"},
+  {30845, "aadd90c9197b668c5873f6280c0523e2305fe92abf0afc1ff54fafbc9a1f0c81"},
+};
+
+// Frozen September (v1-era, pre-hardening) vectors, retained as a
+// negative cross-version reference: these size/hash constants
+// describe proofs of the September package (transcript v1,
+// unsourced matrix, KAPPA=128 parameter sets). They are NOT
+// expected to verify under the hardened package -- the domain
+// separation alone (v2 tags + parameter-set digest) makes v1
+// proofs reject, and the standalone harness cross-version modes
+// exercise that mechanism. Kept so the v1 KAT is never lost.
+static const CompactProofVector compactProofVectorsSeptemberV1[] = {
   {25899, "0c6f8d615f6beb1d50f7ab64e830896cd7241044e819a0a47a044905e8dbb96f"},
   {25919, "b4d8f7bef7976462ef5a01cc4442eb308e248c36427849fdfc4d123ebcee8b1b"},
   {25906, "e733ad5b88855d6a9d15392ec74d08493ea9c138dabe5ab58887d8517dd9eab5"},

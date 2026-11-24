@@ -673,7 +673,8 @@ changed fee / changed commitment all return false, original hits
 again.
 
 **5. Fixtures — regeneration BLOCKED by a shape1 regression (found
-by this prep).** `tests/CompactPQ/mixed_test.cpp` was rebuilt
+by this prep; RESOLVED the same day — see "Shape1 production-mask
+fix" below).** `tests/CompactPQ/mixed_test.cpp` was rebuilt
 against the hardened package to regenerate `mixed_vectors.h`; it
 fails its **first** case at verify. Evidence, all reproduced in this
 environment: the mixed_test (0-in/1-out) statement proves and
@@ -700,20 +701,28 @@ the paramgen track (regenerate shape1 with bounds that accommodate
 the production distribution, and add production-mask cases to the
 standalone harness so the blind spot cannot recur); it gates
 Core-level testing of 1-note shapes at MSI, but not the widening
-above (2–34-note shapes are unaffected).
+above (2–34-note shapes are unaffected). **Resolution (2026-11-24,
+later the same day): the root cause turned out to be a stale `pinv`
+in the hand-carried shape1 tail, not the generated bounds — see the
+fix section below. `mixed_vectors.h` is regenerated there and this
+blocker is closed; the MSI items in §6 that depended on it are
+unblocked.**
 
 **6. What remains for the MSI step (exact list).**
 (a) Full Core build with `BUILD_COMPACT_PQ=ON` (default unchanged) —
 compiles every file edited here; none could be compiled in this VM.
 (b) The Core test files under `tests/CompactPQ` (`core_test`,
 `transaction_test`, `chain_test`, `payment_proof_test`,
-`shape_contract_test`); `mixed_test` stays blocked per §5.
+`shape_contract_test`); `mixed_test` was blocked per §5 — unblocked
+by the fix section below (it passes standalone in this environment:
+24 cases, 220 checks).
 (c) A node-level multi-output end-to-end: build a 2-in/32-out
 `TX_COMPACT_PQ` through the wallet path, relay it, admit it to the
 mempool, include it in a block; measure the Core-serialized size of
 a synthetic worst-case tx against the 196,608 cap (accounting in §1
 predicts ≈ 172 KB).
-(d) 1-note Core shapes, blocked on the §5 fix.
+(d) 1-note Core shapes — were blocked on the §5 fix; unblocked
+below.
 (e) A timing sanity check that reprocessing a repeated tier34 tx
 drops from ≈ 2.9 s of verify to cache-hit cost, and confirmation
 that no Core test depends on verification running per call (none
@@ -726,6 +735,117 @@ the deterministic Core fixtures are not regenerable until the
 shape1 regression (§5) is fixed; and the widening touched three
 files the brief did not list (builder, scanner, payment proof),
 with the relay checked and deliberately unchanged.
+
+## Shape1 production-mask fix (2026-11-24)
+
+Resolves the Stage-2 prep §5 blocker. The Stage-1-regenerated shape1
+set rejected honest proofs under production masks; the generated
+bounds were never the problem.
+
+**Root cause — a stale `pinv` in the hand-carried tail.** The tbox
+lift computes the approx-inf witness as `s4 = u + Ds·s1`, where `Ds`
+and `u` are the statement matrix and vector converted by
+`lin_toisoring` and scaled by `pinv`, which must be
+`redc(12289^-1 mod q)` for the parameter set's **own** prime `q`.
+The generator model sets `alpha4 = Bprime` as the bound on the
+lifted residual `k = (A·w + t)/12289` (so `stdev4 = 5·√337·Bprime`,
+`Bz4 = √(2·KAPPA)·stdev4`), i.e. it assumes the lift is
+coefficient-faithful. Stage 1 regenerated the tbox **bodies** —
+shape1's prime moved 4,398,046,511,269 → 4,398,046,511,437 and
+shape2's 4,398,046,511,437 → 4,398,046,511,381 — but the
+hand-written `lin_params` tails in `tools/paramgen/tails/` were
+carried over from the September package with `pinv` computed for
+the September primes. With a stale `pinv`, every `s4` coefficient
+is multiplied by `C = redc(pinv_stale · 12289 mod q)`:
+
+| set | q | C | status |
+|---|---|---|---|
+| shape1 | 4,398,046,511,437 | **−282,575** | broken (this fix) |
+| shape2 | 4,398,046,511,381 | **−17,807** | same defect, margin-absorbed (below) |
+| shape3 | 8,796,093,022,501 | 1 | correct |
+| mixed | 8,796,093,022,501 | 1 | correct |
+| tier6/10/18/34 | 8,796,093,022,501 | 1 | correct (tails derive `pinv` programmatically) |
+
+Measured on the prover side, the `s4` coefficients of a failing
+shape1 proof are exact multiples of 282,575 times the same residual
+quotients (max |k| = 39–40) that the September-prime build produces
+unscaled — the quotient vector is bit-identical, only the scale
+differs. The arithmetic of the failure: `‖s4‖∞ ≈ 282,575 · 40 ≈
+1.1·10^7` against a modeled bound `Bprime = 29,790`; the response
+`z4 = y4 + beta4·Rprime·s4` then measures `‖z4‖∞ = 114,786,050`
+against the verifier bound `Bz4 = 63,698,208` in
+`__lnp_tbox_check_z34`, and honest proofs are rejected. Ternary
+masks (max |k| ≈ 21) measure `‖z4‖∞ = 48,363,348 < Bz4` — the
+harness's ternary cases passed and hid the defect through Stages
+1–2 and both multi-output slices. Shape2's `‖z4‖∞ ≈ 1.3·10^7`
+against the same `Bz4` left ≈ 4.9× margin, so it passed
+everywhere, including under production masks. This is a liveness
+failure, not a soundness break: prover and verifier derive the
+same (mis-scaled) lift from the same parameters, the proven
+relation is unchanged up to the nonzero factor `C`, and every
+negative in the suite rejected throughout. But the shipped set
+does not realize the modeled approx-inf bound, so it was not
+usable as generated. Exposure of the remaining sets, from the
+bounds rather than samples: for shape3/mixed/tiers `C = 1` is an
+algebraic identity (their `pinv` is the true inverse for their
+prime — audited in the table above), and their modeled margins
+are `Bprime / max|k| ≳ 70,555 / 40 ≈ 1,700×`; the residual
+quotients themselves are capped by the mask sampler's joint
+`norm² ≤ 2,401` rejection, which bounds every commitment-row
+inner product that feeds `k`.
+
+**Fix.** `tools/paramgen/gen_natives.py` (the `gen_tier6.py`
+pattern) regenerates the native headers: `generate()` at
+KAPPA = 192, target `delta_0f(620)` reproduced the in-tree shape1
+body **byte-for-byte**, and the tail is now built programmatically
+with `pinv = redc(12289^-1 mod q)` for the generated prime. The
+shipped header diff is exactly two lines: shape1 `pinv`
+`{601962261531, +}` → `{113807371685, −}`. No body, prime, bound,
+or proof-format change. New shape1 proof sizes: harness case 2
+(ternary) 23,483 → **23,344**; `mixed_test` 0-in/1-out **23,347**
+(the September package produced 18,368 for that statement at
+KAPPA = 128). The build.sh size pin for case 2 is updated;
+shape2/3/mixed pins (25,647 / 28,617 / 30,835) and all tier sizes
+are unmoved.
+
+**Shape2 is deliberately not re-shipped in this slice.** Its
+correction was produced and measured with the same script (body
+byte-identical; case 3 size 25,647 → 25,659 — the +12 B is the
+response-length change from the corrected lift), but this slice's
+acceptance criteria freeze the other native sets byte-for-byte.
+Its stale `pinv` is a **known defect, recorded here**: honest
+shape2 proofs verify with ≈ 4.9× margin on the binding check
+under production masks (harness case 12 below), so nothing is
+blocked today, but the set does not realize its modeled bound and
+the correction (`python3 gen_natives.py shape2`) **must land
+before activation**, alongside the other activation gates.
+
+**Harness hardening (the blind spot itself).** The standalone
+harness gains production-distribution cases 10–15 —
+`gen_mask_prod` replicates `delivery.cpp`'s sampler structure
+(3-bit groups, `v<5 → v−2`, joint `norm² ≤ 2,401` resampling) with
+a deterministic stream — twinned with the existing statements:
+10 = shape1 0-in/1-out (new; the `mixed_test` first case),
+11 = shape1 1-in/0-out, 12 = shape2 0-in/2-out, 13 = shape3
+2-in/1-out, 14 = mixed 2-in/2-out, 15 = tier6 2-in/4-out. A
+`CPQ_RUN` seed offset lets the suite repeat a case with fresh
+masks. `build.sh` now runs 24 fresh-mask runs of each 1-note shape
+and 6 of each other production case, plus the full negative set
+(tamper/fee/trunc/swap/dup/wamt) on cases 10/11. Full suite
+result after the fix: all cases ACCEPT (sizes pinned as above),
+all negatives and cross-shape/cross-tier replays REJECT, and the
+production section reports 24/24 ACCEPT on both 1-note shapes and
+6/6 on cases 12–15.
+
+**Fixtures.** `mixed_vectors.h` is regenerated against the fixed
+package (24 vectors; `mixed_test` passes standalone in this
+environment: 24 cases, 220 checks, including the boundary
+determinism and concurrency blocks and the 4-note KAT assertions).
+The frozen September vectors are retained in the same header as
+`compactProofVectorsSeptemberV1`, labelled as the v1-era KAT and
+negative cross-version reference. The Stage-2 prep §5 blocker is
+closed; §6 items (b) and (d) are unblocked. The MSI Core build
+remains the real gate for the Core test files.
 
 ## Tests run (standalone harness, `tests/CompactPQ/standalone/`)
 
@@ -776,10 +896,14 @@ before the Core test suite means anything again.
   landed in the Stage-2 prep section above, awaiting the MSI build.
   Decoder fuzzing and the `abort()` reachability audit are closed —
   see the Stage 1 gates section above.)
-- Shape1 (1-note) parameter set does not admit production-distribution
-  masks — honest 1-note proofs fail verification; see the Stage-2
-  prep section, §5. Blocks mixed_test regeneration and 1-note Core
-  testing; paramgen-track fix.
+- Shape1 (1-note) production-mask failure — FIXED 2026-11-24 (stale
+  `pinv` in the hand-carried tail; see "Shape1 production-mask fix"
+  above). `mixed_test` regenerated and passing standalone; 1-note
+  Core testing unblocked, awaiting the MSI build.
+- Shape2 carries the same stale-`pinv` defect (C = −17,807),
+  absorbed by ≈ 4.9× margin under production masks today; its
+  correction is prepared (`tools/paramgen/gen_natives.py shape2`,
+  +12 B proof size) and must land before activation.
 - Multi-output hidden payments (32-output target, maintainer decision
   2026-11-24): design spike done; implementation slices 1–2 landed
   — all four tiers (6/10/18/34) prove and verify in the standalone
