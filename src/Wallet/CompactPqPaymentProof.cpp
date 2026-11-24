@@ -20,7 +20,7 @@ bool shape(const CompactPqPaymentProof& proof) {
   if (proof.entries.empty() || proof.entries.size() > 2) return false;
   for (size_t i = 0; i < proof.entries.size(); ++i) {
     const auto& e = proof.entries[i];
-    if (e.outputIndex > 1 || !e.opening.amount ||
+    if (e.outputIndex > 31 || !e.opening.amount ||
         (i && proof.entries[i - 1].outputIndex >= e.outputIndex)) return false;
     for (auto c : e.opening.mask) if (c < -2 || c > 2) return false;
   }
@@ -89,7 +89,7 @@ uint64_t verifyCompactPqPaymentProof(const CompactPqPaymentProof& proof,
   if (!shape(proof) || proof.genesisId != genesis ||
       proof.spendAuthorityHash != pqSpendAuthorityHash(recipient.spendPub) ||
       tx.version != TRANSACTION_VERSION_1 || tx.txType != TX_COMPACT_PQ ||
-      tx.outputs.empty() || tx.outputs.size() > 2)
+      tx.outputs.empty() || tx.outputs.size() > 32)
     throw PqPaymentProofError("confidential payment proof context mismatch");
   const auto txid = getObjectHash(tx);
   if (std::memcmp(txid.data, proof.txid.data(), 32))

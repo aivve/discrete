@@ -11,8 +11,8 @@
 namespace CryptoNote {
 CompactPqSendResult buildCompactPqSend(const std::vector<CompactPqSpendInput>& available,
  const PqWalletKeys& keys,const PqSendRequest& request,bool publicRecipients){
-  if(request.recipients.empty()||request.recipients.size()>2||request.unlockHeight||request.extra.size()>4096)
-    throw std::runtime_error("compact payment requires 1 or 2 recipients, bounded extra and per-output locks");
+  if(request.recipients.empty()||request.recipients.size()>32||request.unlockHeight||request.extra.size()>4096)
+    throw std::runtime_error("compact payment requires 1 to 32 recipients, bounded extra and per-output locks");
   CompactPqSendResult result;
   const auto floor=parameters::pqTxFeeFloor(parameters::MINIMUM_FEE,request.extra.size());
   result.fee=request.explicitFee?request.explicitFee:floor;
@@ -42,7 +42,7 @@ CompactPqSendResult buildCompactPqSend(const std::vector<CompactPqSpendInput>& a
   // amount by subtraction. Keep the ordinary two-output shape for a single
   // hidden recipient, including an encrypted zero change note on exact spends.
   const bool changeOutput=result.change||(!publicRecipients&&request.recipients.size()==1);
-  if(request.recipients.size()+(changeOutput?1:0)>2)throw std::runtime_error("compact recipients plus change exceed two outputs");
+  if(request.recipients.size()+(changeOutput?1:0)>32)throw std::runtime_error("compact recipients plus change exceed 32 outputs");
   std::vector<CompactPqSendOutput> outputs;
   for(const auto& r:request.recipients)outputs.push_back({r,!publicRecipients});
   if(changeOutput){auto r=request.hasChangeDest?request.changeDest:PqSendOutput{keys.viewPub,keys.spendPub,0};r.amount=result.change;outputs.push_back({r,true});}
