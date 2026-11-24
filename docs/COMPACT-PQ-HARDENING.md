@@ -144,6 +144,68 @@ Stage 1 test results (standalone harness, gcc 13.3):
   verifier and vice versa; v1-tag-only and digest-only isolation
   variants REJECT in both directions.
 
+### Stage 1 gates (2026-11-24): decoder fuzzing, `abort()` reachability audit
+
+**Coverage-guided decoder fuzzing.**
+Target: `tests/CompactPQ/standalone/cpq_fuzz.c` — mutated proof bytes
+fed to `xds_cpq_verify()` under the four harness statements (mixed +
+shape1/2/3), i.e. the `lin_verifier_verify_bounded` decoding path a
+remote peer controls. Build: gcc 13.3, ASan + UBSan
+(`-fno-sanitize-recover=all`), coverage guidance via
+`-fsanitize-coverage=trace-pc` (this gcc build does not accept
+`trace-pc-guard`; edges are keyed by instrumentation call site in the
+driver's `__sanitizer_cov_trace_pc`). Assertions in the vendored
+library were **enabled** for the whole campaign, so an assertion
+failure would have aborted the target and been recorded as a crash.
+Seed corpus: 18 valid proofs (4 coin seeds × 4 cases + 2 harness
+artifacts); mutations: bit/byte edits, interesting values, truncation,
+extension, intra- and cross-input splicing; inputs discovering new
+edges joined the corpus (18 → 40/45 entries). Two workers in parallel;
+see `tests/CompactPQ/standalone/FUZZING.md` for the reproduction
+protocol.
+
+Results (2026-11-24): **≥4,789 executions** over ~27 minutes of
+fuzzing (a 9-minute phase interrupted by a host restart, then a full
+18.3-minute phase; per-worker edge coverage 3,102–3,109 trace-pc
+sites, of which ~3,030 are already reached by the seed proofs
+themselves — the mutation-driven remainder is the decoder/error-path
+surface). **0 crashes, 0 sanitizer reports, 0 assertion aborts, 0
+hangs, and 0 mutated inputs accepted** (a non-seed accept would be a
+forgery; the driver exits with code 4 and saves the input — it never
+fired). This supersedes the earlier 900-case non-coverage-guided
+mutation run, which could not close this gate.
+
+**`abort()` reachability audit.**
+The vendored library has exactly one `abort()` call site, inside the
+`ERR()` macro (`lazer-in2.h`); `ASSERT_ERR` expands to `ERR` because
+the generated `lazer.h` defines `ASSERT ASSERT_ENABLED` — verified by
+preprocessing the production amalgamation (929 assertion expansions),
+so assertions are live in this build and every site below was audited
+as a real abort. `blindsig.c`'s `exit()` calls are not in the
+amount-only amalgamation (not linked). The package code in
+`src/CompactPQ` contains no abort/ASSERT/exit, and the HEXL sources
+compiled into the build contain no runtime throw/abort.
+
+| Path | Sites | Proof-byte influence | Verdict |
+|---|---|---|---|
+| Bounded decoders (`coder_dec_urandom2/3`, `coder_dec_ghint3`, `coder_dec_grandom3`, `_udecode`, `coder_dec_end`, `coder_dec_bytes`) | no `ASSERT_ERR` present | — | All failures set the sticky `failed` flag; `lnp_tbox_decproof` returns 0 → clean rejection. The bounded-mode rewrite removed assertions from the decode path entirely. |
+| `lnp_tbox_decproof` framing | `ASSERT_ERR (prooflen % 8 == 0)` ×2 (one is prover-side) | bit offset | Unreachable from verify: a successful `coder_dec_end` forces `bit_off == 0`, so the offset is byte-aligned by construction. |
+| Structural invariants (`_lnp_tbox_verify`, `lnp_quad_many_verify`, `lnp-quad*`, `abdlop`, `dcompress`, `poly*`/`int*`) | the large majority of all sites | none | Conditions check ring identity and dimensions of verifier-state objects allocated at `lin_verifier_init` from the pinned parameter set. Proof bytes cannot resize or re-ring them. |
+| Encoding-length invariants (`lin-proofs.c` 1074–75, 1197–98, 1578–79, 1889–90; `abdlop.c` hashcomm sites) | `outlen % 8 == 0`, `outlen/8 <= CEIL(...)` | none | Lengths of re-encodings used for hashing are functions of the modulus and parameter set; decoded elements are reduced mod q / redc before re-encoding, so lengths are value-independent. |
+| Parameter identities (`lin-proofs.c` 861, 1497, 1847) | `lambda % 2 == 0`, `lext == (loff+1) + (lambda/2+1)` | none | Constants of the four shipped parameter sets. |
+| Value-dependent assertions (`lin-proofs.c` 4413, 4456) | l2-bound, binary-coefficient checks | witness values | Both are inside `_lin_prover_prove` — prover path only, unreachable from `xds_cpq_verify`. |
+| Direct `ERR` aborts (`memory.c` 45, 57) | malloc/realloc failure | none | Verify-path allocation sizes are fixed at verifier init by the parameter set; the decoder writes into pre-allocated state and never allocates proof-sized memory; proof length is capped at 32,768 before entry. Reachable only via host OOM. |
+| Direct `ERR` aborts (`bytes.c` 24, 27) | OS RNG failure | none | No randomness is drawn on the verify path. |
+| Sparse decoders (`coder_dec_urandom5/6`; `coder.c` 850–51, 869, 912–13, 931) | dimension/sortedness asserts | — | Not called by `lnp_tbox_decproof` (which uses urandom2/3, ghint3, grandom3), and they refuse bounded mode at entry (`failed = 1`). |
+
+Conclusion: no `abort()`/`exit()` path is reachable from
+attacker-controlled proof bytes along the bounded verify path, and the
+fuzz campaign above is the empirical leg of the same conclusion (any
+reachable assertion would have aborted under it). No vendored-code
+change was needed, so this gate adds no new fork drift (F-2). Scope:
+the standalone verifier entry point with the four pinned parameter
+sets; prover-side paths and host OOM are out of scope.
+
 ## Tests run (standalone harness, `tests/CompactPQ/standalone/`)
 
 Raised-parameter build (gcc 13.3, GMP 6.3.0, MPFR 4.2.1, TARGET_AMD64):
@@ -184,9 +246,9 @@ before the Core test suite means anything again.
 - External cryptographer review of the hardened fork (it now differs
   from upstream LaZer in the transcript; upstream disclosure of F1 is
   also still owed).
-- Decoder fuzzing (Core side), `abort()` reachability audit in the
-  vendored library, byte-weighted fees, verify-once wiring, wallet
-  exact-amount rule.
+- Byte-weighted fees, verify-once wiring, wallet exact-amount rule.
+  (Decoder fuzzing and the `abort()` reachability audit are closed —
+  see the Stage 1 gates section above.)
 - Schwartz–Zippel combiner challenge reuse: the vendored
   `___schwartz_zippel_accumulate2` reuses one challenge vector across
   all λ/2 repetitions — the same behaviour as upstream LaZer. Not a
