@@ -57,6 +57,86 @@ static proof_layout layout_for(const xds_cpq_statement *s) {
   }
   return l;
 }
+/* F-7: canonical parameter-set digest. Every defining constant of the
+ * selected parameter set is serialized in struct order (big integers as
+ * sign, limb count, little-endian limbs; scalars as fixed-width LE) and
+ * hashed with the package hash. domain() binds the digest into the
+ * transcript seed, so a proof is valid only under the exact parameter set
+ * it was created for; a silent parameter change invalidates old proofs
+ * instead of merely relabelling them. Pointer-array lengths come from the
+ * structs themselves (Ppmodq: ring->nmoduli; n/l2Bsqr/Es/Em: tbox->Z). */
+typedef struct { uint8_t buf[8192]; size_t pos; int overflow; } ser_t;
+static void ser_bytes(ser_t *w,const void *p,size_t n) {
+  if(w->pos+n>sizeof(w->buf)) { w->overflow=1; return; }
+  memcpy(w->buf+w->pos,p,n); w->pos+=n;
+}
+static void ser_u32(ser_t *w,uint32_t v) {
+  uint8_t b[4]; for(unsigned i=0;i<4;i++) b[i]=(uint8_t)(v>>(8*i)); ser_bytes(w,b,4);
+}
+static void ser_u64(ser_t *w,uint64_t v) {
+  uint8_t b[8]; for(unsigned i=0;i<8;i++) b[i]=(uint8_t)(v>>(8*i)); ser_bytes(w,b,8);
+}
+static void ser_int(ser_t *w,int_srcptr a) {
+  ser_u32(w,a->nlimbs); ser_u64(w,a->neg);
+  for(unsigned i=0;i<a->nlimbs;i++) ser_u64(w,a->limbs[i]);
+}
+static void ser_ring(ser_t *w,polyring_srcptr r) {
+  ser_int(w,r->q); ser_u32(w,r->d); ser_u32(w,r->log2q); ser_u32(w,r->log2d);
+  ser_u32(w,r->nmoduli); ser_int(w,r->Pmodq);
+  for(unsigned i=0;i<r->nmoduli;i++) ser_int(w,r->Ppmodq[i]);
+  ser_int(w,r->inv2);
+}
+static void ser_dcomp(ser_t *w,dcompress_params_srcptr d) {
+  ser_int(w,d->q); ser_int(w,d->qminus1); ser_int(w,d->m); ser_int(w,d->mby2);
+  ser_int(w,d->gamma); ser_int(w,d->gammaby2); ser_int(w,d->pow2D); ser_int(w,d->pow2Dby2);
+  ser_u32(w,d->D); ser_u32(w,(uint32_t)d->m_odd); ser_u32(w,d->log2m);
+}
+static void ser_abdlop(ser_t *w,abdlop_params_srcptr a) {
+  ser_ring(w,a->ring); ser_dcomp(w,a->dcompress);
+  ser_u32(w,a->m1); ser_u32(w,a->m2); ser_u32(w,a->l); ser_u32(w,a->lext); ser_u32(w,a->kmsis);
+  ser_int(w,a->Bsqr); ser_u64(w,(uint64_t)a->nu); ser_u64(w,(uint64_t)a->omega);
+  ser_u32(w,a->log2omega); ser_u64(w,a->eta);
+  ser_u32(w,(uint32_t)a->rej1); ser_u32(w,a->log2stdev1); ser_int(w,a->scM1); ser_int(w,a->stdev1sqr);
+  ser_u32(w,(uint32_t)a->rej2); ser_u32(w,a->log2stdev2); ser_int(w,a->scM2); ser_int(w,a->stdev2sqr);
+}
+static void params_digest(lin_params_srcptr params,uint8_t out[32]) {
+  static const uint8_t tag[]="XDS-CPQ-PARAMSET-v2";
+  ser_t w; memset(&w,0,sizeof(w)); ser_bytes(&w,tag,sizeof(tag)-1);
+  const lnp_tbox_params_srcptr t=params->tbox_params;
+  ser_abdlop(&w,t->tbox);
+  ser_abdlop(&w,t->quad_eval->quad_eval);
+  ser_abdlop(&w,t->quad_eval->quad_many);
+  ser_u32(&w,t->quad_eval->lambda);
+  ser_u32(&w,t->nbin); ser_u32(&w,t->nprime); ser_u32(&w,t->Z); ser_u32(&w,t->nex);
+  for(unsigned i=0;i<t->Z;i++) ser_u32(&w,t->n[i]);
+  ser_u32(&w,(uint32_t)t->rej3); ser_u32(&w,t->log2stdev3); ser_int(&w,t->scM3); ser_int(&w,t->stdev3sqr);
+  ser_u32(&w,(uint32_t)t->rej4); ser_u32(&w,t->log2stdev4); ser_int(&w,t->scM4); ser_int(&w,t->stdev4sqr);
+  ser_int(&w,t->Bz3sqr); ser_int(&w,t->Bz4);
+  for(unsigned i=0;i<t->Z;i++) ser_int(&w,t->l2Bsqr[i]);
+  ser_int(&w,t->inv4); ser_u64(&w,(uint64_t)t->prooflen);
+  ser_u32(&w,params->dprime); ser_int(&w,params->p); ser_int(&w,params->pinv); ser_u32(&w,params->k);
+  ser_u32(&w,params->ns1_indices);
+  for(unsigned i=0;i<params->ns1_indices;i++) ser_u32(&w,params->s1_indices[i]);
+  ser_u32(&w,params->nm_indices);
+  for(unsigned i=0;i<params->nm_indices;i++) ser_u32(&w,params->m_indices[i]);
+  ser_u32(&w,params->Ps_nrows);
+  for(unsigned i=0;i<params->Ps_nrows;i++) ser_u32(&w,params->Ps[i]);
+  for(unsigned i=0;i<t->Z;i++) {
+    if(params->Es && params->Es[i]) {
+      ser_u32(&w,params->Es_nrows[i]);
+      for(unsigned j=0;j<params->Es_nrows[i];j++) ser_u32(&w,params->Es[i][j]);
+    } else ser_u32(&w,0);
+    if(params->Em && params->Em[i]) {
+      ser_u32(&w,params->Em_nrows[i]);
+      for(unsigned j=0;j<params->Em_nrows[i];j++) ser_u32(&w,params->Em[i][j]);
+    } else ser_u32(&w,0);
+  }
+  /* The buffer is sized far above the serialized length of every shipped
+   * set; prover and verifier run this same code, so the digest is
+   * consistent even in the unreachable overflow case. */
+  xds_cpq_hash(w.buf,w.pos,out);
+  bytes_clear(w.buf,sizeof(w.buf));
+}
 static int zero_bytes(const void *data,size_t n) {
   const uint8_t *p=data; unsigned v=0; for(size_t i=0;i<n;i++) v|=p[i]; return v==0;
 }
@@ -104,22 +184,25 @@ xds_cpq_result xds_cpq_commit(uint64_t amount,const int16_t *mask,size_t count,u
   memcpy(out,result,sizeof(result)); bytes_clear((uint8_t *)sums,sizeof(sums));
   return XDS_CPQ_OK;
 }
-static void domain(const xds_cpq_statement *s,uint8_t out[32]) {
-  static const uint8_t tag[]="XDS-COMPACT-PQ-MIXED-B49-3x13-4NOTE-v1";
-  uint8_t buf[sizeof(tag)+32+2+24+1344]; size_t pos=0;
+static void domain(const xds_cpq_statement *s,lin_params_srcptr params,uint8_t out[32]) {
+  static const uint8_t tag[]="XDS-COMPACT-PQ-MIXED-B49-3x13-4NOTE-v2";
+  uint8_t buf[sizeof(tag)+32+2+24+1344+32]; size_t pos=0;
   memcpy(buf,tag,sizeof(tag));pos+=sizeof(tag);
   memcpy(buf+pos,s->prefix_hash,32);pos+=32;
   buf[pos++]=s->input_count;buf[pos++]=s->output_count;
   uint64_t values[3]={s->public_in,s->public_out,s->fee};
   for(unsigned j=0;j<3;j++) for(unsigned k=0;k<8;k++) buf[pos++]=(uint8_t)(values[j]>>(8*k));
   memcpy(buf+pos,s->commitments,1344);pos+=1344;
+  /* F-7: bind the exact parameter set into the transcript seed. */
+  uint8_t pd[32]; params_digest(params,pd);
+  memcpy(buf+pos,pd,32);pos+=32; bytes_clear(pd,sizeof(pd));
   if(s->input_count+s->output_count==4) {
     xds_cpq_hash(buf,pos,out);
   } else {
     /* A separate research domain prevents interpreting a shortened proof as
        the original four-position protocol. This is not a deployed wire suite. */
     uint8_t separated[sizeof(buf)+20];
-    static const uint8_t shape_tag[20]="XDS-CPQ-SHAPED-v1";
+    static const uint8_t shape_tag[20]="XDS-CPQ-SHAPED-v2";
     memcpy(separated,shape_tag,sizeof(shape_tag));
     memcpy(separated+sizeof(shape_tag),buf,pos);
     xds_cpq_hash(separated,pos+sizeof(shape_tag),out);
@@ -198,7 +281,7 @@ xds_cpq_result xds_cpq_verify(const xds_cpq_statement *s,const uint8_t *proof,si
   if(!valid_statement(s)) return XDS_CPQ_STATEMENT;
   if(!mpfr_buildopt_tls_p()) return XDS_CPQ_UNSUPPORTED;
   if(!initialize_once()) return XDS_CPQ_UNSUPPORTED;
-  ALLOC_STATEMENT();uint8_t pp[32];domain(s,pp);
+  ALLOC_STATEMENT();uint8_t pp[32];domain(s,l.params,pp);
   polymat_redc(a,a);polyvec_redc(t,t);
   lin_verifier_state_t v;lin_verifier_init(v,pp,l.params);lin_verifier_set_statement(v,a,t);
   size_t consumed=0;int accepted=lin_verifier_verify_bounded(v,proof,size,&consumed);
@@ -219,10 +302,38 @@ xds_cpq_result xds_cpq_prove(const xds_cpq_statement *s,const xds_cpq_witness *v
   if(witness_bits(w,s,v,&l)) {
     polyvec_mul(aw,a,w);polyvec_add(aw,aw,t,0);polyvec_redp(aw,aw);
     if(polyvec_eq(aw,zero)) {
-      uint8_t pp[32];domain(s,pp);polymat_redc(a,a);polyvec_redc(t,t);
+      uint8_t pp[32];domain(s,l.params,pp);polymat_redc(a,a);polyvec_redc(t,t);
+      /* F-8: hedged prover coins, ML-DSA style. The caller's coins are
+       * never used raw: effective coins = H(tag || coins || H(witness) ||
+       * pp), where pp already binds the statement and the parameter-set
+       * digest. A broken or repeating RNG alone therefore cannot reuse
+       * mask randomness across distinct witnesses or statements. The
+       * verifier and the proof format are unchanged. */
+      uint8_t wdigest[32],hedged[32];
+      {
+        uint8_t wbuf[4*8+4*768*2]; size_t wp=0;
+        for(unsigned n=0;n<4;n++) {
+          uint64_t amt=v->amounts[n];
+          for(unsigned k=0;k<8;k++) wbuf[wp++]=(uint8_t)(amt>>(8*k));
+          for(unsigned j=0;j<768;j++) {
+            uint16_t m=(uint16_t)v->masks[n][j];
+            wbuf[wp++]=(uint8_t)m; wbuf[wp++]=(uint8_t)(m>>8);
+          }
+        }
+        xds_cpq_hash(wbuf,wp,wdigest); bytes_clear(wbuf,sizeof(wbuf));
+        static const uint8_t ctag[]="XDS-CPQ-HEDGED-COINS-v2";
+        uint8_t cbuf[sizeof(ctag)-1+32+32+32]; size_t cp=0;
+        memcpy(cbuf,ctag,sizeof(ctag)-1); cp+=sizeof(ctag)-1;
+        memcpy(cbuf+cp,coins,32); cp+=32;
+        memcpy(cbuf+cp,wdigest,32); cp+=32;
+        memcpy(cbuf+cp,pp,32); cp+=32;
+        xds_cpq_hash(cbuf,cp,hedged); bytes_clear(cbuf,sizeof(cbuf));
+        bytes_clear(wdigest,sizeof(wdigest));
+      }
       lin_prover_state_t pstate;lin_prover_init(pstate,pp,l.params);
       lin_prover_set_statement(pstate,a,t);lin_prover_set_witness(pstate,w);
-      result=lin_prover_prove_bounded(pstate,proof,capacity,size,coins)?XDS_CPQ_OK:XDS_CPQ_CAPACITY;
+      result=lin_prover_prove_bounded(pstate,proof,capacity,size,hedged)?XDS_CPQ_OK:XDS_CPQ_CAPACITY;
+      bytes_clear(hedged,sizeof(hedged));
       lin_prover_clear(pstate);
       /* MPFR retains thread-local constant caches unless explicitly released.
          Free only this thread's cache after all temporary MPFR values cleared. */

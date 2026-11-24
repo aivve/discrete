@@ -39,7 +39,7 @@ void prefix(const Transaction& t,Writer& w) {
   w.le(t.extra.size(),2);w.array(t.extra);
 }
 CryptoPQ::Hash256 prefixHash(const Transaction& t,const CryptoPQ::Hash256& chain) {
-  Writer w;static constexpr char tag[]="discrete-compact-pq-prefix-v1";
+  Writer w;static constexpr char tag[]="discrete-compact-pq-prefix-v2";
   w.bytes(tag,sizeof(tag)-1);w.array(chain);prefix(t,w);return CryptoPQ::sha3_256(w.b.data(),w.b.size());
 }
 struct Reader {
@@ -95,7 +95,7 @@ bool makeStatement(const Transaction& t,const std::vector<ResolvedInput>& resolv
 }
 bool signingDigest(const Transaction& t,const CryptoPQ::Hash256& chain,size_t index,CryptoPQ::Hash256& digest) {
   if(!shape(t,false) || index>=t.inputs.size() || t.proof.empty() || t.proof.size()>XDS_CPQ_MAX_PROOF)return false;
-  Writer w;static constexpr char tag[]="discrete-compact-pq-sign-v1";
+  Writer w;static constexpr char tag[]="discrete-compact-pq-sign-v2";
   w.bytes(tag,sizeof(tag)-1);w.array(prefixHash(t,chain));w.le(t.proof.size(),2);w.array(t.proof);w.le(index,4);
   digest=CryptoPQ::sha3_256(w.b.data(),w.b.size());return true;
 }
