@@ -1,14 +1,16 @@
 /* Coverage-guided fuzz driver for the Compact PQ verifier (standalone).
  *
  * Target: xds_cpq_verify() with attacker-controlled proof bytes for a fixed
- * valid statement per case (the deterministic harness cases 1..4, covering
- * the mixed 4-note layout and the three shaped layouts). Built with
+ * valid statement per case (the deterministic harness cases 1..9: cases
+ * 1..4 are the mixed 4-note layout and the three shaped layouts, cases
+ * 5..6 the 6-note tier, cases 7..9 the 10/18/34-note tiers). Built with
  * -fsanitize=address,undefined -fsanitize-coverage=trace-pc; the driver
  * implements the trace-pc callback and a simple evolutionary loop
  * (corpus inputs that discover new edges are kept and re-mutated).
  *
- * Input format: byte 0 selects the harness case (mod 4, +1); the remaining
- * bytes are the proof. Mutations therefore also exercise cross-shape replay.
+ * Input format: byte 0 selects the harness case (mod 9, +1); the remaining
+ * bytes are the proof. Mutations therefore also exercise cross-shape and
+ * cross-tier replay.
  *
  * A mutated input that verifies but is not byte-identical to a seed proof
  * is a forgery: the driver saves it as forgery.bin and exits with code 4.
@@ -199,7 +201,7 @@ static void on_alarm(int sig)
 
 static int run_one(const uint8_t *buf, size_t len)
 {
-  int caseno = (buf[0] % 4) + 1;
+  int caseno = (buf[0] % 9) + 1;
   xds_cpq_statement st;
   xds_cpq_witness w;
   build_case(caseno, &st, &w);

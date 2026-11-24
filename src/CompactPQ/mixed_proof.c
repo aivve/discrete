@@ -5,6 +5,9 @@
 #include "shape2_param.h"
 #include "shape3_param.h"
 #include "tier6_param.h"
+#include "tier10_param.h"
+#include "tier18_param.h"
+#include "tier34_param.h"
 #include "profile3_matrix.h"
 #if !defined(_WIN32) || defined(__CYGWIN__)
 #include <pthread.h>
@@ -50,9 +53,10 @@ static int active(const xds_cpq_statement *s,unsigned n) {
  * not the active count. Tier relations widen the balance-row carry to
  * K = 6 (alphabet [-64,63], 7 carry polys + 7 shifted, nbin = notes+14);
  * the native sets keep K = 2 ([-4,3], nbin = notes+6) and their exact
- * baseline layout, so native proofs are unchanged. Tiers without a
- * shipped header yet leave params NULL and the entry points return
- * XDS_CPQ_UNSUPPORTED.
+ * baseline layout, so native proofs are unchanged. All four tier
+ * headers (6/10/18/34) have landed; an active count above the largest
+ * tier would leave params NULL and the entry points return
+ * XDS_CPQ_UNSUPPORTED (unreachable while the API caps notes at 34).
  */
 typedef struct {
   unsigned notes,rnotes,nbin,rows,cols,carry_k,wslots;
@@ -79,7 +83,9 @@ static proof_layout layout_for(const xds_cpq_statement *s) {
   } else {
     l.carry_k=6; l.wslots=XDS_CPQ_MAX_NOTES;
     if(l.notes<=6) { l.rnotes=6; l.params=tier6_param; }
-    /* tiers 10/18/34 slot in here as their headers land */
+    else if(l.notes<=10) { l.rnotes=10; l.params=tier10_param; }
+    else if(l.notes<=18) { l.rnotes=18; l.params=tier18_param; }
+    else { l.rnotes=34; l.params=tier34_param; }
     if(l.rnotes) l.nbin=l.rnotes+14;
   }
   l.rows=3*l.rnotes+2; l.cols=l.nbin+12*l.rnotes;
