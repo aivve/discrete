@@ -19,8 +19,42 @@ g++ -O2 -c "$ROOT/tests/CompactPQ/standalone/hash_shim.cpp" -o "$B/hash_shim.o"
 gcc -O2 -I"$ROOT/src/CompactPQ" -c "$ROOT/tests/CompactPQ/standalone/cpq_harness.c" -o "$B/harness.o"
 g++ "$B"/*.o -L"$DEPS/lib" -Wl,-rpath,"$DEPS/lib" -lgmp -lmpfr -lcrypto -lm -lpthread -o "$B/cpq_harness"
 echo "built: $B/cpq_harness"
-"$B/cpq_harness" prove 1 "$B/p1.bin" && "$B/cpq_harness" verify 1 "$B/p1.bin" plain
-"$B/cpq_harness" prove 2 "$B/p2.bin" && "$B/cpq_harness" verify 2 "$B/p2.bin" plain
-"$B/cpq_harness" prove 3 "$B/p3.bin" && "$B/cpq_harness" verify 3 "$B/p3.bin" plain
-"$B/cpq_harness" verify 1 "$B/p1.bin" tamper && exit 1 || echo "tamper rejected (expected)"
-"$B/cpq_harness" verify 1 "$B/p1.bin" fee && exit 1 || echo "fee-change rejected (expected)"
+# prove_size <case> <file> <expected-size|0> : prove, verify plain, and (for
+# the native cases) assert the Stage-1 proof size is unchanged.
+prove_size(){
+  out=$("$B/cpq_harness" prove "$1" "$2") || { echo "FAIL: prove case $1: $out"; exit 1; }
+  echo "case $1: $out"
+  if [ "$3" != 0 ]; then
+    sz=$(printf '%s' "$out" | sed -n 's/.*size=//p')
+    [ "$sz" = "$3" ] || { echo "FAIL: case $1 proof size $sz != Stage-1 $3"; exit 1; }
+  fi
+  "$B/cpq_harness" verify "$1" "$2" plain
+}
+# reject <case> <file> <mode> : the verify must print VERIFY_REJECT.
+reject(){
+  out=$("$B/cpq_harness" verify "$1" "$2" "$3") && { echo "FAIL: case $1 mode $3 ACCEPTED"; exit 1; }
+  case "$out" in
+    *VERIFY_REJECT*) echo "case $1 mode $3: rejected (expected)";;
+    *) echo "FAIL: case $1 mode $3: unexpected output: $out"; exit 1;;
+  esac
+}
+# Native regression: Stage-1 sizes must stay byte-identical.
+prove_size 1 "$B/p1.bin" 30835
+prove_size 2 "$B/p2.bin" 23483
+prove_size 3 "$B/p3.bin" 25647
+prove_size 4 "$B/p4.bin" 28617
+# Tier case: 6 notes (2-in/4-out) on the tier6 parameter set.
+prove_size 5 "$B/p5.bin" 0
+start=$(date +%s%N); "$B/cpq_harness" verify 5 "$B/p5.bin" plain >/dev/null; end=$(date +%s%N)
+echo "case 5 verify time: $(( (end-start)/1000000 )) ms"
+# Padded tier case: 5 active notes ride the 6-note tier (one dummy note).
+prove_size 6 "$B/p6.bin" 0
+reject 1 "$B/p1.bin" tamper
+reject 1 "$B/p1.bin" fee
+# F-5 negatives for the tier case: every mode must reject.
+for mode in tamper fee trunc swap dup wamt; do reject 5 "$B/p5.bin" "$mode"; done
+# Cross-tier replay in both directions must reject.
+reject 5 "$B/p5.bin" cross1
+reject 1 "$B/p1.bin" cross5
+reject 6 "$B/p6.bin" cross5
+reject 5 "$B/p5.bin" cross6

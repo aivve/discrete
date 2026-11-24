@@ -4,6 +4,7 @@
 #include "shape1_param.h"
 #include "shape2_param.h"
 #include "shape3_param.h"
+#include "tier6_param.h"
 #include "profile3_matrix.h"
 #if !defined(_WIN32) || defined(__CYGWIN__)
 #include <pthread.h>
@@ -32,29 +33,56 @@ static int initialize_once(void) { return pthread_once(&initialized,initialize)=
 static void pc(poly_ptr p,unsigned i,int64_t x) { int_set_i64(poly_get_coeff(p,i),x); }
 static void mc(polymat_t a,unsigned r,unsigned c,int64_t x) { pc(polymat_get_elem(a,r,c),0,x); }
 static int active(const xds_cpq_statement *s,unsigned n) {
-  return n<2 ? n<s->input_count : n-2<s->output_count;
+  return n<XDS_CPQ_MAX_INPUTS ? n<s->input_count
+                              : n-XDS_CPQ_MAX_INPUTS<s->output_count;
 }
 /* A public shape selects both the relation and its pinned parameter set.
  * Inactive slots remain in the API/domain but occupy no secret coordinates.
  * Four active notes retain the exact baseline layout and parameter header.
+ *
+ * Multi-output tiers (design spike, docs/COMPACT-PQ-HARDENING.md): above
+ * the native sets, parameter sets exist per tier capacity (6/10/18/34
+ * notes). A statement whose active count falls below its tier capacity is
+ * padded inside the relation: the missing notes enter with the zero
+ * commitment / zero amount / zero mask the API already mandates for
+ * inactive slots (commit(0, zero mask) is the zero commitment), so rnotes
+ * -- the note count the relation is built for -- is the tier capacity,
+ * not the active count. Tier relations widen the balance-row carry to
+ * K = 6 (alphabet [-64,63], 7 carry polys + 7 shifted, nbin = notes+14);
+ * the native sets keep K = 2 ([-4,3], nbin = notes+6) and their exact
+ * baseline layout, so native proofs are unchanged. Tiers without a
+ * shipped header yet leave params NULL and the entry points return
+ * XDS_CPQ_UNSUPPORTED.
  */
 typedef struct {
-  unsigned notes,nbin,rows,cols,index[4];
+  unsigned notes,rnotes,nbin,rows,cols,carry_k,wslots;
+  unsigned index[XDS_CPQ_MAX_NOTES];
   lin_params_srcptr params;
 } proof_layout;
 static proof_layout layout_for(const xds_cpq_statement *s) {
   proof_layout l={0};
-  for(unsigned n=0;n<4;n++) {
-    l.index[n]=4; /* sentinel: inactive positions must never be indexed */
-    if(active(s,n)) l.index[n]=l.notes++;
+  unsigned j=0;
+  for(unsigned n=0;n<XDS_CPQ_MAX_NOTES;n++) {
+    l.index[n]=~0u; /* sentinel: inactive positions must never be indexed */
+    if(active(s,n)) l.index[n]=j++;
   }
-  l.nbin=l.notes+6;l.rows=3*l.notes+2;l.cols=13*l.notes+6;
-  switch(l.notes) {
-    case 1:l.params=shape1_param;break;
-    case 2:l.params=shape2_param;break;
-    case 3:l.params=shape3_param;break;
-    default:l.params=mixed_param;break;
+  l.notes=j;
+  if(l.notes<=4) {
+    l.rnotes=l.notes; l.carry_k=2; l.wslots=4;
+    l.nbin=l.notes+6;
+    switch(l.notes) {
+      case 1:l.params=shape1_param;break;
+      case 2:l.params=shape2_param;break;
+      case 3:l.params=shape3_param;break;
+      default:l.params=mixed_param;break;
+    }
+  } else {
+    l.carry_k=6; l.wslots=XDS_CPQ_MAX_NOTES;
+    if(l.notes<=6) { l.rnotes=6; l.params=tier6_param; }
+    /* tiers 10/18/34 slot in here as their headers land */
+    if(l.rnotes) l.nbin=l.rnotes+14;
   }
+  l.rows=3*l.rnotes+2; l.cols=l.nbin+12*l.rnotes;
   return l;
 }
 /* F-7: canonical parameter-set digest. Every defining constant of the
@@ -150,9 +178,10 @@ static int commitment_valid(const uint8_t c[336]) {
   return 1;
 }
 static int valid_statement(const xds_cpq_statement *s) {
-  if(!s || s->input_count>2 || s->output_count>2 || !(s->input_count+s->output_count)) return 0;
-  for(unsigned n=0;n<4;n++) {
-    if(!active(s,n) && !zero_bytes(s->commitments[n],336)) return 0;
+  if(!s || s->input_count>XDS_CPQ_MAX_INPUTS || s->output_count>XDS_CPQ_MAX_OUTPUTS
+     || !(s->input_count+s->output_count)) return 0;
+  for(unsigned n=0;n<XDS_CPQ_MAX_NOTES;n++) {
+    if(!active(s,n) && !zero_bytes(s->commitments[n],XDS_CPQ_COMMIT_BYTES)) return 0;
     if(!commitment_valid(s->commitments[n])) return 0;
   }
   return 1;
@@ -184,7 +213,26 @@ xds_cpq_result xds_cpq_commit(uint64_t amount,const int16_t *mask,size_t count,u
   memcpy(out,result,sizeof(result)); bytes_clear((uint8_t *)sums,sizeof(sums));
   return XDS_CPQ_OK;
 }
-static void domain(const xds_cpq_statement *s,lin_params_srcptr params,uint8_t out[32]) {
+static void domain(const xds_cpq_statement *s,const proof_layout *l,uint8_t out[32]) {
+  /* F-7: bind the exact parameter set into the transcript seed. */
+  uint8_t pd[32]; params_digest(l->params,pd);
+  if(l->rnotes>4) {
+    /* Tier domain: a tag disjoint from both native tags, the full API
+       commitment array (inactive slots are the mandated zeros, so this
+       also binds the padding) and the tier parameter-set digest. */
+    static const uint8_t tag[]="XDS-COMPACT-PQ-MIXED-B49-3x13-TIER-v1";
+    uint8_t buf[sizeof(tag)+32+2+24+sizeof(s->commitments)+32]; size_t pos=0;
+    memcpy(buf,tag,sizeof(tag));pos+=sizeof(tag);
+    memcpy(buf+pos,s->prefix_hash,32);pos+=32;
+    buf[pos++]=s->input_count;buf[pos++]=s->output_count;
+    uint64_t values[3]={s->public_in,s->public_out,s->fee};
+    for(unsigned j=0;j<3;j++) for(unsigned k=0;k<8;k++) buf[pos++]=(uint8_t)(values[j]>>(8*k));
+    memcpy(buf+pos,s->commitments,sizeof(s->commitments));pos+=sizeof(s->commitments);
+    memcpy(buf+pos,pd,32);pos+=32;
+    xds_cpq_hash(buf,pos,out);
+    bytes_clear(pd,sizeof(pd));
+    return;
+  }
   static const uint8_t tag[]="XDS-COMPACT-PQ-MIXED-B49-3x13-4NOTE-v2";
   uint8_t buf[sizeof(tag)+32+2+24+1344+32]; size_t pos=0;
   memcpy(buf,tag,sizeof(tag));pos+=sizeof(tag);
@@ -193,8 +241,6 @@ static void domain(const xds_cpq_statement *s,lin_params_srcptr params,uint8_t o
   uint64_t values[3]={s->public_in,s->public_out,s->fee};
   for(unsigned j=0;j<3;j++) for(unsigned k=0;k<8;k++) buf[pos++]=(uint8_t)(values[j]>>(8*k));
   memcpy(buf+pos,s->commitments,1344);pos+=1344;
-  /* F-7: bind the exact parameter set into the transcript seed. */
-  uint8_t pd[32]; params_digest(params,pd);
   memcpy(buf+pos,pd,32);pos+=32; bytes_clear(pd,sizeof(pd));
   if(s->input_count+s->output_count==4) {
     xds_cpq_hash(buf,pos,out);
@@ -211,8 +257,8 @@ static void domain(const xds_cpq_statement *s,lin_params_srcptr params,uint8_t o
 static void statement(polymat_t a,polyvec_t t,polyring_t ring,
                       const xds_cpq_statement *s,const proof_layout *l) {
   polymat_t ck;polymat_alloc(ck,ring,3,13);xds_set_matrix(ck);
-  const unsigned balance=3*l->notes,terminal=balance+1;
-  for(unsigned n=0;n<4;n++) if(active(s,n)) {
+  const unsigned balance=3*l->rnotes,terminal=balance+1;
+  for(unsigned n=0;n<XDS_CPQ_MAX_NOTES;n++) if(active(s,n)) {
     const unsigned j=l->index[n];unsigned bit=0;
     for(unsigned r=0;r<3;r++) {
       poly_set(polymat_get_elem(a,j*3+r,j),polymat_get_elem(ck,r,0));
@@ -224,24 +270,32 @@ static void statement(polymat_t a,polyvec_t t,polyring_t ring,
         pc(polyvec_get_elem(t,j*3+r),i,-(int64_t)x);
       }
     }
-    mc(a,balance,j,n<2?1:-1);
+    mc(a,balance,j,n<XDS_CPQ_MAX_INPUTS?1:-1);
   }
   polymat_free(ck);
-  /* Keep the same [-4,3] carry alphabet for EVERY shape; no narrowed carry
-     assumption is made for mixed public funding or withdrawals. */
-  const int weights[3]={1,2,-4};
-  for(unsigned k=0;k<3;k++) {
-    mc(a,balance,l->notes+k,-2*weights[k]);
-    pc(polymat_get_elem(a,balance,l->notes+k),1,weights[k]);
-    pc(polymat_get_elem(a,terminal,l->notes+k),1,1<<k);
-    mc(a,terminal,l->notes+3+k,-(1<<k));
+  /* Carry alphabet [-2^K, 2^K-1] encoded as sum_{k<K} 2^k*b_k - 2^K*b_K
+     over K+1 binary polys plus their X-shifted copies (the (X-2)c term);
+     the terminal row pins the final carry to zero with the unsigned
+     weights 2^k. Native shapes keep K = 2 ([-4,3]) for EVERY native
+     shape -- no narrowed carry assumption is made for mixed public
+     funding or withdrawals. Tiers use K = 6 ([-64,63]): with at most 2
+     inputs and 32 outputs the per-bit fresh sum ranges over [-34,3], and
+     K = 6 is the smallest member of this encoding family whose alphabet
+     closes the carry recursion over that range (design spike). */
+  const unsigned K=l->carry_k;
+  for(unsigned k=0;k<=K;k++) {
+    const int weight = k<K ? (int)(1u<<k) : -(int)(1u<<K);
+    mc(a,balance,l->rnotes+k,-2*weight);
+    pc(polymat_get_elem(a,balance,l->rnotes+k),1,weight);
+    pc(polymat_get_elem(a,terminal,l->rnotes+k),1,1<<k);
+    mc(a,terminal,l->rnotes+K+1+k,-(1<<k));
   }
   for(unsigned i=0;i<64;i++) pc(polyvec_get_elem(t,balance),i,
     (int)((s->public_in>>i)&1)-(int)((s->public_out>>i)&1)-(int)((s->fee>>i)&1));
 }
 static int witness_bits(polyvec_t w,const xds_cpq_statement *s,
                         const xds_cpq_witness *v,const proof_layout *l) {
-  for(unsigned n=0;n<4;n++) {
+  for(unsigned n=0;n<XDS_CPQ_MAX_NOTES;n++) {
     if(!active(s,n)) {
       if(v->amounts[n] || !zero_bytes(v->masks[n],sizeof(v->masks[n]))) return 0;
       continue;
@@ -252,24 +306,30 @@ static int witness_bits(polyvec_t w,const xds_cpq_statement *s,
     for(unsigned k=0;k<12;k++)for(unsigned i=0;i<64;i++)
       pc(polyvec_get_elem(w,l->nbin+j*12+k),i,v->masks[n][k*64+i]);
   }
+  /* Tier padding notes have no API slot: their amount/mask coordinates
+     stay zero in w, which is exactly the dummy-note witness. */
+  const unsigned K=l->carry_k;
+  const int carry_lo=-(1<<(int)K),carry_hi=(1<<(int)K)-1;
   int carry=0;
   for(unsigned i=0;i<64;i++) {
     int n=carry+(int)((s->public_in>>i)&1)-(int)((s->public_out>>i)&1)-(int)((s->fee>>i)&1);
-    for(unsigned j=0;j<4;j++)if(active(s,j))n+=(j<2?1:-1)*(int)((v->amounts[j]>>i)&1);
+    for(unsigned j=0;j<XDS_CPQ_MAX_NOTES;j++)if(active(s,j))
+      n+=(j<XDS_CPQ_MAX_INPUTS?1:-1)*(int)((v->amounts[j]>>i)&1);
     if(n%2)return 0;
-    carry=n/2;if(carry < -4 || carry > 3)return 0;
-    unsigned vbit=carry<0,positive=(unsigned)(carry+4*(int)vbit);
-    unsigned bits[3]={positive&1U,(positive>>1)&1U,vbit};
-    for(unsigned k=0;k<3;k++) {
-      pc(polyvec_get_elem(w,l->notes+k),i,bits[k]);
-      if(i<63)pc(polyvec_get_elem(w,l->notes+3+k),i+1,bits[k]);
+    carry=n/2;if(carry < carry_lo || carry > carry_hi)return 0;
+    unsigned vbit=carry<0,positive=(unsigned)(carry-carry_lo*(int)vbit);
+    for(unsigned k=0;k<=K;k++) {
+      const unsigned bit = k<K ? (positive>>k)&1U : vbit;
+      pc(polyvec_get_elem(w,l->rnotes+k),i,bit);
+      if(i<63)pc(polyvec_get_elem(w,l->rnotes+K+1+k),i+1,bit);
     }
   }
   return carry==0;
 }
-/* Per-call state; initialization is serialized, proof state is never shared. */
+/* Per-call state; initialization is serialized, proof state is never shared.
+ * The caller computes the layout first and rejects NULL params (a tier
+ * whose header has not landed) before this macro runs. */
 #define ALLOC_STATEMENT() \
-  const proof_layout l=layout_for(s); \
   INT_T(p,1);INT_T(z,1);INT_T(inv2,1); \
   int_set_i64(p,Q);int_set_zero(z);int_set_i64(inv2,6145); \
   polyring_t ring={{p,64,14,6,moduli_d64,1,z,NULL,inv2}}; \
@@ -281,7 +341,9 @@ xds_cpq_result xds_cpq_verify(const xds_cpq_statement *s,const uint8_t *proof,si
   if(!valid_statement(s)) return XDS_CPQ_STATEMENT;
   if(!mpfr_buildopt_tls_p()) return XDS_CPQ_UNSUPPORTED;
   if(!initialize_once()) return XDS_CPQ_UNSUPPORTED;
-  ALLOC_STATEMENT();uint8_t pp[32];domain(s,l.params,pp);
+  const proof_layout l=layout_for(s);
+  if(!l.params) return XDS_CPQ_UNSUPPORTED;
+  ALLOC_STATEMENT();uint8_t pp[32];domain(s,&l,pp);
   polymat_redc(a,a);polyvec_redc(t,t);
   lin_verifier_state_t v;lin_verifier_init(v,pp,l.params);lin_verifier_set_statement(v,a,t);
   size_t consumed=0;int accepted=lin_verifier_verify_bounded(v,proof,size,&consumed);
@@ -295,6 +357,8 @@ xds_cpq_result xds_cpq_prove(const xds_cpq_statement *s,const xds_cpq_witness *v
   if(!valid_statement(s)) return XDS_CPQ_STATEMENT;
   if(!mpfr_buildopt_tls_p()) return XDS_CPQ_UNSUPPORTED;
   if(!initialize_once()) return XDS_CPQ_UNSUPPORTED;
+  const proof_layout l=layout_for(s);
+  if(!l.params) return XDS_CPQ_UNSUPPORTED;
   ALLOC_STATEMENT();polyvec_t w,aw,zero;
   polyvec_alloc(w,ring,l.cols);polyvec_set_zero(w);polyvec_alloc(aw,ring,l.rows);
   polyvec_alloc(zero,ring,l.rows);polyvec_set_zero(zero);
@@ -302,7 +366,7 @@ xds_cpq_result xds_cpq_prove(const xds_cpq_statement *s,const xds_cpq_witness *v
   if(witness_bits(w,s,v,&l)) {
     polyvec_mul(aw,a,w);polyvec_add(aw,aw,t,0);polyvec_redp(aw,aw);
     if(polyvec_eq(aw,zero)) {
-      uint8_t pp[32];domain(s,l.params,pp);polymat_redc(a,a);polyvec_redc(t,t);
+      uint8_t pp[32];domain(s,&l,pp);polymat_redc(a,a);polyvec_redc(t,t);
       /* F-8: hedged prover coins, ML-DSA style. The caller's coins are
        * never used raw: effective coins = H(tag || coins || H(witness) ||
        * pp), where pp already binds the statement and the parameter-set
@@ -311,8 +375,11 @@ xds_cpq_result xds_cpq_prove(const xds_cpq_statement *s,const xds_cpq_witness *v
        * verifier and the proof format are unchanged. */
       uint8_t wdigest[32],hedged[32];
       {
-        uint8_t wbuf[4*8+4*768*2]; size_t wp=0;
-        for(unsigned n=0;n<4;n++) {
+        /* Native layouts serialize exactly the baseline 4 slots, keeping
+         * native hedged coins (and proofs) byte-identical; tier layouts
+         * serialize the full API slot array (wslots). */
+        uint8_t wbuf[XDS_CPQ_MAX_NOTES*8+XDS_CPQ_MAX_NOTES*768*2]; size_t wp=0;
+        for(unsigned n=0;n<l.wslots;n++) {
           uint64_t amt=v->amounts[n];
           for(unsigned k=0;k<8;k++) wbuf[wp++]=(uint8_t)(amt>>(8*k));
           for(unsigned j=0;j<768;j++) {
