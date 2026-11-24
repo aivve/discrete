@@ -38,9 +38,11 @@ reject(){
     *) echo "FAIL: case $1 mode $3: unexpected output: $out"; exit 1;;
   esac
 }
-# Native regression: Stage-1 sizes must stay byte-identical.
+# Native regression: Stage-1 sizes must stay byte-identical, except
+# case 2 (shape1): the pinv fix (docs/COMPACT-PQ-HARDENING.md, "Shape1
+# production-mask fix") shrinks its z4 response, 23483 -> 23344.
 prove_size 1 "$B/p1.bin" 30835
-prove_size 2 "$B/p2.bin" 23483
+prove_size 2 "$B/p2.bin" 23344
 prove_size 3 "$B/p3.bin" 25647
 prove_size 4 "$B/p4.bin" 28617
 # Tier case: 6 notes (2-in/4-out) on the tier6 parameter set.
@@ -74,3 +76,27 @@ reject 8 "$B/p8.bin" cross7
 reject 7 "$B/p7.bin" cross8
 reject 9 "$B/p9.bin" cross8
 reject 8 "$B/p8.bin" cross9
+# Production-distribution mask cases (10-15): the regression class that
+# hid behind ternary masks. Both 1-note shapes (10 = 0-in/1-out,
+# 11 = 1-in/0-out) get 24 fresh-mask runs; every other native set and
+# tier6 get 6. All must ACCEPT; the negatives must still REJECT.
+prod_accept(){
+  CPQ_RUN=$3 "$B/cpq_harness" prove "$1" "$2" >/dev/null || { echo "FAIL: prod prove case $1 run $3"; exit 1; }
+  out=$(CPQ_RUN=$3 "$B/cpq_harness" verify "$1" "$2" plain) || { echo "FAIL: prod verify case $1 run $3: $out"; exit 1; }
+  case "$out" in *VERIFY_ACCEPT*) :;; *) echo "FAIL: prod verify case $1 run $3: $out"; exit 1;; esac
+}
+for run in $(seq 0 23); do
+  prod_accept 10 "$B/prod10.bin" $run
+  prod_accept 11 "$B/prod11.bin" $run
+done
+echo "production cases 10/11: 24 fresh-mask runs each, all ACCEPT"
+for run in 0 1 2 3 4 5; do
+  for c in 12 13 14 15; do prod_accept $c "$B/prod$c.bin" $run; done
+done
+echo "production cases 12-15: 6 fresh-mask runs each, all ACCEPT"
+CPQ_RUN=0 "$B/cpq_harness" prove 10 "$B/prod10.bin" >/dev/null
+CPQ_RUN=0 "$B/cpq_harness" prove 11 "$B/prod11.bin" >/dev/null
+for mode in tamper fee trunc swap dup wamt; do
+  CPQ_RUN=0 reject 10 "$B/prod10.bin" "$mode"
+  CPQ_RUN=0 reject 11 "$B/prod11.bin" "$mode"
+done

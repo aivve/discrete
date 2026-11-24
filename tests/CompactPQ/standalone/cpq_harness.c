@@ -2,6 +2,9 @@
  * Exercises xds_cpq_commit/prove/verify without the full Core build.
  * Usage: cpq_harness prove <case> <proof-out> | verify <case> <proof-in> [tamper]
  * Cases are deterministic so prover and verifier runs agree on the statement.
+ * Cases 1-9 use ternary masks; cases 10-15 are production-distribution
+ * twins (uniform [-2,2], delivery.cpp's sampler). CPQ_RUN=<n> offsets
+ * the mask seeds for repeated fresh-mask runs of the same case.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,25 +19,73 @@ static void gen_mask(int16_t *mask, uint64_t seed){
   for(int i=0;i<XDS_CPQ_MASK_COEFFS;i++){ uint64_t r=sm_next()%4; mask[i]=(r==0)?-1:(r==1)?1:0; }
 }
 
+/* Production-distribution mask generator: the same sampler structure as
+ * delivery.cpp's sample() -- per coefficient, 3-bit groups read LSB-first
+ * from a byte stream, values v<5 accepted as v-2 (uniform in [-2,2]),
+ * v>=5 redrawn; the whole 768-coefficient mask is resampled while its
+ * squared norm exceeds 2401 (49^2). The stream is splitmix64 instead of
+ * SHAKE256 so prover and verifier runs agree deterministically; the
+ * distribution is identical. Added after the shape1 production-mask
+ * regression (docs/COMPACT-PQ-HARDENING.md): the ternary gen_mask above
+ * (norm^2 ~ 513) hid a bound violation that dense production masks
+ * (norm^2 ~ 1430-1620) exposed. */
+static uint64_t prod_word; static int prod_bits_left;
+static unsigned prod_bit(void){
+  if(prod_bits_left==0){ prod_word=sm_next(); prod_bits_left=64; }
+  unsigned b=(unsigned)(prod_word&1ULL); prod_word>>=1; prod_bits_left--;
+  return b;
+}
+static void gen_mask_prod(int16_t *mask, uint64_t seed){
+  for(uint64_t counter=0;counter<1024;counter++){
+    sm_state=seed+counter*0xD1B54A32D192ED03ULL; prod_bits_left=0;
+    unsigned norm=0; int ok=1;
+    for(int i=0;i<XDS_CPQ_MASK_COEFFS;i++){
+      int c=0, accepted=0;
+      for(int attempt=0;attempt<256;attempt++){
+        unsigned v=0; for(int j=0;j<3;j++) v|=prod_bit()<<j;
+        if(v<5){ c=(int)v-2; accepted=1; break; }
+      }
+      if(!accepted){ ok=0; break; }
+      mask[i]=(int16_t)c; norm+=(unsigned)(c*c);
+    }
+    if(ok && norm<=2401) return;
+  }
+  fprintf(stderr,"prod mask sampler exhausted\n"); exit(2);
+}
+
 static void build_case(int caseno, xds_cpq_statement *st, xds_cpq_witness *w){
   memset(st,0,sizeof(*st)); memset(w,0,sizeof(*w));
   static const uint8_t ph[32]={0x42,0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88,0x99,0xaa,0xbb,0xcc,0xdd,0xee,0xff,
                                0x01,0x23,0x45,0x67,0x89,0xab,0xcd,0xef,0x10,0x32,0x54,0x76,0x98,0xba,0xdc,0xfe};
   memcpy(st->prefix_hash,ph,32);
+  /* Production-mask cases 10-15 share statements with their ternary twins
+     (10 is new: shape1 0-in/1-out, the mixed_test first case) but draw
+     masks from the production distribution (gen_mask_prod). CPQ_RUN
+     offsets every mask seed so a suite can repeat a case with fresh
+     masks; prover and verifier read the same environment, so pairs
+     agree. Default 0 reproduces the historical seeds exactly. */
+  const char *run_env=getenv("CPQ_RUN");
+  uint64_t run_off=(run_env?strtoull(run_env,NULL,10):0)*0x1000003ULL;
+  int prod = caseno>=10;
+  int base = prod ? (caseno==10 ? 10 : caseno==11 ? 2 : caseno==12 ? 3 :
+                     caseno==13 ? 4 : caseno==14 ? 1 : caseno==15 ? 5 : -1)
+                  : caseno;
   uint64_t amts[XDS_CPQ_MAX_NOTES]={0};
-  if(caseno==1){ st->input_count=2; st->output_count=2; st->fee=100;
+  if(base==10){ st->input_count=0; st->output_count=1; st->public_in=5100; st->fee=100;
+    amts[2]=5000; }
+  else if(base==1){ st->input_count=2; st->output_count=2; st->fee=100;
     amts[0]=5000; amts[1]=3000; amts[2]=7000; amts[3]=900; }
-  else if(caseno==2){ st->input_count=1; st->output_count=0; st->public_out=1900; st->fee=100;
+  else if(base==2){ st->input_count=1; st->output_count=0; st->public_out=1900; st->fee=100;
     amts[0]=2000; }
-  else if(caseno==3){ st->input_count=0; st->output_count=2; st->public_in=10000; st->fee=100;
+  else if(base==3){ st->input_count=0; st->output_count=2; st->public_in=10000; st->fee=100;
     amts[2]=6000; amts[3]=3900; }
-  else if(caseno==4){ st->input_count=2; st->output_count=1; st->public_out=900; st->fee=100;
+  else if(base==4){ st->input_count=2; st->output_count=1; st->public_out=900; st->fee=100;
     amts[0]=5000; amts[1]=3000; amts[2]=7000; }
-  else if(caseno==5){ st->input_count=2; st->output_count=4; st->fee=100;
+  else if(base==5){ st->input_count=2; st->output_count=4; st->fee=100;
     amts[0]=5000; amts[1]=3000; amts[2]=4000; amts[3]=2000; amts[4]=1500; amts[5]=400; }
-  else if(caseno==6){ st->input_count=2; st->output_count=3; st->fee=100;
+  else if(base==6){ st->input_count=2; st->output_count=3; st->fee=100;
     amts[0]=5000; amts[1]=3000; amts[2]=4000; amts[3]=2500; amts[4]=1400; }
-  else if(caseno>=7 && caseno<=9){
+  else if(base>=7 && base<=9){
     /* Tier cases: 7 = tier10 (2-in/8-out), 8 = tier18 (2-in/16-out),
        9 = tier34 (2-in/32-out, the full multi-output target). Output
        amounts follow a ramp; the last output absorbs the remainder so
@@ -42,7 +93,7 @@ static void build_case(int caseno, xds_cpq_statement *st, xds_cpq_witness *w){
     static const struct { int outs; uint64_t in0, in1, step; } tc[3] = {
       {8, 50000, 30000, 2000}, {16, 400000, 300000, 5000},
       {32, 4000000, 3000000, 10000} };
-    const int ti=caseno-7;
+    const int ti=base-7;
     st->input_count=2; st->output_count=tc[ti].outs; st->fee=100;
     amts[0]=tc[ti].in0; amts[1]=tc[ti].in1;
     uint64_t sum=0;
@@ -55,7 +106,8 @@ static void build_case(int caseno, xds_cpq_statement *st, xds_cpq_witness *w){
                                         : (n-XDS_CPQ_MAX_INPUTS < st->output_count);
     if(!active) continue;
     w->amounts[n]=amts[n];
-    gen_mask(w->masks[n], 0xC0FFEE + n*7919);
+    if(prod) gen_mask_prod(w->masks[n], 0xC0FFEE + n*7919 + run_off);
+    else gen_mask(w->masks[n], 0xC0FFEE + n*7919 + run_off);
     if(xds_cpq_commit(amts[n], w->masks[n], XDS_CPQ_MASK_COEFFS, st->commitments[n], XDS_CPQ_COMMIT_BYTES)!=XDS_CPQ_OK){
       fprintf(stderr,"commit failed slot %d\n", n); exit(2);
     }
@@ -105,7 +157,7 @@ int main(int argc,char**argv){
     if(!strncmp(mode,"cross",5)){ /* verify this proof under another case's
                                      statement (cross-shape replay) */
       int other=atoi(mode+5);
-      if(other<1 || other>9){ printf("BADMODE\n"); return 2; }
+      if(other<1 || other>15){ printf("BADMODE\n"); return 2; }
       build_case(other,&st,&w);
     }
     xds_cpq_result r=xds_cpq_verify(&st,proof,psz);

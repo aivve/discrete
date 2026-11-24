@@ -6,8 +6,7 @@ static const unsigned int shape1_param_Es_nrows[1] = {12};
 
 static const limb_t shape1_param_p_limbs[] = {12289UL};
 static const int_t shape1_param_p = {{(limb_t *)shape1_param_p_limbs, 1, 0}};
-static const limb_t shape1_param_pinv_limbs[] = {601962261531UL};
-static const int_t shape1_param_pinv = {{(limb_t *)shape1_param_pinv_limbs, 1, 0}};
+static const limb_t shape1_param_pinv_limbs[] = {113807371685UL};
+static const int_t shape1_param_pinv = {{(limb_t *)shape1_param_pinv_limbs, 1, 1}};
 static const unsigned int shape1_param_s1_indices[19] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18};
 static const lin_params_t shape1_param = {{ _shape1_param, 64, shape1_param_p, shape1_param_pinv, 1, shape1_param_s1_indices, 19, NULL, 0,  shape1_param_Ps, 7, shape1_param_Es, shape1_param_Es_nrows, NULL, NULL }};
-
