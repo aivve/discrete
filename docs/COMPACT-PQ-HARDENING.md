@@ -376,6 +376,95 @@ no-wrap re-proof, published-estimator runs for the new sets (they
 join the Stage 3 queue), F-5 negative tests and decoder fuzzing per
 new shape, and the external-review scope grows by the four sets.
 
+### Multi-output implementation slice 1 (2026-11-24): the 6-note tier proves and verifies
+
+**Status: package + standalone harness only.** Core integration
+(`src/CryptoNoteCore`, `src/Wallet`), `BUILD_COMPACT_PQ` defaults and
+activation are untouched, and Core's mirrored
+`PQ_COMPACT_MAX_PROOF_SIZE` still reads 32,768 — the package cap
+below takes effect in Core only when Stage 2 mirrors it.
+
+What landed:
+
+- **Tier-6 parameter set** (`src/CompactPQ/tier6_param.h`; generator
+  `tools/paramgen/gen_tier6.py`; tail `tools/paramgen/tails/tier6.tail`).
+  Assembled exactly like the shipped headers — the assembly route was
+  first validated by regenerating shape1 and shape3 byte-for-byte
+  from `lnp_tbox.generate()` plus their extracted tails. The set:
+  q = 8,796,093,022,501 (log2q = 43, the same prime as shape3/mixed),
+  m1 = 92, m2 = 81, kmsis = 26, kmlwe = 42, nbin = 20, alpha = 126;
+  internal-model δ MSIS 1.0029077 / δ MLWE 1.0028883 at KAPPA = 192
+  (published-estimator confirmation still owed; the set joins the
+  Stage 3 queue). Codegen proof estimate 38,330 B; measured 36,848 B
+  below — the usual ~4% codegen bias.
+- **The m1 correction (the one genuine blocker hit).** The spike
+  table's m1 = 84 continued the shipped sets' "13n+6" as a bare law.
+  The invariant the shipped sets actually satisfy is
+  m1 = nbin + 12·notes: the lin prover's s1 is the whole caller
+  witness and the tail's Ps/Es index into it (with m1 = 84 the prover
+  aborts inside `lin_prover_set_witness`, Es indices past the s1
+  length). At the tier's carry-corrected nbin = 20 that gives
+  m1 = 92. The correction was in the parameter pattern, not in the
+  carry generalization; kmsis did not need the extra step the spike
+  feared, and δ MSIS moved 1.0028982 → 1.0029077, still under the
+  1.002916 target.
+- **Generalized `mixed_proof.c/.h`.** API arrays are sized to the
+  full target layout (2 inputs / 32 outputs / 34 notes); active
+  counts with no shipped set return `XDS_CPQ_UNSUPPORTED` (checked:
+  a 7-note statement returns it from both entry points, cleanly).
+  `layout_for()` keeps the native sets for ≤ 4 notes on their exact
+  baseline path (K = 2 carry, baseline domains, 4-slot F-8 witness
+  digest) and selects the tier set for 5–6 active notes, padding the
+  relation to the tier capacity with dummy notes (zero commitment /
+  amount / mask — the values the API already mandates for inactive
+  slots). Tier relations use the spike's K = 6 carry: alphabet
+  [−64, 63], weights {1, 2, 4, 8, 16, 32, −64}, 7 carry polys + 7
+  shifted, nbin = notes + 14, witness columns 13·notes + 14. Tier
+  proofs live under a disjoint domain tag,
+  `XDS-COMPACT-PQ-MIXED-B49-3x13-TIER-v1`, binding the full API
+  commitment array and the tier parameter-set digest (the F-7
+  mechanism); the native tags are untouched, so no tier proof can be
+  reinterpreted as a native one or vice versa. Tiers 10/18/34 slot
+  into `layout_for()` by the same mechanism as their headers land.
+  `XDS_CPQ_MAX_PROOF` is raised 32,768 → **131,072** (package level
+  only). The params-digest serialization for the tier set measures
+  2,771 B of the 8,192 B buffer (native mixed set: 2,435 B) — the
+  growth the feasibility pass flagged is a non-issue at this tier.
+- **Harness** (`tests/CompactPQ/standalone/`): case 5 is the 6-note
+  tier (2-in/4-out), case 6 is 5 active notes padded into the tier;
+  `build.sh` asserts the Stage-1 native sizes and runs the tier
+  negatives as part of the suite.
+
+Measured (gcc 13.3, standalone harness, this VM):
+
+- case 5 (2-in/4-out): prove OK, **36,848 B**, verify ACCEPT.
+  Whole-process verify ≈ 260–325 ms vs ≈ 190–200 ms for the 4-note
+  case under identical conditions (both include lazer init; the
+  in-process baseline is the 50–117 ms of the earlier reviews).
+- case 6 (2-in/3-out, padded to tier 6): prove OK, **36,833 B**,
+  verify ACCEPT — padding costs essentially the full tier proof, as
+  the spike's tiering analysis predicted.
+- Tier negatives, all REJECT: tamper, fee, trunc, swap, dup,
+  wrong-amount; cross-tier replay case5↔case1 and case5↔case6 in
+  both directions.
+- Regression: the four native cases still prove at exactly
+  30,835 / 23,483 / 25,647 / 28,617 B and verify ACCEPT — native
+  layout, domains and hedged coins are byte-identical.
+
+Still owed for multi-output: tier 10/18/34 headers (same generator
+pattern, m1 = nbin + 12·notes at their carry-corrected nbin); the
+**headroom-lemma re-proof for the widened carry** — the K = 6
+encoding and terminal pinning are implemented and exercised, but the
+no-wrap argument at the new constants (balance-row carry
+coefficients to |−2·(−64)| = 128, per-bit integer sums to |n| ≤ 68
+at 34 notes, margin against q = 12,289 recomputed) is a proof
+obligation this slice explicitly does **not** discharge; published
+estimator runs for the tier set; a decoder-fuzzing campaign over the
+tier statement (the fuzz target compiles against the generalized
+code, but its seeds still cover the native statements); Core cap
+mirroring (`PQ_COMPACT_MAX_PROOF_SIZE` → 131,072, compact maxWire
+→ 196,608) and the wallet/decoder widening — all Stage 2.
+
 ## Tests run (standalone harness, `tests/CompactPQ/standalone/`)
 
 Raised-parameter build (gcc 13.3, GMP 6.3.0, MPFR 4.2.1, TARGET_AMD64):
@@ -425,12 +514,14 @@ before the Core test suite means anything again.
   (Decoder fuzzing and the `abort()` reachability audit are closed —
   see the Stage 1 gates section above.)
 - Multi-output hidden payments (32-output target, maintainer decision
-  2026-11-24): design spike done — see the multi-output section
-  above. Tiered parameter sets at 6/10/18/34 notes, carry
-  re-derivation at K = 6, caps `XDS_CPQ_MAX_PROOF` → 131,072 and
-  compact maxWire → 196,608. Implementation, the carry no-wrap
-  re-proof, per-set published estimation and per-shape tests are all
-  still owed; no code changed.
+  2026-11-24): design spike done, and implementation slice 1 landed
+  — the 6-note tier proves and verifies in the standalone harness
+  with the K = 6 carry and the package cap at 131,072; see the two
+  multi-output sections above. Still owed: tier 10/18/34 headers,
+  the carry no-wrap re-proof, per-set published estimation,
+  per-shape fuzzing, and the Core-side cap mirroring
+  (`PQ_COMPACT_MAX_PROOF_SIZE` → 131,072, compact maxWire → 196,608)
+  with the wallet/decoder widening (Stage 2).
 - Schwartz–Zippel combiner challenge reuse: the vendored
   `___schwartz_zippel_accumulate2` reuses one challenge vector across
   all λ/2 repetitions — the same behaviour as upstream LaZer. Not a
