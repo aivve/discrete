@@ -29,6 +29,12 @@
 # margin on the binding check under production masks) is recorded in
 # the hardening doc as a known defect to correct before activation.
 # Running this script with "shape2" applies that correction.
+#
+# Follow-up slice (2026-11-24, later the same day): the shape2
+# correction WAS shipped -- pinv 113807371685 -> 867154910658, header
+# diff tail-only, body byte-identical; build.sh case-3 pin moved to
+# 25659 and mixed_vectors.h regenerated (only the five 2-note
+# entries moved). See docs/COMPACT-PQ-HARDENING.md.
 import functools
 import os
 import re

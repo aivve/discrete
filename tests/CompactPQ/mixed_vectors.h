@@ -1,7 +1,9 @@
 #pragma once
 // Known-answer vectors for the HARDENED package, regenerated
-// 2026-11-24 after the shape1 pinv fix (see
+// 2026-11-24 after the shape1 and shape2 pinv fixes (see
 // docs/COMPACT-PQ-HARDENING.md, "Shape1 production-mask fix").
+// The shape2 correction moved only the five 2-note entries
+// (cases 2, 4, 6, 9, 10); all other entries are unchanged.
 // Deterministic: mixed_test drives every case from one fixed PRNG
 // stream with test-only coins, so these constants are stable
 // across runs and platforms for the same package code. Only the
@@ -10,15 +12,15 @@
 struct CompactProofVector { size_t size; const char* sha3; };
 static const CompactProofVector compactProofVectors[] = {
   {23347, "24e7d27eaa34783e294e259522b8e52f468a1efa15ba674255504c251e4ecd6a"},
-  {25676, "b8b8c41fa34c7b61f5bb2bc98558ab208efc8d314e1b5d6076ee8991c320e950"},
+  {25660, "4dabfeb8aae2604a26a8a36b833d91ed63d4e1d53da0d96f6454745b34d86053"},
   {23320, "7d782fefaeaa616cc05a92774a940220508f3ddf8d2360c562d7522604ba9044"},
-  {25659, "ca097e33f3f300a94ed8160f2bae6ff28adf2dd014995bf17fc1bb1aa871bed9"},
+  {25652, "65eea3ee4cd9b36f102eb39218df6ef8cbdbc5385a55f9caacc352ad5f2d0a17"},
   {28617, "30a5144b13232fc6e6a9b6f351862a807aa6cfcf7c8a16ae46f51ef4c7e23a94"},
-  {25655, "3134884e716145c52b21ef6514b39ebf3ce5e6d9dfb320f1255d3199d06f0b1b"},
+  {25647, "b59b452a7787a260846b87077b941563574034ef0f24bc7ae7e5f1df3d88dce2"},
   {28619, "24baad84a3fc82668bbcff34fd1ad958218ecc3910b17c3588d2be5b6f233f94"},
   {30833, "d33baa430bb3f18326c352d2e2aa521bad3d66999d9de7660f6be4a27b03b3dd"},
-  {25662, "5df2914c21d5d84c1bfa13b700ee5b0569ec5ec42630e1a5b79705c41c88bc06"},
-  {25646, "928e701e1b4e7d91512c9cb925343f05f98f3786acaff5e0ef5a705975339b17"},
+  {25651, "e6ecf5192a7d4f9d17f08d31689d055a42f962469385d2f9b02b407c007b5117"},
+  {25646, "aedceaf1073e509880a34db9062cf90fee73a3d3a9bb5829828e7de2e3fb6659"},
   {30852, "9e9b5e33f31121cb025cb2f8ae88723c562aca3d3e2d7b8880f040a7665c4ecc"},
   {28607, "566ad993a7fe7089e84948c8bc9571a467cc91486411de391c68c4795bc527a9"},
   {30862, "e120260a7f84725c5d6af7a4d794302f2ccc331e58bf34de331c4ae3ba5d9aa2"},
