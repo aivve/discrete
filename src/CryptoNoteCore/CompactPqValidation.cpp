@@ -5,6 +5,10 @@
 #include "crypto_pq/PqDerive.h"
 #include <algorithm>
 #include <cstring>
+#include <list>
+#include <mutex>
+#include <string>
+#include <unordered_map>
 #ifdef DISCRETE_COMPACT_PQ
 #include "CompactPQ/transaction.h"
 #endif
@@ -14,7 +18,7 @@ bool fail(std::string* e,const char* text){if(e)*e=text;return false;}
 bool shape(const Transaction& tx,bool complete,std::string* e){
   if(tx.version!=TRANSACTION_VERSION_1 || tx.txType!=TX_COMPACT_PQ || tx.unlockHeight!=0)
     return fail(e,"invalid compact family/version/unlock");
-  if(tx.inputs.empty() || tx.inputs.size()>2 || tx.outputs.empty() || tx.outputs.size()>2 || tx.extra.size()>4096)
+  if(tx.inputs.empty() || tx.inputs.size()>2 || tx.outputs.empty() || tx.outputs.size()>32 || tx.extra.size()>4096)
     return fail(e,"compact counts or extra outside limits");
   for(const auto& input:tx.inputs){
     if(input.type()!=typeid(PqInput))return fail(e,"compact input is not PQ");
@@ -49,6 +53,61 @@ CryptoPQ::Hash256 prefixHash(const Transaction& tx,const Crypto::Hash& chain){
   return CryptoPQ::sha3_256(bytes.data(),bytes.size());
 }
 #ifdef DISCRETE_COMPACT_PQ
+// Verify-once cache (F-4). A compact tx is fully proof-verified at mempool
+// admission and again during block processing, all under m_blockchain_lock;
+// at tier sizes a single verify costs seconds of CPU. xds_cpq_verify is a
+// pure function of (statement, proof), so a previous OK for the byte-identical
+// pair is reused. The key is SHA3-256 over a domain tag and the complete
+// statement serialization (counts, public aggregates, fee, the Core
+// prefix_hash -- which binds version, inputs, outputs and extra -- and every
+// commitment slot, active and inactive) plus the proof length and bytes; the
+// parameter set is a function of the counts inside the key and the proof's
+// own domain binds the parameter-set digest, so no distinct statement or
+// proof can alias a cached entry. Only successes are cached: a hit can skip
+// a verification that previously returned XDS_CPQ_OK for the identical pair,
+// and nothing else. Signatures, nullifiers and the reserve delta are NOT
+// cached; they are recomputed on every call. Bounded LRU, 1024 entries,
+// mutex-guarded (the wallet builder reaches this path without the blockchain
+// lock). No consensus-visible behaviour change.
+bool compactProofVerifiedOnce(const xds_cpq_statement& s,const std::vector<uint8_t>& proof){
+  static constexpr size_t cacheCapacity=1024;
+  static std::mutex cacheMutex;
+  static std::list<std::array<uint8_t,32>> cacheOrder;
+  static std::unordered_map<std::string,std::list<std::array<uint8_t,32>>::iterator> cacheIndex;
+  std::vector<uint8_t> keyMaterial;
+  keyMaterial.reserve(64+XDS_CPQ_MAX_NOTES*XDS_CPQ_COMMIT_BYTES+proof.size());
+  static constexpr char keyTag[]="discrete-compact-pq-verify-once-v1";
+  keyMaterial.insert(keyMaterial.end(),keyTag,keyTag+sizeof(keyTag)-1);
+  keyMaterial.push_back(s.input_count);keyMaterial.push_back(s.output_count);
+  for(uint64_t v:{s.public_in,s.public_out,s.fee})
+    for(unsigned i=0;i<8;i++)keyMaterial.push_back(static_cast<uint8_t>(v>>(8*i)));
+  keyMaterial.insert(keyMaterial.end(),s.prefix_hash,s.prefix_hash+32);
+  for(const auto& c:s.commitments)keyMaterial.insert(keyMaterial.end(),c,c+XDS_CPQ_COMMIT_BYTES);
+  const uint64_t proofSize=proof.size();
+  for(unsigned i=0;i<8;i++)keyMaterial.push_back(static_cast<uint8_t>(proofSize>>(8*i)));
+  keyMaterial.insert(keyMaterial.end(),proof.begin(),proof.end());
+  const auto digest=CryptoPQ::sha3_256(keyMaterial.data(),keyMaterial.size());
+  const std::string key(reinterpret_cast<const char*>(digest.data()),digest.size());
+  {
+    std::lock_guard<std::mutex> lock(cacheMutex);
+    const auto it=cacheIndex.find(key);
+    if(it!=cacheIndex.end()){
+      cacheOrder.splice(cacheOrder.begin(),cacheOrder,it->second);
+      return true;
+    }
+  }
+  if(xds_cpq_verify(&s,proof.data(),proof.size())!=XDS_CPQ_OK)return false;
+  std::lock_guard<std::mutex> lock(cacheMutex);
+  if(cacheIndex.find(key)==cacheIndex.end()){
+    if(cacheOrder.size()>=cacheCapacity){
+      cacheIndex.erase(std::string(reinterpret_cast<const char*>(cacheOrder.back().data()),cacheOrder.back().size()));
+      cacheOrder.pop_back();
+    }
+    cacheOrder.push_front(digest);
+    cacheIndex.emplace(key,cacheOrder.begin());
+  }
+  return true;
+}
 bool statement(const Transaction& tx,const std::vector<CompactPqResolvedInput>& resolved,
                const Crypto::Hash& chain,xds_cpq_statement& result,std::string* e){
   if(!shape(tx,false,e) || resolved.size()!=tx.inputs.size())return fail(e,"compact input resolution shape mismatch");
@@ -97,7 +156,7 @@ bool compactPqSupported(){
 bool checkCompactPqSemantic(const Transaction& tx,std::string* e){
   if(!compactPqSupported())return fail(e,"compact backend not built");
   if(!shape(tx,true,e))return false;
-  if(toBinaryArray(tx).size()>65536)return fail(e,"compact transaction too large");
+  if(toBinaryArray(tx).size()>196608)return fail(e,"compact transaction too large");
   return true;
 }
 bool compactPqSigningDigest(const Transaction& tx,const Crypto::Hash& chain,size_t index,CryptoPQ::Hash256& digest){
@@ -123,7 +182,7 @@ bool checkCompactPqInputs(const Transaction& tx,const std::vector<CompactPqResol
     if(!compactPqSigningDigest(tx,chain,j,digest) || !CryptoPQ::dsa_verify(key,digest.data(),digest.size(),tx.pqSignatures[j]))return fail(e,"compact ML-DSA signature rejected");
     auto nf=CryptoPQ::nullifier(key,rho,ref,i.prevOutIndex);Crypto::Hash hash;std::copy(nf.begin(),nf.end(),hash.data);delta.nullifiers.push_back(hash);
   }
-  if(xds_cpq_verify(&s,tx.compactProof.data(),tx.compactProof.size())!=XDS_CPQ_OK)return fail(e,"compact amount proof rejected");
+  if(!compactProofVerifiedOnce(s,tx.compactProof))return fail(e,"compact amount proof rejected");
   out=std::move(delta);return true;
 #else
   return fail(e,"compact backend not built");

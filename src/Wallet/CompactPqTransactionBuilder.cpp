@@ -26,7 +26,7 @@ Transaction buildCompactPqTransaction(const std::vector<CompactPqSpendInput>& in
  const std::vector<CompactPqSendOutput>& outputs,const std::vector<PqInputAuth>& auth,
  const Crypto::Hash& chain,uint64_t fee,const std::vector<uint8_t>& extra,
  std::vector<CompactPQ::Opening>* senderOpenings){
-  if(inputs.empty()||inputs.size()>2||outputs.empty()||outputs.size()>2||auth.size()!=inputs.size()||extra.size()>4096)
+  if(inputs.empty()||inputs.size()>2||outputs.empty()||outputs.size()>32||auth.size()!=inputs.size()||extra.size()>4096)
     throw std::runtime_error("compact transaction counts outside limits");
   Transaction tx{};tx.version=TRANSACTION_VERSION_1;tx.txType=TX_COMPACT_PQ;tx.compactFee=fee;tx.extra=extra;
   xds_cpq_witness witness{};Tools::SecretLock clearWitness(&witness,sizeof(witness));
@@ -83,7 +83,7 @@ Transaction buildCompactPqTransaction(const std::vector<CompactPqSpendInput>& in
 }
 bool scanCompactPqOutput(const TransactionPrefix& tx,uint32_t index,const CryptoPQ::KemSecretKey& view,
  const CryptoPQ::DsaPublicKey& spend,const Crypto::Hash& chain,CompactPQ::Opening& opening){
-  if(tx.version!=TRANSACTION_VERSION_1||tx.txType!=TX_COMPACT_PQ||tx.inputs.empty()||tx.inputs.size()>2||tx.outputs.size()>2||index>=tx.outputs.size())return false;
+  if(tx.version!=TRANSACTION_VERSION_1||tx.txType!=TX_COMPACT_PQ||tx.inputs.empty()||tx.inputs.size()>2||tx.outputs.empty()||tx.outputs.size()>32||index>=tx.outputs.size())return false;
   const auto& out=tx.outputs[index];if(out.amount||out.target.type()!=typeid(PqCompactOutput))return false;
   const auto& p=boost::get<PqCompactOutput>(out.target);
   if(p.kemCt.size()!=PQ_KEM_CIPHERTEXT_SIZE||p.encPayload.size()!=PQ_COMPACT_PAYLOAD_SIZE)return false;

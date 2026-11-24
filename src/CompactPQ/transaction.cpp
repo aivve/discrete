@@ -4,8 +4,8 @@
 #include <limits>
 
 namespace CompactPQ { namespace {
-constexpr std::array<uint8_t,8> magic{{'X','D','S','C','P','Q',1,0}};
-constexpr size_t maxExtra=4096, maxWire=65536;
+constexpr std::array<uint8_t,8> magic{{'X','D','S','C','P','Q',1,1}};
+constexpr size_t maxExtra=4096, maxWire=196608;
 bool fail(std::string* e,const char* m) { if(e)*e=m;return false; }
 template<class T> bool zero(const T& a) { return std::all_of(a.begin(),a.end(),[](uint8_t v){return v==0;}); }
 bool valueValid(AmountKind k,uint64_t amount,const Commitment& c) {
@@ -19,7 +19,7 @@ bool valueValid(AmountKind k,uint64_t amount,const Commitment& c) {
   return true;
 }
 bool shape(const Transaction& t,bool complete) {
-  if(t.inputs.empty() || t.inputs.size()>2 || t.outputs.empty() || t.outputs.size()>2 || t.extra.size()>maxExtra)return false;
+  if(t.inputs.empty() || t.inputs.size()>2 || t.outputs.empty() || t.outputs.size()>32 || t.extra.size()>maxExtra)return false;
   for(const auto& i:t.inputs)if(i.authPub.size()!=CryptoNote::PQ_AUTH_PUB_SIZE || i.rhoReveal.size()!=32)return false;
   for(const auto& o:t.outputs)if(!valueValid(o.kind,o.amount,o.commitment) || o.payload.size()!=(o.kind==AmountKind::Hidden?64:56))return false;
   return !complete || (!t.proof.empty() && t.proof.size()<=XDS_CPQ_MAX_PROOF && t.signatures.size()==t.inputs.size());
@@ -56,21 +56,21 @@ CryptoPQ::Rho rho(const CryptoNote::PqInput& i){CryptoPQ::Rho r;std::copy(i.rhoR
 } // namespace
 bool encode(const Transaction& t,std::vector<uint8_t>& wire) {
   if(!shape(t,true))return false;
-  Writer w;prefix(t,w);w.le(t.proof.size(),2);w.array(t.proof);
+  Writer w;prefix(t,w);w.le(t.proof.size(),4);w.array(t.proof);
   for(const auto& s:t.signatures)w.array(s);
   if(w.b.size()>maxWire)return false;wire=std::move(w.b);return true;
 }
 bool decode(const uint8_t* wire,size_t size,Transaction& out) {
   if(!wire || size>maxWire)return false;
   Reader r{wire,size};Transaction t;uint8_t m[8];uint64_t ni,no,v;
-  if(!r.bytes(m,8) || std::memcmp(m,magic.data(),8) || !r.le(ni,1) || ni<1 || ni>2 || !r.le(no,1) || no<1 || no>2 || !r.le(t.fee,8))return false;
+  if(!r.bytes(m,8) || std::memcmp(m,magic.data(),8) || !r.le(ni,1) || ni<1 || ni>2 || !r.le(no,1) || no<1 || no>32 || !r.le(t.fee,8))return false;
   t.inputs.resize(ni);t.outputs.resize(no);
   for(auto& i:t.inputs){if(!r.bytes(i.prevTxid.data,32) || !r.le(v,4))return false;i.prevOutIndex=static_cast<uint32_t>(v);
     if(!r.vec(i.authPub,CryptoNote::PQ_AUTH_PUB_SIZE) || !r.vec(i.rhoReveal,32))return false;}
   for(auto& o:t.outputs){if(!r.le(v,1) || v>1 || !r.le(o.unlockHeight,8))return false;o.kind=static_cast<AmountKind>(v);
     if(o.kind==AmountKind::Hidden){if(!r.array(o.commitment))return false;}else if(!r.le(o.amount,8))return false;
     if(!r.array(o.kemCt) || !r.array(o.spendCommit) || !r.vec(o.payload,o.kind==AmountKind::Hidden?64:56))return false;}
-  if(!r.le(v,2) || v>maxExtra || !r.vec(t.extra,v) || !r.le(v,2) || v==0 || v>XDS_CPQ_MAX_PROOF || !r.vec(t.proof,v))return false;
+  if(!r.le(v,2) || v>maxExtra || !r.vec(t.extra,v) || !r.le(v,4) || v==0 || v>XDS_CPQ_MAX_PROOF || !r.vec(t.proof,v))return false;
   t.signatures.resize(ni);for(auto& s:t.signatures)if(!r.array(s))return false;
   if(r.left || !shape(t,true))return false;out=std::move(t);return true;
 }
@@ -96,7 +96,7 @@ bool makeStatement(const Transaction& t,const std::vector<ResolvedInput>& resolv
 bool signingDigest(const Transaction& t,const CryptoPQ::Hash256& chain,size_t index,CryptoPQ::Hash256& digest) {
   if(!shape(t,false) || index>=t.inputs.size() || t.proof.empty() || t.proof.size()>XDS_CPQ_MAX_PROOF)return false;
   Writer w;static constexpr char tag[]="discrete-compact-pq-sign-v2";
-  w.bytes(tag,sizeof(tag)-1);w.array(prefixHash(t,chain));w.le(t.proof.size(),2);w.array(t.proof);w.le(index,4);
+  w.bytes(tag,sizeof(tag)-1);w.array(prefixHash(t,chain));w.le(t.proof.size(),4);w.array(t.proof);w.le(index,4);
   digest=CryptoPQ::sha3_256(w.b.data(),w.b.size());return true;
 }
 bool verifyTransfer(const Transaction& t,const std::vector<ResolvedInput>& resolved,const CryptoPQ::Hash256& chain,uint64_t feeFloor,CheckedTransfer& out,std::string* error) {

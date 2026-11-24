@@ -579,6 +579,154 @@ new sets (Stage 3 queue); Core cap mirroring
 (`PQ_COMPACT_MAX_PROOF_SIZE` → 131,072, compact maxWire → 196,608)
 and the wallet/decoder widening — all Stage 2.
 
+### Stage-2 prep (2026-11-24): Core cap mirroring, decoder/wallet widening, verify-once — and a shape1 blocker
+
+**Status: prep only.** Every change below is in the tree and pushed;
+`BUILD_COMPACT_PQ` still defaults OFF and nothing about activation
+changed. The full Core build cannot run in this environment (the
+bundled boost tree ships no headers), so Core/Wallet files are
+**edited, awaiting the MSI build**; the one piece of new logic that
+could be exercised here (the verify-once cache) was extracted
+verbatim, compiled against the real package and tested — see §4.
+The standalone harness suite was re-run after these edits and is
+green (native sizes byte-identical, all tier cases and negatives as
+in the slice-2 section).
+
+**1. Cap mirroring.** `PQ_COMPACT_MAX_PROOF_SIZE` 32,768 → **131,072**
+— the constant lives in `include/CryptoNote.h:72`, not in
+CryptoNoteConfig.h as the prep brief assumed; serialization
+(`CryptoNoteSerialization.cpp:263`) follows the constant, no change
+needed there. Compact wire cap 65,536 → **196,608** in both places
+that enforce it: the package codec (`src/CompactPQ/transaction.cpp`,
+`maxWire`) and the Core semantic check
+(`CompactPqValidation.cpp`, `checkCompactPqSemantic`'s
+`toBinaryArray(tx).size()` bound). The generic
+`MAX_PQ_TX_SIZE` = 262,144 stays above the compact cap, unchanged.
+Wire accounting, re-derived from the tree's own constants
+(`include/CryptoNote.h`: authPub 1,952, signature 3,309, kemCt
+1,088): worst case is 2 inputs × 5,329 B + 32 hidden outputs ×
+1,529 B + 22 B framing + the 4,096 B extra field + the tier34 proof
+at its codegen bound 108,676 B (measured 103,694 B) = **172,380 B**,
+under the 196,608 cap with 24,228 B (12.3%) headroom. (The design
+spike's 170,732 B used the spike's 107,028 B codegen estimate; the
+slice-2 generator's bound is slightly higher, hence the difference.)
+
+**2. Bounds widening** (hidden-payment path: 1–2 inputs, 1–32
+outputs, ≤ 34 notes; every pre-existing rejection for out-of-range
+counts, malformed statements and cross-version proofs is kept):
+`CompactPqValidation.cpp` `shape()` outputs ≤ 2 → ≤ 32;
+`src/CompactPQ/transaction.cpp` `shape()`/`decode()` outputs ≤ 32
+(inputs stay ≤ 2); `src/CompactPQ/delivery.cpp`
+`makeHiddenOutput`/`scanHiddenOutput` output-index bound 2 → 32;
+`src/Wallet/CompactPqTransactionBuilder.cpp` `buildCompactPqTransaction`
+outputs ≤ 32 and `scanCompactPqOutput` outputs ≤ 32;
+`src/Wallet/CompactPqSender.cpp` recipients ≤ 32 and
+recipients + change ≤ 32 (so a non-zero change requires ≤ 31
+recipients; the dummy zero change note on an exact single-recipient
+spend is untouched, as is the two-input selection limit);
+`src/Wallet/CompactPqPaymentProof.cpp` entry `outputIndex` ≤ 31 and
+the verify-side tx outputs ≤ 32. Deliberate non-changes:
+payment-proof entries per proof stay ≤ 2 under the 1,300 B encoded
+cap — the sender emits exactly one entry per recipient proof, so
+multi-entry proofs are not part of the widened surface; and
+`CompactPqRelay.cpp` needed no change (it bounds inputs only).
+Tier selection remains the package's (`layout_for` by total note
+count); the Core statement builder and `makeCompactPqProof` pass the
+widened statements through unchanged.
+
+**3. Codec format revision (the brief's maxWire assumption was
+insufficient).** The standalone codec framed the proof length in
+**2 bytes** (`encode`/`decode`/`signingDigest` in
+`src/CompactPQ/transaction.cpp`) — a hard 65,535 B ceiling that
+tier18 (65,933 B) and tier34 (103,694 B) proofs cannot cross at any
+maxWire. The field is widened to 4 bytes and the codec magic bumped
+`XDSCPQ{1,0}` → `{1,1}`, so pre-revision wires reject cleanly at the
+magic check, consistent with this branch's cross-version discipline.
+Scope: this codec is the package's qualification wire format; no
+Core code consumes it (Core serializes `Transaction` itself, and
+Core's own signing digest already framed the proof size in 4 bytes).
+
+**4. Verify-once (F-4), implemented.**
+`CompactPqValidation.cpp` gains `compactProofVerifiedOnce()`, and
+`checkCompactPqInputs` now calls it instead of `xds_cpq_verify`
+directly. Every real verification site funnels through that one
+function — mempool admission and block processing both reach it via
+`Blockchain::checkCompactPqInputs` (`Blockchain.cpp:2133`; dispatch
+at `Blockchain.cpp:1950`, reserve path at `Blockchain.cpp:2931`), and
+the wallet builder's self-check (`CompactPqTransactionBuilder.cpp`)
+calls the same entry point. Design: cache key = SHA3-256 over a
+domain tag and the complete statement serialization (counts, public
+aggregates, fee, the Core `prefix_hash` — which binds version,
+inputs, outputs and extra — and all 34 commitment slots) plus the
+proof length and bytes; the parameter set is a function of the
+counts inside the key and the proof's own domain binds the
+parameter-set digest. Only successes are cached, so a hit skips
+exactly a verification that previously returned `XDS_CPQ_OK` for the
+byte-identical (statement, proof) pair; signatures, nullifiers and
+the reserve delta are recomputed on every call. Bounded LRU
+(1,024 entries), mutex-guarded (the wallet path does not hold
+`m_blockchain_lock`). No consensus-visible behaviour change.
+Validation here: the function was extracted verbatim from the edited
+file, compiled against the real package, and exercised — first call
+verifies and returns true, second call hits, tampered proof /
+changed fee / changed commitment all return false, original hits
+again.
+
+**5. Fixtures — regeneration BLOCKED by a shape1 regression (found
+by this prep).** `tests/CompactPQ/mixed_test.cpp` was rebuilt
+against the hardened package to regenerate `mixed_vectors.h`; it
+fails its **first** case at verify. Evidence, all reproduced in this
+environment: the mixed_test (0-in/1-out) statement proves and
+verifies under the September package (18,368 B, OK) but the hardened
+package proves it (23,695 B) and its own verifier returns
+`XDS_CPQ_INVALID_PROOF`. Mapped over shapes with
+production-distribution masks (uniform [-2,2] — the distribution
+`delivery.cpp`'s sampler produces, accepted at norm² ≤ 2,401): the
+1-note native set (shape1: 0-in/1-out and 1-in/0-out) fails **6/6
+and 24/24** sampled trials; every 2–4-note native shape passes 6/6.
+Shape1 passes with the standalone harness's ternary masks
+({-1,0,1}, norm² ≈ 513) and with sparse ±2 masks (norm² ≤ 256);
+dense production masks measure norm² ≈ 1,430–1,620. Reading: the
+Stage-1-regenerated shape1 parameter set does not admit the
+production mask distribution within its witness/response bounds,
+and the harness's ternary masks masked the regression through
+Stages 1–2 and both multi-output slices. This is a **liveness**
+failure of honest proofs, not a soundness break — the verifier
+still rejects every tampered proof and negative in the suite.
+Consequences: `mixed_vectors.h` is **not** regenerated; its
+September constants stay frozen and are relabelled in place as the
+v1-era KAT and negative cross-version reference. The fix belongs to
+the paramgen track (regenerate shape1 with bounds that accommodate
+the production distribution, and add production-mask cases to the
+standalone harness so the blind spot cannot recur); it gates
+Core-level testing of 1-note shapes at MSI, but not the widening
+above (2–34-note shapes are unaffected).
+
+**6. What remains for the MSI step (exact list).**
+(a) Full Core build with `BUILD_COMPACT_PQ=ON` (default unchanged) —
+compiles every file edited here; none could be compiled in this VM.
+(b) The Core test files under `tests/CompactPQ` (`core_test`,
+`transaction_test`, `chain_test`, `payment_proof_test`,
+`shape_contract_test`); `mixed_test` stays blocked per §5.
+(c) A node-level multi-output end-to-end: build a 2-in/32-out
+`TX_COMPACT_PQ` through the wallet path, relay it, admit it to the
+mempool, include it in a block; measure the Core-serialized size of
+a synthetic worst-case tx against the 196,608 cap (accounting in §1
+predicts ≈ 172 KB).
+(d) 1-note Core shapes, blocked on the §5 fix.
+(e) A timing sanity check that reprocessing a repeated tier34 tx
+drops from ≈ 2.9 s of verify to cache-hit cost, and confirmation
+that no Core test depends on verification running per call (none
+can — the cache changes no outcome).
+
+**Brief-vs-tree divergences recorded:** the mirrored cap lives in
+`include/CryptoNote.h`, not CryptoNoteConfig.h; raising maxWire
+alone could not carry tier proofs (the 2-byte length field, §3);
+the deterministic Core fixtures are not regenerable until the
+shape1 regression (§5) is fixed; and the widening touched three
+files the brief did not list (builder, scanner, payment proof),
+with the relay checked and deliberately unchanged.
+
 ## Tests run (standalone harness, `tests/CompactPQ/standalone/`)
 
 Raised-parameter build (gcc 13.3, GMP 6.3.0, MPFR 4.2.1, TARGET_AMD64):
@@ -624,20 +772,26 @@ before the Core test suite means anything again.
 - External cryptographer review of the hardened fork (it now differs
   from upstream LaZer in the transcript; upstream disclosure of F1 is
   also still owed).
-- Byte-weighted fees, verify-once wiring, wallet exact-amount rule.
-  (Decoder fuzzing and the `abort()` reachability audit are closed —
+- Byte-weighted fees, wallet exact-amount rule. (Verify-once wiring
+  landed in the Stage-2 prep section above, awaiting the MSI build.
+  Decoder fuzzing and the `abort()` reachability audit are closed —
   see the Stage 1 gates section above.)
+- Shape1 (1-note) parameter set does not admit production-distribution
+  masks — honest 1-note proofs fail verification; see the Stage-2
+  prep section, §5. Blocks mixed_test regeneration and 1-note Core
+  testing; paramgen-track fix.
 - Multi-output hidden payments (32-output target, maintainer decision
   2026-11-24): design spike done; implementation slices 1–2 landed
   — all four tiers (6/10/18/34) prove and verify in the standalone
   harness with the K = 6 carry, the package cap at 131,072, and the
   carry no-wrap lemma re-proven at the widened constants
   (|B_i| ≤ 224 ≪ 6,144); see the three multi-output sections above.
-  Still owed: per-set published estimation for the tier sets,
+  Still owed: per-set published estimation for the tier sets and
   per-shape fuzzing beyond the campaign recorded in the slice-2
-  section, and the Core-side cap mirroring
+  section. The Core-side cap mirroring
   (`PQ_COMPACT_MAX_PROOF_SIZE` → 131,072, compact maxWire → 196,608)
-  with the wallet/decoder widening (Stage 2).
+  and the wallet/decoder widening landed in the Stage-2 prep section
+  above, awaiting the MSI Core build.
 - Schwartz–Zippel combiner challenge reuse: the vendored
   `___schwartz_zippel_accumulate2` reuses one challenge vector across
   all λ/2 repetitions — the same behaviour as upstream LaZer. Not a

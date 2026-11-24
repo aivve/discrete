@@ -66,7 +66,7 @@ bool recover(const Output& o,const CryptoPQ::KemShared& ss,const CryptoPQ::DsaPu
 Opening::~Opening(){sodium_memzero(&amount,sizeof(amount));sodium_memzero(&subaddress,sizeof(subaddress));sodium_memzero(rho.data(),rho.size());sodium_memzero(mask.data(),sizeof(mask));}
 Output makeHiddenOutput(const CryptoPQ::KemPublicKey& view,const CryptoPQ::DsaPublicKey& spend,const CryptoPQ::Hash256& chain,
  const std::vector<CryptoPQ::InputRef>& inputs,uint32_t index,uint64_t unlock,uint64_t amount,uint64_t subaddress,Opening& sender){
-  if(inputs.empty() || inputs.size()>2 || index>=2)throw std::invalid_argument("compact delivery context bounds");
+  if(inputs.empty() || inputs.size()>2 || index>=32)throw std::invalid_argument("compact delivery context bounds");
   auto kem=CryptoPQ::kem_encaps(view);Clean clearShared{kem.second.data(),kem.second.size()};
   Output o;o.kind=AmountKind::Hidden;o.unlockHeight=unlock;o.kemCt=kem.first;Opening opening;opening.amount=amount;opening.subaddress=subaddress;
   secure_random_bytes(opening.rho.data(),opening.rho.size());o.spendCommit=CryptoPQ::spendCommit(spend,opening.rho);
@@ -80,7 +80,7 @@ Output makeHiddenOutput(const CryptoPQ::KemPublicKey& view,const CryptoPQ::DsaPu
 }
 bool scanHiddenOutput(const Output& o,const CryptoPQ::KemSecretKey& view,const CryptoPQ::DsaPublicKey& spend,
  const CryptoPQ::Hash256& chain,const std::vector<CryptoPQ::InputRef>& inputs,uint32_t index,Opening& out){
-  if(inputs.empty() || inputs.size()>2 || index>=2 || o.kind!=AmountKind::Hidden || o.amount || o.payload.size()!=64)return false;
+  if(inputs.empty() || inputs.size()>2 || index>=32 || o.kind!=AmountKind::Hidden || o.amount || o.payload.size()!=64)return false;
   auto ss=CryptoPQ::kem_decaps(view,o.kemCt);Clean clear{ss.data(),ss.size()};return recover(o,ss,spend,context(o,chain,inputs,index),out);
 }
 } // namespace CompactPQ

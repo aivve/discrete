@@ -94,7 +94,7 @@ struct PqOutput {
 // Ownership retains the existing long-term ML-DSA spend commitment.
 constexpr size_t PQ_COMPACT_COMMITMENT_SIZE = 336;
 constexpr size_t PQ_COMPACT_PAYLOAD_SIZE = 64;
-constexpr size_t PQ_COMPACT_MAX_PROOF_SIZE = 32768;
+constexpr size_t PQ_COMPACT_MAX_PROOF_SIZE = 131072; // mirrors XDS_CPQ_MAX_PROOF (multi-output tiers, Stage 2)
 struct PqCompactOutput {
   std::array<uint8_t, PQ_COMPACT_COMMITMENT_SIZE> amountCommitment{};
   std::vector<uint8_t> kemCt;

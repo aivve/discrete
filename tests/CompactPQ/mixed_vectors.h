@@ -2,6 +2,16 @@
 // Frozen known-answer vectors agreed by Windows clang-cl, Linux GCC and
 // Linux ASan/UBSan qualification on 2026-09-10. Test-only deterministic coins.
 // Never regenerate these constants as part of a test run.
+//
+// Stage-2 prep note (2026-11-24): these are PRE-HARDENING (v1-era) vectors.
+// They are retained deliberately in two roles: (1) the last known-good KAT
+// for the September package, and (2) negative cross-version reference --
+// hardened-package proofs differ in size and domain, and v1 proofs must
+// reject under the hardened verifier (the standalone harness cross-version
+// modes exercise that mechanism). Regeneration against the hardened package
+// is BLOCKED by the shape1 finding in docs/COMPACT-PQ-HARDENING.md
+// (Stage-2 prep section): mixed_test fails its first case at verify, so
+// these constants stay frozen until that is fixed.
 struct CompactProofVector { size_t size; const char* sha3; };
 static const CompactProofVector compactProofVectors[] = {
   {25899, "0c6f8d615f6beb1d50f7ab64e830896cd7241044e819a0a47a044905e8dbb96f"},
