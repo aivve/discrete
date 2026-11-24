@@ -34,6 +34,21 @@ static void build_case(int caseno, xds_cpq_statement *st, xds_cpq_witness *w){
     amts[0]=5000; amts[1]=3000; amts[2]=4000; amts[3]=2000; amts[4]=1500; amts[5]=400; }
   else if(caseno==6){ st->input_count=2; st->output_count=3; st->fee=100;
     amts[0]=5000; amts[1]=3000; amts[2]=4000; amts[3]=2500; amts[4]=1400; }
+  else if(caseno>=7 && caseno<=9){
+    /* Tier cases: 7 = tier10 (2-in/8-out), 8 = tier18 (2-in/16-out),
+       9 = tier34 (2-in/32-out, the full multi-output target). Output
+       amounts follow a ramp; the last output absorbs the remainder so
+       the balance is exact. */
+    static const struct { int outs; uint64_t in0, in1, step; } tc[3] = {
+      {8, 50000, 30000, 2000}, {16, 400000, 300000, 5000},
+      {32, 4000000, 3000000, 10000} };
+    const int ti=caseno-7;
+    st->input_count=2; st->output_count=tc[ti].outs; st->fee=100;
+    amts[0]=tc[ti].in0; amts[1]=tc[ti].in1;
+    uint64_t sum=0;
+    for(int k=0;k<tc[ti].outs-1;k++){ amts[2+k]=tc[ti].step*(uint64_t)(k+1); sum+=amts[2+k]; }
+    amts[2+tc[ti].outs-1]=tc[ti].in0+tc[ti].in1-st->fee-sum;
+  }
   else { fprintf(stderr,"bad case\n"); exit(2); }
   for(int n=0;n<XDS_CPQ_MAX_NOTES;n++){
     int active = (n<XDS_CPQ_MAX_INPUTS) ? (n < st->input_count)
@@ -90,7 +105,7 @@ int main(int argc,char**argv){
     if(!strncmp(mode,"cross",5)){ /* verify this proof under another case's
                                      statement (cross-shape replay) */
       int other=atoi(mode+5);
-      if(other<1 || other>6){ printf("BADMODE\n"); return 2; }
+      if(other<1 || other>9){ printf("BADMODE\n"); return 2; }
       build_case(other,&st,&w);
     }
     xds_cpq_result r=xds_cpq_verify(&st,proof,psz);

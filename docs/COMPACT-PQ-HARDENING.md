@@ -465,6 +465,120 @@ code, but its seeds still cover the native statements); Core cap
 mirroring (`PQ_COMPACT_MAX_PROOF_SIZE` → 131,072, compact maxWire
 → 196,608) and the wallet/decoder widening — all Stage 2.
 
+### Multi-output implementation slice 2 (2026-11-24): tiers 10/18/34 and the carry headroom re-proof
+
+**Status: package + standalone harness only** (same scope as slice 1;
+Core integration, `BUILD_COMPACT_PQ` defaults and activation
+untouched). All four tier sets now ship, and the headroom lemma the
+slice-1 section explicitly left open is discharged below.
+
+- **Tier parameter sets** (`src/CompactPQ/tier{10,18,34}_param.h`;
+  generator `tools/paramgen/gen_tiers.py`, which generalizes
+  `gen_tier6.py` to all four tiers and reproduces the tier-6 header
+  and tail **byte-for-byte**; tails in `tools/paramgen/tails/`).
+  Same pattern as slice 1 (m1 = nbin + 12·notes at the carry-corrected
+  nbin = notes + 14, KAPPA = 192, target δ₀f(620) ≈ 1.002916); all
+  three new sets generate at log2q = 43 with the same prime
+  q = 8,796,093,022,501 as shape3/mixed/tier6:
+
+  | set   | m1  | m2 | kmsis | δ MSIS    | kmlwe | δ MLWE    | codegen proof |
+  |-------|-----|----|-------|-----------|-------|-----------|---------------|
+  | tier10 | 144 | 83 | 28   | 1.0029074 | 42    | 1.0028883 | 49,376 B      |
+  | tier18 | 248 | 84 | 29   | 1.0029074 | 42    | 1.0028883 | 68,946 B      |
+  | tier34 | 456 | 85 | 30   | 1.0029016 | 42    | 1.0028883 | 108,676 B     |
+
+  (Internal delta model, as everywhere in this branch; the three sets
+  join the Stage 3 published-estimator queue.) `layout_for()` now
+  selects 7–10 → tier10, 11–18 → tier18, 19–34 → tier34; the native
+  and tier-6 paths are unchanged. The F-7 params-digest serialization
+  measures 3,315 / 4,403 / 6,579 B for tier10/18/34 against the
+  8,192 B buffer (tier6: 2,771 B; mixed: 2,435 B) — the growth flagged
+  in the feasibility pass stays a non-issue at every tier.
+
+- **Headroom lemma re-derived for the widened carry (the slice-1
+  proof obligation).** The argument is the README's, at the new
+  constants. Given the binary representation the protocol enforces
+  (amount bits and carry bit-polys binary — the premise of the
+  original ≤ 14 bound), the balance row's integer polynomial
+  B(X) = Σ σ_j a_j(X) + P(X) + Σ_k w_k (X−2) b_k(X) has coefficients
+  B_i = fresh_i + c_{i−1} − 2·c_i (indices mod 64, negacyclic), where
+  fresh_i = pub_i + Σ_j σ_j·bit_{j,i} with pub_i ∈ [−2, 1] (public
+  in/out/fee bits) and σ_j = +1/−1 over ≤ 2 inputs / ≤ O outputs, so
+  fresh_i ∈ [−(O+2), 3]; and c_i ranges over the carry alphabet
+  [−2^K, 2^K − 1] — K = 6 for the tiers, so c_i ∈ [−64, 63] and the
+  (X−2)c term contributes at most |c_{i−1}| ≤ 64 and |−2·c_i| ≤ 128.
+  Worst cases: B_i ≤ 3 + 63 + 128 = 194 and
+  B_i ≥ −(O+2) − 64 − 126 = −(O + 192), i.e. per tier
+  |B_i| ≤ 196 (tier6, O ≤ 4), 200 (tier10, O ≤ 8), 208 (tier18,
+  O ≤ 16), **224 (tier34, O ≤ 32)**. The terminal row's integer
+  polynomial is the single constant −carry_64 ∈ [−63, 64]. Method
+  check: the same derivation at the native constants (K = 2,
+  O ≤ 2) gives max(3 + 3 + 8, 4 + 4 + 6) = 14 — the README's bound
+  exactly. Since 224 < (q−1)/2 = 6,144 with a ≈ 27× margin (≈ 55×
+  against |B_i| < q), reduction mod 12,289 still cannot hide a
+  nonzero integer residue at any tier: mod-q vanishing of the
+  balance row forces the integer balance. **The lemma holds at all
+  four tiers**; the binding case is tier34, and the margin is wide,
+  not thin. Scope: this discharges the balance-row no-wrap
+  obligation at the widened constants, by the same argument shape as
+  the original; it is not a re-proof of the LNP layer's own
+  soundness, which is parameter-set business (generator/estimator
+  track).
+
+- **Harness** (`tests/CompactPQ/standalone/`): case 7 is tier10
+  (2-in/8-out), case 8 tier18 (2-in/16-out), case 9 tier34
+  (2-in/32-out, the full target); `build.sh` runs their negatives
+  and neighbour cross-tier replays as part of the suite.
+
+Measured (gcc 13.3, standalone harness, this VM):
+
+- case 7 (tier10): prove OK, **47,381 B**, verify ACCEPT, ≈ 475 ms
+  whole-process verify. Case 8 (tier18): **65,933 B**, ACCEPT,
+  ≈ 1,094 ms. Case 9 (tier34): **103,694 B**, ACCEPT, ≈ 2,938 ms —
+  under the 131,072 package cap with 27,378 B to spare. Measured
+  sizes run the usual ~4–5% under the codegen estimates. The
+  whole-process times include lazer init and statement construction
+  (the 4-note case measures ≈ 190–325 ms on the same basis against a
+  50–117 ms in-process baseline); even allowing for that, a tier34
+  verify is materially slower than the design spike's 0.25–0.9 s
+  in-process estimate — the per-block compact budget owed under F-4
+  is not optional at these sizes.
+- Negatives per new tier, all REJECT: tamper, fee, trunc, swap, dup,
+  wrong-amount. Cross-tier replay against the neighbouring tier in
+  both directions (7↔5, 8↔7, 9↔8), all REJECT.
+- Regression: natives byte-identical (30,835 / 23,483 / 25,647 /
+  28,617 B, ACCEPT) and the tier-6 cases unchanged (36,848 /
+  36,833 B, ACCEPT) — adding the tiers moved nothing below them.
+
+**Tier fuzz campaign (2026-11-24).** The fuzz target's statement
+selector now spans all nine harness cases (native + tier6 + tier10/
+18/34 statements); setup identical to the Stage 1 gates campaign
+(ASan + UBSan, assertions enabled, trace-pc guidance). Seed corpus:
+18 valid proofs (2 coin seeds × 9 cases). Four workers ran a total
+of ≈ 22 worker-minutes: **≥ 713 logged executions** (265 + ≥ 103 +
+345 across the three workers that logged stats; a fourth exited
+inside its first minute), per-worker edge coverage 3,111–3,140
+trace-pc sites (Stage 1's native-only figure was 3,102–3,109 — the
+decoder path is shared, the tier statements add few sites), corpora
+grew 18 → 31–33 entries. **0 crashes, 0 sanitizer reports, 0
+assertion aborts, 0 mutated inputs accepted** (no forgery file was
+ever written). Three workers exited via the driver's fixed 20 s
+per-exec alarm; every offending input was a tier34 (case 9) mutant,
+and each was re-run solo to completion: all REJECT in ≈ 14 s of CPU
+under ASan. These are slow-verify events, not hangs — a single ASan
+tier34 verify costs ≈ 14 s CPU (≈ 5× the 2.9 s non-ASan
+whole-process figure), so the 20 s alarm calibrated on native
+proofs sits within ~1.4× of one tier34 verification, and two
+workers sharing this VM's CPUs crossed it. Recorded here because
+it is also the operational point: mutated tier34 inputs cost
+seconds of verifier CPU each, which is precisely what the F-4
+per-block compact budget has to price.
+
+Still owed for multi-output: published-estimator runs for the three
+new sets (Stage 3 queue); Core cap mirroring
+(`PQ_COMPACT_MAX_PROOF_SIZE` → 131,072, compact maxWire → 196,608)
+and the wallet/decoder widening — all Stage 2.
+
 ## Tests run (standalone harness, `tests/CompactPQ/standalone/`)
 
 Raised-parameter build (gcc 13.3, GMP 6.3.0, MPFR 4.2.1, TARGET_AMD64):
@@ -514,12 +628,14 @@ before the Core test suite means anything again.
   (Decoder fuzzing and the `abort()` reachability audit are closed —
   see the Stage 1 gates section above.)
 - Multi-output hidden payments (32-output target, maintainer decision
-  2026-11-24): design spike done, and implementation slice 1 landed
-  — the 6-note tier proves and verifies in the standalone harness
-  with the K = 6 carry and the package cap at 131,072; see the two
-  multi-output sections above. Still owed: tier 10/18/34 headers,
-  the carry no-wrap re-proof, per-set published estimation,
-  per-shape fuzzing, and the Core-side cap mirroring
+  2026-11-24): design spike done; implementation slices 1–2 landed
+  — all four tiers (6/10/18/34) prove and verify in the standalone
+  harness with the K = 6 carry, the package cap at 131,072, and the
+  carry no-wrap lemma re-proven at the widened constants
+  (|B_i| ≤ 224 ≪ 6,144); see the three multi-output sections above.
+  Still owed: per-set published estimation for the tier sets,
+  per-shape fuzzing beyond the campaign recorded in the slice-2
+  section, and the Core-side cap mirroring
   (`PQ_COMPACT_MAX_PROOF_SIZE` → 131,072, compact maxWire → 196,608)
   with the wallet/decoder widening (Stage 2).
 - Schwartz–Zippel combiner challenge reuse: the vendored

@@ -9,7 +9,7 @@ enum { XDS_CPQ_COMMIT_BYTES=336, XDS_CPQ_MASK_COEFFS=768, XDS_CPQ_MAX_PROOF=1310
 /* Slot layout: inputs occupy slots [0, XDS_CPQ_MAX_INPUTS), outputs slots
  * [XDS_CPQ_MAX_INPUTS, XDS_CPQ_MAX_NOTES). The four native parameter sets
  * cover 1-4 active notes; tier sets (6/10/18/34 notes, multi-output design)
- * slot in above them. This build ships the 6-note tier only; active counts
+ * slot in above them. This build ships all four tiers; active counts
  * with no parameter set return XDS_CPQ_UNSUPPORTED. */
 enum { XDS_CPQ_MAX_INPUTS=2, XDS_CPQ_MAX_OUTPUTS=32, XDS_CPQ_MAX_NOTES=34 };
 typedef enum {
