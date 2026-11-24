@@ -58,3 +58,19 @@ reject 5 "$B/p5.bin" cross1
 reject 1 "$B/p1.bin" cross5
 reject 6 "$B/p6.bin" cross5
 reject 5 "$B/p5.bin" cross6
+# Tier cases 7/8/9: tier10 (2-in/8-out), tier18 (2-in/16-out), tier34
+# (2-in/32-out -- the full multi-output target). Sizes are not pinned
+# here; the measured values are recorded in docs/COMPACT-PQ-HARDENING.md.
+for c in 7 8 9; do
+  prove_size $c "$B/p$c.bin" 0
+  start=$(date +%s%N); "$B/cpq_harness" verify $c "$B/p$c.bin" plain >/dev/null; end=$(date +%s%N)
+  echo "case $c verify time: $(( (end-start)/1000000 )) ms"
+  for mode in tamper fee trunc swap dup wamt; do reject $c "$B/p$c.bin" "$mode"; done
+done
+# Cross-tier replay against a neighbouring tier, both directions.
+reject 7 "$B/p7.bin" cross5
+reject 5 "$B/p5.bin" cross7
+reject 8 "$B/p8.bin" cross7
+reject 7 "$B/p7.bin" cross8
+reject 9 "$B/p9.bin" cross8
+reject 8 "$B/p8.bin" cross9

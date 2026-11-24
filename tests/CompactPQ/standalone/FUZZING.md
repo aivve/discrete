@@ -2,8 +2,9 @@
 
 `cpq_fuzz.c` is a coverage-guided fuzz target for the Compact PQ
 verifier. It feeds mutated proof bytes to `xds_cpq_verify()` for the
-four deterministic harness statements (cases 1–4: mixed 4-note layout
-and the three shaped layouts), i.e. it attacks exactly the
+nine deterministic harness statements (cases 1–4: mixed 4-note layout
+and the three shaped layouts; cases 5–6: the 6-note tier; cases 7–9:
+the 10/18/34-note tiers), i.e. it attacks exactly the
 proof-decoding path a remote peer controls
 (`lin_verifier_verify_bounded` and the bounded coder beneath it).
 
