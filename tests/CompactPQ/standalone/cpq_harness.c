@@ -28,6 +28,8 @@ static void build_case(int caseno, xds_cpq_statement *st, xds_cpq_witness *w){
     amts[0]=2000; }
   else if(caseno==3){ st->input_count=0; st->output_count=2; st->public_in=10000; st->fee=100;
     amts[2]=6000; amts[3]=3900; }
+  else if(caseno==4){ st->input_count=2; st->output_count=1; st->public_out=900; st->fee=100;
+    amts[0]=5000; amts[1]=3000; amts[2]=7000; }
   else { fprintf(stderr,"bad case\n"); exit(2); }
   for(int n=0;n<4;n++){
     int active = (n<2) ? (n < st->input_count) : (n-2 < st->output_count);
@@ -46,7 +48,10 @@ int main(int argc,char**argv){
   xds_cpq_statement st; xds_cpq_witness w; build_case(caseno,&st,&w);
   static uint8_t proof[XDS_CPQ_MAX_PROOF];
   if(!strcmp(argv[1],"prove")){
-    uint8_t coins[32]; for(int i=0;i<32;i++) coins[i]=(uint8_t)(0xA0+i);
+    /* optional argv[4]: coin seed byte (default 0xA0) for size-variation
+       and hedging sanity checks */
+    unsigned seed = argc>4 ? (unsigned)strtoul(argv[4],NULL,0) : 0xA0u;
+    uint8_t coins[32]; for(int i=0;i<32;i++) coins[i]=(uint8_t)(seed+i);
     size_t psz=0;
     xds_cpq_result r=xds_cpq_prove(&st,&w,coins,proof,sizeof(proof),&psz);
     if(r!=XDS_CPQ_OK){ printf("PROVE_FAIL rc=%d\n",(int)r); return 1; }
@@ -60,6 +65,29 @@ int main(int argc,char**argv){
     if(!strcmp(mode,"tamper")){ proof[psz/2]^=0x01; }
     if(!strcmp(mode,"fee")){ st.fee+=1; }
     if(!strcmp(mode,"trunc")){ psz-=1; }
+    /* F-5 malicious-prover negative tests. Every mode below must REJECT. */
+    if(!strcmp(mode,"swap")){ /* exchange the two halves of the proof */
+      size_t half=psz/2;
+      for(size_t i=0;i<half;i++){ uint8_t t=proof[i]; proof[i]=proof[psz-half+i]; proof[psz-half+i]=t; }
+    }
+    if(!strcmp(mode,"dup")){ /* duplicate an early component over a later one */
+      memcpy(proof+psz/2, proof, psz/4);
+    }
+    if(!strcmp(mode,"wamt")){ /* statement commitment re-encoded for amount+1,
+                                 proof left for the original amount */
+      int slot=-1;
+      for(int n=3;n>=0;n--){ int active=(n<2)?(n<st.input_count):(n-2<st.output_count); if(active) slot=n; }
+      if(slot<0){ printf("NOCASE\n"); return 2; }
+      if(xds_cpq_commit(w.amounts[slot]+1, w.masks[slot], XDS_CPQ_MASK_COEFFS,
+                        st.commitments[slot], XDS_CPQ_COMMIT_BYTES)!=XDS_CPQ_OK){
+        printf("COMMIT_FAIL\n"); return 2; }
+    }
+    if(!strncmp(mode,"cross",5)){ /* verify this proof under another case's
+                                     statement (cross-shape replay) */
+      int other=atoi(mode+5);
+      if(other<1 || other>4){ printf("BADMODE\n"); return 2; }
+      build_case(other,&st,&w);
+    }
     xds_cpq_result r=xds_cpq_verify(&st,proof,psz);
     printf("VERIFY_%s rc=%d\n", r==XDS_CPQ_OK?"ACCEPT":"REJECT", (int)r);
     return r==XDS_CPQ_OK?0:1;

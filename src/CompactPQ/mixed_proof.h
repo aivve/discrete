@@ -27,7 +27,10 @@ typedef struct {
   int16_t masks[4][XDS_CPQ_MASK_COEFFS];
 } xds_cpq_witness;
 /* No filesystem, subprocess, node state or RNG calls. coins must be fresh CSPRNG
- * output for each proof. Caller retains ownership of, and must erase, witness.
+ * output for each proof; the prover hedges them internally (F-8) as
+ * H("XDS-CPQ-HEDGED-COINS-v2" || coins || H(witness) || pp), so a repeating
+ * RNG alone cannot reuse mask randomness across distinct witnesses. Caller
+ * retains ownership of, and must erase, witness.
  * Output buffers must not overlap inputs. *proof_size is zero on every failure.
  */
 xds_cpq_result xds_cpq_prove(const xds_cpq_statement *, const xds_cpq_witness *,

@@ -11,7 +11,7 @@ struct Clean {void* p;size_t n;~Clean(){sodium_memzero(p,n);}};
 void put(uint8_t* p,uint64_t v,unsigned n){for(unsigned i=0;i<n;i++)p[i]=static_cast<uint8_t>(v>>(8*i));}
 uint64_t get(const uint8_t* p){uint64_t v=0;for(unsigned i=0;i<8;i++)v|=uint64_t(p[i])<<(8*i);return v;}
 CryptoPQ::Hash256 context(const Output& o,const CryptoPQ::Hash256& chain,const std::vector<CryptoPQ::InputRef>& inputs,uint32_t index){
-  static constexpr char tag[]="discrete-compact-pq-delivery-v1";
+  static constexpr char tag[]="discrete-compact-pq-delivery-v2";
   std::array<uint8_t,sizeof(tag)-1+32+32+1088+4+8> b{};size_t p=0;
   std::memcpy(b.data(),tag,sizeof(tag)-1);p+=sizeof(tag)-1;
   std::copy(chain.begin(),chain.end(),b.begin()+p);p+=32;auto ih=CryptoPQ::inputsHash(inputs);
@@ -20,8 +20,8 @@ CryptoPQ::Hash256 context(const Output& o,const CryptoPQ::Hash256& chain,const s
 }
 CryptoPQ::Hash256 derive(const CryptoPQ::KemShared& ss,const CryptoPQ::Hash256& ctx,bool mask){
   // Equal-sized labels, distinct derivations. No mask seed is transmitted.
-  static constexpr char maskTag[]="discrete-compact-pq-mask-seed-v1";
-  static constexpr char aeadTag[]="discrete-compact-pq-aead-keys-v1";
+  static constexpr char maskTag[]="discrete-compact-pq-mask-seed-v2";
+  static constexpr char aeadTag[]="discrete-compact-pq-aead-keys-v2";
   static_assert(sizeof(maskTag)==sizeof(aeadTag));
   std::array<uint8_t,sizeof(maskTag)-1+32> b{};std::memcpy(b.data(),mask?maskTag:aeadTag,sizeof(maskTag)-1);
   std::copy(ctx.begin(),ctx.end(),b.end()-32);return CryptoPQ::hkdf_sha3_256(ss.data(),ss.size(),b.data(),b.size());

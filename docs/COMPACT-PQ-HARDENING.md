@@ -82,6 +82,68 @@ delta model (the same model that produced the shipped sets' stated
 levels). An independent run of the published Lattice Estimator against
 these exact instances remains a separate gate — see Still open.
 
+### F-6 — honest end-to-end soundness label (documentation)
+
+The figures in the F2 section are MSIS/MLWE **hardness** estimates for
+the regenerated instances. They are not the protocol's end-to-end
+soundness: the knowledge error is 2^-127 in every parameter set (see
+the generated headers), so the honest end-to-end soundness label is
+**≈128-bit**, even though the hardness targets sit at the KAPPA = 192 /
+ML-DSA-65 tier. Any wording that implies 192-bit end-to-end security
+is wrong and has been corrected here.
+
+### Stage 1 hardening (2026-11-24): F-7, F-8, F-5
+
+**F-7 — domain separation and parameter-set binding.**
+All package domain tags bumped from `-v1` to `-v2` (the parameter sets
+changed materially under F2, so the old tags were false labels):
+`delivery.cpp` (delivery context, mask-seed, AEAD-keys),
+`transaction.cpp` (prefix hash, signing digest), and `mixed_proof.c`
+(the mixed tag and the shaped-proof tag `XDS-CPQ-SHAPED-v2`). The
+commitment-matrix seed string `"XDS-LAB-COMMIT-3x13-v1"` in
+`commitment_matrix.h` is generation provenance for the matrix itself
+and is **not** a runtime domain input; it is unchanged and the matrix
+is unchanged. Additionally, `mixed_proof.c` now computes a canonical
+parameter-set digest (`params_digest`: every defining constant of the
+selected set serialized in struct order and hashed) and binds it into
+the transcript seed in `domain()`, so a proof is valid only under the
+exact parameter set it was created for.
+
+**F-8 — hedged prover coins.**
+`xds_cpq_prove` never uses the caller's coins raw. Effective coins are
+`H("XDS-CPQ-HEDGED-COINS-v2" || coins || H(witness) || pp)` (the
+package's SHA3-256; pp already binds statement and parameter-set
+digest), ML-DSA style: a broken or repeating RNG alone cannot reuse
+mask randomness across distinct witnesses or statements. The verifier
+and the proof format are unchanged.
+
+**F-5 — malicious-prover negative tests.**
+The standalone harness gained a fourth case (3 notes, shape3 set —
+previously uncovered) and structural negative modes: `swap`
+(exchanged proof halves), `dup` (duplicated component), `wamt`
+(statement commitment re-encoded for amount+1 against the original
+proof) and `crossK` (proof replayed under another case's statement,
+all ordered pairs). Isolation builds confirmed the domain separation
+is live, not cosmetic: reverting only the two `mixed_proof.c` domain
+tags to `-v1` (digest and hedging kept) makes proofs reject in both
+directions, and changing only the parameter-digest input does the
+same.
+
+Stage 1 test results (standalone harness, gcc 13.3):
+
+- positives, all four shapes ACCEPT — sizes after (before):
+  case 1 (mixed) 30,835 B (30,861), case 2 (shape1) 23,483 B (23,516),
+  case 3 (shape2) 25,647 B (25,661), case 4 (shape3) 28,617 B (new).
+  The small shifts are the F-8 coin stream, not a format change.
+- largest case across 5 coin seeds: 30,835–30,870 B; margin to the
+  32,768 cap ≥ 1,898 B. Proving is deterministic per (coins, witness,
+  statement): identical inputs reproduce identical proof bytes.
+- negatives: tamper / fee / trunc / swap / dup / wamt / cross-shape —
+  36 of 36 REJECT.
+- cross-version: shipped-parameter (v1) proofs REJECT under the v2
+  verifier and vice versa; v1-tag-only and digest-only isolation
+  variants REJECT in both directions.
+
 ## Tests run (standalone harness, `tests/CompactPQ/standalone/`)
 
 Raised-parameter build (gcc 13.3, GMP 6.3.0, MPFR 4.2.1, TARGET_AMD64):
@@ -125,3 +187,8 @@ before the Core test suite means anything again.
 - Decoder fuzzing (Core side), `abort()` reachability audit in the
   vendored library, byte-weighted fees, verify-once wiring, wallet
   exact-amount rule.
+- Schwartz–Zippel combiner challenge reuse: the vendored
+  `___schwartz_zippel_accumulate2` reuses one challenge vector across
+  all λ/2 repetitions — the same behaviour as upstream LaZer. Not a
+  demonstrated break; recorded as an open question to bundle with the
+  F1 upstream disclosure.
