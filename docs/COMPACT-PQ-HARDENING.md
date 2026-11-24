@@ -808,17 +808,28 @@ KAPPA = 128). The build.sh size pin for case 2 is updated;
 shape2/3/mixed pins (25,647 / 28,617 / 30,835) and all tier sizes
 are unmoved.
 
-**Shape2 is deliberately not re-shipped in this slice.** Its
+**Shape2 was not re-shipped in the shape1 slice; its correction
+landed in a follow-up slice the same day.** In the shape1 slice the
 correction was produced and measured with the same script (body
 byte-identical; case 3 size 25,647 → 25,659 — the +12 B is the
-response-length change from the corrected lift), but this slice's
-acceptance criteria freeze the other native sets byte-for-byte.
-Its stale `pinv` is a **known defect, recorded here**: honest
-shape2 proofs verify with ≈ 4.9× margin on the binding check
-under production masks (harness case 12 below), so nothing is
-blocked today, but the set does not realize its modeled bound and
-the correction (`python3 gen_natives.py shape2`) **must land
-before activation**, alongside the other activation gates.
+response-length change from the corrected lift), but that slice's
+acceptance criteria froze the other native sets byte-for-byte, and
+its stale `pinv` was recorded as a **known defect**: honest shape2
+proofs verified with ≈ 4.9× margin on the binding check under
+production masks (harness case 12 below), so nothing was blocked,
+but the set did not realize its modeled bound. The follow-up slice
+ran `python3 gen_natives.py shape2` and shipped it: shape2 `pinv`
+`{113807371685, −}` → `{867154910658, −}` — the header diff is that
+single line (plus a trailing blank line), body byte-for-byte
+identical, same root cause and same fix as shape1 above. The
+build.sh case-3 size pin moved 25,647 → **25,659**; shape1/3/mixed
+pins (23,344 / 28,617 / 30,835) and all tier sizes are unmoved.
+`mixed_vectors.h` was regenerated: only the five 2-note entries
+(cases 2, 4, 6, 9, 10) moved; the September v1 block is retained
+unchanged as the negative cross-version reference, and
+`mixed_test` passes standalone (24 cases, 220 checks). The full
+standalone suite passes with the corrected set, including
+production-mask case 12.
 
 **Harness hardening (the blind spot itself).** The standalone
 harness gains production-distribution cases 10–15 —
@@ -900,10 +911,13 @@ before the Core test suite means anything again.
   `pinv` in the hand-carried tail; see "Shape1 production-mask fix"
   above). `mixed_test` regenerated and passing standalone; 1-note
   Core testing unblocked, awaiting the MSI build.
-- Shape2 carries the same stale-`pinv` defect (C = −17,807),
-  absorbed by ≈ 4.9× margin under production masks today; its
-  correction is prepared (`tools/paramgen/gen_natives.py shape2`,
-  +12 B proof size) and must land before activation.
+- Shape2 stale-`pinv` defect (C = −17,807) — FIXED 2026-11-24 in
+  the follow-up slice (same root cause and fix as shape1:
+  `tools/paramgen/gen_natives.py shape2`; `pinv` 113807371685 →
+  867154910658, header diff tail-only, body byte-identical; case 3
+  proof size 25,647 → 25,659; `mixed_vectors.h` regenerated with
+  only the five 2-note entries moved; full standalone suite
+  green). No native set now carries a stale `pinv`.
 - Multi-output hidden payments (32-output target, maintainer decision
   2026-11-24): design spike done; implementation slices 1–2 landed
   — all four tiers (6/10/18/34) prove and verify in the standalone
