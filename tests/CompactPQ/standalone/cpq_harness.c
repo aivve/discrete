@@ -21,7 +21,7 @@ static void build_case(int caseno, xds_cpq_statement *st, xds_cpq_witness *w){
   static const uint8_t ph[32]={0x42,0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88,0x99,0xaa,0xbb,0xcc,0xdd,0xee,0xff,
                                0x01,0x23,0x45,0x67,0x89,0xab,0xcd,0xef,0x10,0x32,0x54,0x76,0x98,0xba,0xdc,0xfe};
   memcpy(st->prefix_hash,ph,32);
-  uint64_t amts[4]={0,0,0,0};
+  uint64_t amts[XDS_CPQ_MAX_NOTES]={0};
   if(caseno==1){ st->input_count=2; st->output_count=2; st->fee=100;
     amts[0]=5000; amts[1]=3000; amts[2]=7000; amts[3]=900; }
   else if(caseno==2){ st->input_count=1; st->output_count=0; st->public_out=1900; st->fee=100;
@@ -30,9 +30,14 @@ static void build_case(int caseno, xds_cpq_statement *st, xds_cpq_witness *w){
     amts[2]=6000; amts[3]=3900; }
   else if(caseno==4){ st->input_count=2; st->output_count=1; st->public_out=900; st->fee=100;
     amts[0]=5000; amts[1]=3000; amts[2]=7000; }
+  else if(caseno==5){ st->input_count=2; st->output_count=4; st->fee=100;
+    amts[0]=5000; amts[1]=3000; amts[2]=4000; amts[3]=2000; amts[4]=1500; amts[5]=400; }
+  else if(caseno==6){ st->input_count=2; st->output_count=3; st->fee=100;
+    amts[0]=5000; amts[1]=3000; amts[2]=4000; amts[3]=2500; amts[4]=1400; }
   else { fprintf(stderr,"bad case\n"); exit(2); }
-  for(int n=0;n<4;n++){
-    int active = (n<2) ? (n < st->input_count) : (n-2 < st->output_count);
+  for(int n=0;n<XDS_CPQ_MAX_NOTES;n++){
+    int active = (n<XDS_CPQ_MAX_INPUTS) ? (n < st->input_count)
+                                        : (n-XDS_CPQ_MAX_INPUTS < st->output_count);
     if(!active) continue;
     w->amounts[n]=amts[n];
     gen_mask(w->masks[n], 0xC0FFEE + n*7919);
@@ -76,7 +81,7 @@ int main(int argc,char**argv){
     if(!strcmp(mode,"wamt")){ /* statement commitment re-encoded for amount+1,
                                  proof left for the original amount */
       int slot=-1;
-      for(int n=3;n>=0;n--){ int active=(n<2)?(n<st.input_count):(n-2<st.output_count); if(active) slot=n; }
+      for(int n=XDS_CPQ_MAX_NOTES-1;n>=0;n--){ int active=(n<XDS_CPQ_MAX_INPUTS)?(n<st.input_count):(n-XDS_CPQ_MAX_INPUTS<st.output_count); if(active) slot=n; }
       if(slot<0){ printf("NOCASE\n"); return 2; }
       if(xds_cpq_commit(w.amounts[slot]+1, w.masks[slot], XDS_CPQ_MASK_COEFFS,
                         st.commitments[slot], XDS_CPQ_COMMIT_BYTES)!=XDS_CPQ_OK){
@@ -85,7 +90,7 @@ int main(int argc,char**argv){
     if(!strncmp(mode,"cross",5)){ /* verify this proof under another case's
                                      statement (cross-shape replay) */
       int other=atoi(mode+5);
-      if(other<1 || other>4){ printf("BADMODE\n"); return 2; }
+      if(other<1 || other>6){ printf("BADMODE\n"); return 2; }
       build_case(other,&st,&w);
     }
     xds_cpq_result r=xds_cpq_verify(&st,proof,psz);
