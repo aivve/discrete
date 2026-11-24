@@ -129,8 +129,7 @@ static const unsigned int shape2_param_Es_nrows[2] = {12, 12};
 
 static const limb_t shape2_param_p_limbs[] = {12289UL};
 static const int_t shape2_param_p = {{(limb_t *)shape2_param_p_limbs, 1, 0}};
-static const limb_t shape2_param_pinv_limbs[] = {113807371685UL};
+static const limb_t shape2_param_pinv_limbs[] = {867154910658UL};
 static const int_t shape2_param_pinv = {{(limb_t *)shape2_param_pinv_limbs, 1, 1}};
 static const unsigned int shape2_param_s1_indices[32] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31};
 static const lin_params_t shape2_param = {{ _shape2_param, 64, shape2_param_p, shape2_param_pinv, 1, shape2_param_s1_indices, 32, NULL, 0,  shape2_param_Ps, 8, shape2_param_Es, shape2_param_Es_nrows, NULL, NULL }};
-

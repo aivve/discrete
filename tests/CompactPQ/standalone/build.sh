@@ -40,10 +40,12 @@ reject(){
 }
 # Native regression: Stage-1 sizes must stay byte-identical, except
 # case 2 (shape1): the pinv fix (docs/COMPACT-PQ-HARDENING.md, "Shape1
-# production-mask fix") shrinks its z4 response, 23483 -> 23344.
+# production-mask fix") shrinks its z4 response, 23483 -> 23344, and
+# case 3 (shape2): the same pinv correction lengthens its z4 response,
+# 25647 -> 25659.
 prove_size 1 "$B/p1.bin" 30835
 prove_size 2 "$B/p2.bin" 23344
-prove_size 3 "$B/p3.bin" 25647
+prove_size 3 "$B/p3.bin" 25659
 prove_size 4 "$B/p4.bin" 28617
 # Tier case: 6 notes (2-in/4-out) on the tier6 parameter set.
 prove_size 5 "$B/p5.bin" 0
