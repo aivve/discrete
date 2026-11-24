@@ -206,6 +206,176 @@ change was needed, so this gate adds no new fork drift (F-2). Scope:
 the standalone verifier entry point with the four pinned parameter
 sets; prover-side paths and host OOM are out of scope.
 
+### Stage 3 (2026-11-24): independent Lattice Estimator confirmation — PREPARED, NOT RUN
+
+**Status: this gate is not closed.** The published Lattice Estimator
+(Albrecht et al., github.com/malb/lattice-estimator) has **not** been
+run against the regenerated instances. What Stage 3 produced is a
+complete, ready-to-run input package plus an internal consistency
+check; the independent numbers are still owed, and the F2 levels above
+remain internal-model claims until the run happens.
+
+**Prepared inputs** (`tools/paramgen/estimator/`): `compact_pq_estimator.py`
+feeds all four sets to the published estimator — MSIS flattened to
+plain SIS (`SISParameters(n = kmsis·d, m = (m1+m2)·d, q,
+length_bound = 2^b, norm = 2)`, the convention of the estimator's own
+Dilithium MSIS schemes) and MLWE as `LWEParameters(n = kmlwe·d, q,
+Xs = Uniform(-1,1), Xe = DiscreteGaussian(sqrt(2/3)))` under two
+sample regimes (m = ∞, the internal model's own assumption, and
+m = samples·d, the header's deployed sample count). `README.md` there
+documents the derivation. The instances were extracted from the
+shipped headers' own comment blocks:
+
+| set    | q             | MSIS(k, m1+m2, 2^b)        | MLWE(k, samples) |
+|--------|---------------|----------------------------|------------------|
+| shape1 | 4398046511437 | MSIS(24, 97, 2^32.722036)  | MLWE(41, 37)     |
+| shape2 | 4398046511381 | MSIS(24, 110, 2^32.871804) | MLWE(41, 37)     |
+| shape3 | 8796093022501 | MSIS(26, 126, 2^34.390008) | MLWE(42, 39)     |
+| mixed  | 8796093022501 | MSIS(26, 139, 2^34.511274) | MLWE(42, 39)     |
+
+**Internal consistency check (NOT independent).** Feeding exactly the
+extracted instances back into the internal model
+(`tools/paramgen/estimator_delta.py` + `lnp_tbox.py`) reproduced every
+header root-Hermite factor to all printed digits — MSIS δ:
+1.002880251 / 1.002906715 / 1.002868338 / 1.002888632 (headers:
+1.0028803 / 1.0029067 / 1.0028683 / 1.0028886); MLWE δ: 1.002891687 /
+1.002891687 / 1.00288833 / 1.00288833 (headers: 1.0028917 / 1.0028917 /
+1.0028883 / 1.0028883). This validates that the prepared estimator
+inputs describe the same instances the internal claims are about. It
+says nothing about whether the published estimator agrees — that is
+the run that is still owed.
+
+**Why the run did not happen in this environment** (Muse VM,
+2026-11-24): (1) no SageMath — the VM has no `sage` binary and Ubuntu
+24.04 ships no `sagemath` package (verified via `apt-cache policy`);
+the remaining route, a ~2 GB conda-forge environment, cannot unblock
+the run by itself because of (2): executing freshly cloned
+third-party code was flagged by this environment's execution-risk
+policy, so the estimator (cloned at commit
+`1d5c3f5c2365ea41c536805626d3f937c4412e55`, 2026-11-20) was used
+read-only, as API reference for the input file. Executing it is the
+maintainer's explicit decision. With that go-ahead plus a SageMath
+install, the prepared script closes this gate in one session.
+
+### Multi-output design spike (2026-11-24): a 32-output target for hidden payments
+
+**Status: design only. No code, caps, `BUILD_COMPACT_PQ` defaults or
+activation changed.** Maintainer decision (2026-11-24): the
+hidden-payment shape should target **32 outputs** (inputs stay ≤ 2, so
+at most 34 active notes), and the consensus caps may be raised to fit.
+This section records what that target costs. The shipped code remains
+the fixed four-note relation throughout.
+
+**Paramgen scaling (internal model — not independent confirmation).**
+The `tools/paramgen/lnp_tbox.py` SETS pattern was extrapolated to
+larger note counts (m1 = 13n+6; nbin = n+6; nprime = 3n+2;
+n = [12]×notes; B = [49]×notes; alpha and Bprime continued by the laws
+that reproduce all four shipped values — alpha =
+ceil(sqrt(2401·notes + 64·nbin)) from the witness layout, Bprime
+affine in notes) and run at the F2 settings (KAPPA = 192, target
+delta_0f(620) ≈ 1.002916). Before any new number was trusted, the same
+pipeline regenerated all four shipped sets and reproduced their
+headers exactly (q, m1, m2, kmsis, kmlwe, both root-Hermite factors,
+codegen proof size). log2q = 43 sufficed at every count tested — no
+modulus growth. Results (generator's internal delta model; the
+published-estimator confirmation is still owed and now extends to
+these sets):
+
+| notes | m1  | m2 | kmsis | δ MSIS    | kmlwe | δ MLWE    | codegen proof |
+|-------|-----|----|-------|-----------|-------|-----------|---------------|
+| 6     | 84  | 81 | 26    | 1.0028982 | 42    | 1.0028883 | 36,988 B      |
+| 10    | 136 | 83 | 28    | 1.0029134 | 42    | 1.0028883 | 48,192 B      |
+| 18    | 240 | 84 | 29    | 1.0029050 | 42    | 1.0028883 | 67,538 B      |
+| 34    | 448 | 85 | 30    | 1.0029146 | 42    | 1.0028883 | 107,028 B     |
+
+kmlwe depends only on log2q, so it stays 42; kmsis creeps (26 → 30)
+and at 34 notes the MSIS factor sits within 1.4e-6 of the target —
+the pattern holds, but the margin is thin, and witness-bound growth
+(carry correction below) may cost another kmsis step. The codegen
+proof sizes run ~3–6% above the measured-size linear fit
+(21,032 + 2,451·notes) — the same bias as at notes ≤ 4 — so generator
+and fit agree on scaling: ≈2,450–2,500 B per added note. Experiment
+script: `tools/paramgen/spike_large_shapes.py`.
+
+**Tiering: a set per count vs tier sets.** A parameter set per
+active-note count 5..34 is 30 new sets. Generation is cheap; trust is
+not — the published-estimator run, F-5 negative tests, decoder
+fuzzing and external review all scale per set, and 30 sets is not a
+reviewable surface. Recommended instead: keep the four native sets
+(1–4 notes) and add tier sets at **6 / 10 / 18 / 34** notes, padding
+inactive slots with dummy (zero) notes up to the nearest tier — the
+statement machinery already treats inactive slots as zero commitments
+and witnesses. Four new sets, eight total. Padding waste is proof
+bytes and verify time only (dummy notes are not envelope outputs):
+a 5-note payment pads to tier 6 (+2,451 B ≈ +7%, fit-based); the
+worst steps sit just above a tier boundary — 11 notes → tier 18
+(+17,157 B ≈ +36%), 19 notes → tier 34 (+36,765 B ≈ +54%). If the
+natives were dropped, even the common 4-note payment would pad to
+tier 6 (36,988 B vs the 30,835 B measured native proof, ≈ +20%) —
+the natives stay. A tier at 26 is additive later if mid-size batches
+become common; nothing in the first four tiers precludes it.
+
+**Carry re-derivation — the part that does not scale mechanically.**
+The balance row is proven bit-by-bit with a running carry: per bit,
+carry' = (carry + fresh)/2 must stay in the carry alphabet, where
+fresh = public-bit terms (in [−2, 1]) plus the signed note bits. With
+≤ 2 inputs and ≤ 32 outputs, fresh ranges over [−34, 3] (today
+[−4, 3]). Closure of the recursion forces an alphabet [lo, hi] with
+lo ≤ −34 and hi ≥ 3; honest carries starting from carry_0 = 0 in fact
+stay within [−33, 3]. The current encoding family — carry =
+sum_{k<K} 2^k·b_k − 2^K·v over K+1 binary polynomials, plus their
+X-shifted copies implementing the (X−2)c term — represents exactly
+[−2^K, 2^K − 1]: K = 2 gives today's [−4, 3] with 3+3 polynomials.
+Covering −34 needs **K = 6**: alphabet [−64, 63], weights
+{1, 2, 4, 8, 16, 32, −64}, **7 carry polynomials + 7 shifted copies**
+(from 3+3), hence nbin = notes + 14 (48 at 34 notes) and witness
+columns 13·notes + 14. The encoding, the (X−2)c identity and the
+terminal-row pinning of the final carry go through verbatim at K = 6;
+a tighter 6-polynomial alphabet for [−33, 3] does not exist in this
+family, and inventing one is a new construction, not a spike item.
+Re-running the 34-note generator with the corrected nbin = 48
+(alpha 291 → 292) changed none of the headline outputs at printed
+precision — the differences are absorbed by the generator's stdev
+rounding — but the C-side relation dimensions do change. What must
+be **re-proven, not re-parameterized**: the no-wrap headroom
+argument. The README's "integer coefficients of the balance row have
+absolute value at most 14" is a 4-note constant. At 34 notes the
+balance row's carry coefficients reach |−2·(−64)| = 128 (from 8),
+the per-bit integer sums reach |n| ≤ 68 (from 8), and the products
+the LNP layer forms from this row grow accordingly; the lemma that a
+nonzero integer residue cannot hide behind reduction mod 12,289 must
+be re-derived with the new constants and its margin against q
+recomputed before any large shape is trusted.
+
+**Caps for 2-in/32-out (estimates, arithmetic shown).** Proof:
+codegen 107,028 B at 34 notes → `XDS_CPQ_MAX_PROOF` 32,768 →
+**131,072** (128 KiB; ~22% headroom over the codegen estimate, which
+itself runs ~3–6% above measured sizes at notes ≤ 4). Wire:
+107,028 + 2 inputs × 5,329 + 32 outputs × 1,529 + 22 = 166,636 B,
+plus the extra field at its 4,096 B cap → 170,732 B worst case →
+compact maxWire 65,536 → **196,608** (192 KiB; ~15% headroom over
+the worst-case estimate). Both stay under the generic
+`MAX_PQ_TX_SIZE` = 262,144 (256 KiB); Core's mirrored
+`PQ_COMPACT_MAX_PROOF_SIZE` must move with the module cap. Verify
+time is unmeasured at these sizes: the verifier's statement work
+scales with rows (3n+2, ×7.4) and columns (13n+6, ×7.7) from the
+4-note baseline of 50–117 ms, so a 34-note verify plausibly lands at
+~0.25–0.9 s. A per-block compact budget (already owed under F-4)
+becomes mandatory at these sizes, and the flat fee chosen for
+Stage 2 does not price it; both remain activation-gate items,
+unchanged by this spike. Route B (multiple proofs per transaction)
+stays dominated even at the raised caps: every sub-proof repays the
+~21 KB fixed base, so splitting a payment costs strictly more bytes
+and verify time than one tiered proof, besides needing a wire-format
+change.
+
+**Still owed for multi-output specifically:** production parameter
+sets for the four tiers (the spike ran the pattern; the real sets
+take the carry-corrected witness layout as input), the carry
+no-wrap re-proof, published-estimator runs for the new sets (they
+join the Stage 3 queue), F-5 negative tests and decoder fuzzing per
+new shape, and the external-review scope grows by the four sets.
+
 ## Tests run (standalone harness, `tests/CompactPQ/standalone/`)
 
 Raised-parameter build (gcc 13.3, GMP 6.3.0, MPFR 4.2.1, TARGET_AMD64):
@@ -243,12 +413,24 @@ before the Core test suite means anything again.
   regenerated parameter instances. Regeneration itself is done (F2
   above) using the generator's internal delta model, validated against
   the shipped boundary; the independent confirmation is still owed.
+  Stage 3 (above) prepared the complete estimator inputs and verified
+  the instance extraction against the internal model, but the
+  published estimator itself has not run — no SageMath in the build
+  environment and third-party code execution awaiting the maintainer's
+  go-ahead — so this item stays open.
 - External cryptographer review of the hardened fork (it now differs
   from upstream LaZer in the transcript; upstream disclosure of F1 is
   also still owed).
 - Byte-weighted fees, verify-once wiring, wallet exact-amount rule.
   (Decoder fuzzing and the `abort()` reachability audit are closed —
   see the Stage 1 gates section above.)
+- Multi-output hidden payments (32-output target, maintainer decision
+  2026-11-24): design spike done — see the multi-output section
+  above. Tiered parameter sets at 6/10/18/34 notes, carry
+  re-derivation at K = 6, caps `XDS_CPQ_MAX_PROOF` → 131,072 and
+  compact maxWire → 196,608. Implementation, the carry no-wrap
+  re-proof, per-set published estimation and per-shape tests are all
+  still owed; no code changed.
 - Schwartz–Zippel combiner challenge reuse: the vendored
   `___schwartz_zippel_accumulate2` reuses one challenge vector across
   all λ/2 repetitions — the same behaviour as upstream LaZer. Not a
