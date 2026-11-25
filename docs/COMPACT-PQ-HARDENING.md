@@ -901,8 +901,10 @@ before the Core test suite means anything again.
   environment and third-party code execution awaiting the maintainer's
   go-ahead — so this item stays open.
 - External cryptographer review of the hardened fork (it now differs
-  from upstream LaZer in the transcript; upstream disclosure of F1 is
-  also still owed).
+  from upstream LaZer in the transcript). Upstream disclosure of F1
+  was SENT 2026-11-24 (Steuer, cc Lyubashevsky, Seiler); the reply is
+  awaited. The F1(b) residual below postdates the letter and must be
+  included in a follow-up once the team responds.
 - Byte-weighted fees, wallet exact-amount rule. (Verify-once wiring
   landed in the Stage-2 prep section above, awaiting the MSI build.
   Decoder fuzzing and the `abort()` reachability audit are closed —
@@ -935,3 +937,132 @@ before the Core test suite means anything again.
   all λ/2 repetitions — the same behaviour as upstream LaZer. Not a
   demonstrated break; recorded as an open question to bundle with the
   F1 upstream disclosure.
+
+## F1(b) fix, verifier stack fix, Core serializer and activation-height fixes (2026-11-25)
+
+An independent review of this branch at `496c4c22` (MSI session,
+2026-11-25) returned a not-adoptable verdict. Four of its findings are
+fixed in this slice; the rest of the review's open items (unpinned
+LaZer, no executed PoC, fee policy, estimator) stand as recorded in
+"Still open" above.
+
+### F1(b): z3/z4 now bound into the transcript before V
+
+The Stage-1 F1 fix bound `h` before `mu`, and the vendored code
+already derived the Schwartz–Zippel combiner `V` from the post-`tg`
+hash. But that hash chained only the statement, `tB` (via `cseed`)
+and `tg` — never `z3`/`z4` themselves. A cheating prover could
+therefore fix `V` first and then solve the few combined SZ equations
+for short `z3`/`z4` that the verifier accepts for a false statement.
+The review confirmed the residual freedom empirically at the equation
+level: with shape1 constants, a lattice search finds an admissible
+`z4` at 0.06% of the verifier's bound. (The full forged proof was
+still not executed; the executed-PoC item in "Still open" now covers
+both F1 halves.)
+
+Fix (`external/compact-pq/lazer/src/lin-proofs.c`): a new static
+helper `__lnp_tbox_absorb_z34`, called by both `_lnp_tbox_prove` and
+`_lnp_tbox_verify` immediately after `hash0` is saved and before
+`tg` is absorbed. It absorbs the canonical encoding of `z3`, then
+`z4` (coefficients reduced mod q to the positive representative,
+encoded poly by poly with the uniform encoder) into the Fiat–Shamir
+state, so the post-`tg` hash — and hence `V` — depends on both
+responses. `hash0` deliberately keeps the pre-absorption state: it
+seeds the `Rprime` expansion, and `__lnp_tbox_check_z34` /
+`__lnp_tbox_compute_z34` (which end by setting `hash = cseed`) are
+untouched.
+
+Consequences, all verified in the standalone harness (gcc 13.3,
+assertions enabled):
+
+- All nine statement cases (4 native sets, tiers 6/10/18/34, padded
+  tier6) prove and verify ACCEPT. Sizes: mixed 30,835; shape1
+  23,345 (+1 vs the pinv-fix pin — the transcript change re-rolls
+  entropy-coded lengths; pin updated in `build.sh`); shape2 25,659;
+  shape3 28,617; tier6 36,848; tier6 padded 36,833; tier10 47,382;
+  tier18 65,925; tier34 103,675 (27,397 B under the 131,072 cap).
+- Every negative mode (tamper, fee, trunc, swap, dup, wamt) rejects
+  on natives, tiers and the production-mask cases; cross-tier replay
+  rejects in both directions at every tier boundary.
+- Production-distribution mask cases 10–15: all ACCEPT (24 fresh-mask
+  runs for each 1-note shape, 6 for the rest); negatives reject.
+- Cross-version: all 18 pre-fix fuzz seeds REJECT under the fixed
+  verifier (the spot-checked seed ACCEPTed under the pre-fix build).
+- `mixed_test` (24 cases, 220 checks): passes standalone against
+  regenerated KAT vectors (`tests/CompactPQ/mixed_vectors.h`,
+  regenerated 2026-11-25; every entry moved, as expected from a
+  transcript change). The September v1 block is retained.
+- Fuzzing (ASan/UBSan + trace-pc coverage, assertions on): fresh-seed
+  campaign after the fix — no crashes, no sanitizer reports, no
+  accepted mutants across the campaign runs.
+
+### Verifier stack: SZ accumulator frames moved to the heap
+
+`___schwartz_zippel_accumulate_z4` carried ~1.6 MB of stack at the
+34-note tier (the `svR` fast-path array plus the `INTVEC_T`/`INTMAT_T`
+buffers for `u_`, `V`, `vR_`, `vR`), and
+`___schwartz_zippel_accumulate_z3` carried ~2.9 MB in its `svR`
+array alone (λ × nex × d × 16 B at λ = 6, nex = 490, d = 64). The
+daemon's network handlers run on 1 MiB coroutine stacks, so a tier10+
+proof would overflow the stack during verification — a remote,
+unauthenticated crash once multi-output activates. (The standalone
+harness never saw this: its main-thread stack is 8 MiB.)
+
+Fix: in `accumulate_z4`, `u_`, `z4_`, `vRu`, `V`, `vR_`, `vR` are now
+heap-allocated (`intvec_alloc`/`intmat_alloc`, freed at function
+exit) and `svR` is `_alloc`'d inside the fast path and freed before
+it returns — mirroring `accumulate_z3`, whose other buffers upstream
+already heap-allocates; `accumulate_z3`'s `svR` got the same
+treatment. Remaining stack use in these functions is the fixed-size
+`Rprimei`/`Ri` rows (≤ 490 × 64 B) and small temporaries. Audited but
+left on the stack: `__lnp_tbox_compute_z34` / `__lnp_tbox_check_z34`
+coefficient vectors (~260 KB worst case at tier34) and
+`___schwartz_zippel_accumulate2`'s challenge vector (small multiples
+of the equation count). A stack-watermark test on the MSI build is
+still owed before activation.
+
+### Core serializer: compact outputs widened to 32
+
+`serializeCompactArray` in `src/CryptoNoteCore/CryptoNoteSerialization.cpp`
+hard-capped BOTH compact inputs and outputs at 2, while the semantic
+checks (`checkCompactPqSemantic`, package `shape()`) already allowed
+1–2 inputs / 1–32 outputs. Any multi-output compact transaction
+threw at first serialization/hash — the 32-output widening was dead
+in Core. The template now takes the bound as a parameter: inputs 2,
+outputs 32, matching the semantic shape. Edit-only here (no Core
+build in this environment); the MSI build remains the gate.
+
+### Activation height: judged at the carrying height everywhere
+
+Two sites judged compact activation at the local tip height
+(`getCurrentBlockchainHeight()`, i.e. the next block's height)
+instead of the height of the block carrying the transaction:
+
+- `Core::check_tx_semantic` applied the tip check also to
+  block-carried transactions (`keeped_by_block`), so the
+  activation-boundary block's validity depended on the node's sync
+  state. The tip check now applies only to pool admission; a pooled
+  transaction is carried by the next block, so the tip height is the
+  carrying height there.
+- `Blockchain::getPqTransactionFee` is called from block validation
+  (fee accounting) and gated compact transactions the same way. It
+  now takes an optional `validationHeight` (default `AT_TIP`, so
+  pool/RPC callers keep tip semantics); the block-validation caller
+  passes `block.height`.
+
+Block-carried compact transactions remain fully gated:
+`Blockchain::checkCompactPqInputs` already enforces
+`compactPqActive(block.height)` on both the validation path
+(block.height passed explicitly) and the reserve path in
+`pushTransaction`. Edit-only here, same MSI-build caveat.
+
+### What this slice does NOT change
+
+Activation stays OFF (`BUILD_COMPACT_PQ` default off, activation
+height unset). The branch is still not adoptable until: the MSI Core
+build compiles these Core edits and the Core test files pass; the
+published-estimator run happens; an external cryptographer reviews
+the fork; byte/verify-weighted fees and a per-block compact budget
+land (activation gates, per the maintainer's flat-fee-for-now
+decision). The conflicts with master / PR #56 / PR #57 noted by the
+review are untouched by this slice.

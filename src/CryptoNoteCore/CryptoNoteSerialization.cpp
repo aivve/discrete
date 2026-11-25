@@ -203,10 +203,10 @@ bool serialize(EllipticCurvePoint& ecPoint, Common::StringView name, CryptoNote:
 namespace CryptoNote {
 
 template<class T>
-static void serializeCompactArray(std::vector<T>& items, Common::StringView name, ISerializer& s) {
+static void serializeCompactArray(std::vector<T>& items, size_t maximum, Common::StringView name, ISerializer& s) {
   size_t n = items.size();
-  if (!s.beginArray(n, name) || n == 0 || n > 2)
-    throw std::runtime_error("compact input/output count outside [1,2]");
+  if (!s.beginArray(n, name) || n == 0 || n > maximum)
+    throw std::runtime_error("compact input/output count outside limit");
   if (s.type() == ISerializer::INPUT) items.resize(n);
   for (auto& item : items) s(item, "");
   s.endArray();
@@ -233,8 +233,9 @@ void serialize(TransactionPrefix& txP, ISerializer& serializer) {
   if (txP.txType == TX_COMPACT_PQ) serializer(txP.compactFee, "compact_fee");
   else if (serializer.type() == ISerializer::INPUT) txP.compactFee = 0;
   serializer(txP.unlockHeight, "unlock_height");
+  // Bounds match checkCompactPqSemantic's shape: 1-2 inputs, 1-32 outputs.
   const bool compact = txP.txType == TX_COMPACT_PQ;
-  if (compact) serializeCompactArray(txP.inputs, "vin", serializer);
+  if (compact) serializeCompactArray(txP.inputs, 2, "vin", serializer);
   else serializer(txP.inputs, "vin");
   if (serializer.type() == ISerializer::INPUT) {
     // Key-reference inputs travel without their key; give each one the key of
@@ -242,7 +243,7 @@ void serialize(TransactionPrefix& txP, ISerializer& serializer) {
     resolvePqKeyReferences(txP.inputs);
   }
   if (compact) {
-    serializeCompactArray(txP.outputs, "vout", serializer);
+    serializeCompactArray(txP.outputs, 32, "vout", serializer);
     serializeCompactBytes(txP.extra, 4096, "extra", serializer);
   } else {
     serializer(txP.outputs, "vout");
