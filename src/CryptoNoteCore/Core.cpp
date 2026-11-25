@@ -376,7 +376,14 @@ bool Core::check_tx_semantic(const Transaction& tx, const Crypto::Hash& txHash, 
       }
       return true;
     } else if (tx.txType == TX_COMPACT_PQ) {
-      if (!m_currency.compactPqActive(m_blockchain.getCurrentBlockchainHeight()) || !checkCompactPqSemantic(tx,&pqErr)) {
+      // Activation is judged at the height that carries the tx. For a
+      // pooled tx that is the next block (the current chain height);
+      // for a block-carried tx it is the block's own height, which
+      // Blockchain::checkCompactPqInputs enforces. Judging a
+      // block-carried tx at the local tip height instead made the
+      // activation-boundary block's validity depend on the node's
+      // sync state.
+      if ((!keeped_by_block && !m_currency.compactPqActive(m_blockchain.getCurrentBlockchainHeight())) || !checkCompactPqSemantic(tx,&pqErr)) {
         logger(ERROR) << "Compact PQ transaction rejected: " << pqErr;
         return false;
       }

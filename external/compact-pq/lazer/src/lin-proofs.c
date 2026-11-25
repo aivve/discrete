@@ -66,6 +66,9 @@ static void __lnp_tbox_compute_z34 (
     const lnp_tbox_params_t params);
 static int __lnp_tbox_check_z34 (uint8_t hash[32], polyvec_t z3, polyvec_t z4,
                                  polyvec_t tB, const lnp_tbox_params_t params);
+static void __lnp_tbox_absorb_z34 (uint8_t hash[32], polyvec_t z3,
+                                   polyvec_t z4,
+                                   const lnp_tbox_params_t params);
 static void ___schwartz_zippel_accumulate_beta3 (
     spolymat_ptr R2i[], spolyvec_ptr r1i[], poly_ptr r0i[],
     spolymat_ptr R2i2[], spolyvec_ptr r1i2[], poly_ptr r0i2[],
@@ -195,6 +198,68 @@ ___check_coeff0 (UNUSED spolymat_ptr Rprime2i[],
 {
 }
 #endif
+
+/* F1(b) fix (hardened fork): absorb one response vector into the
+   Fiat-Shamir state: coefficients reduced mod q to their positive
+   representative, encoded poly by poly with the uniform encoder. */
+static void
+__absorb_response_vec (shake128_state_t hstate, polyvec_t v,
+                       polyring_srcptr Rq, int_srcptr q,
+                       unsigned int log2q, unsigned int d)
+{
+  coder_state_t cstate;
+  polyvec_t zenc, zsub;
+  unsigned int i;
+  size_t outlen;
+  uint8_t out[CEIL (log2q * d, 8) + 1]; /* one poly */
+
+  polyvec_alloc (zenc, Rq, 256 / d);
+  polyvec_set (zenc, v);
+  polyvec_mod (zenc, zenc);
+  polyvec_redp (zenc, zenc);
+  for (i = 0; i < 256 / d; i++)
+    {
+      polyvec_get_subvec (zsub, zenc, i, 1, 1);
+      coder_enc_begin (cstate, out);
+      coder_enc_urandom3 (cstate, zsub, q, log2q);
+      coder_enc_end (cstate);
+      outlen = coder_get_offset (cstate);
+      ASSERT_ERR (outlen % 8 == 0);
+      ASSERT_ERR (outlen / 8 <= CEIL (log2q * d, 8) + 1);
+      outlen >>= 3; /* nbits to nbytes */
+      shake128_absorb (hstate, out, outlen);
+    }
+  polyvec_free (zenc);
+}
+
+/* F1(b) fix (hardened fork): bind z3 and z4 into the Fiat-Shamir
+   transcript. Prover and verifier call this right after hash0 is saved,
+   i.e. before tg is absorbed and before the Schwartz-Zippel combiner V
+   is expanded from the post-tg hash. Previously that hash chained only
+   the statement, tB (via cseed) and tg, never z3/z4, so a cheating
+   prover could fix V first and then solve the few combined SZ
+   equations for short z3/z4 that the verifier accepts for a false
+   statement. hash0 deliberately keeps the pre-absorption state: it
+   seeds the Rprime expansion and must not change. */
+static void
+__lnp_tbox_absorb_z34 (uint8_t hash[32], polyvec_t z3, polyvec_t z4,
+                       const lnp_tbox_params_t params)
+{
+  polyring_srcptr Rq = params->tbox->ring;
+  int_srcptr q = polyring_get_mod (Rq);
+  const unsigned int log2q = polyring_get_log2q (Rq);
+  const unsigned int d = polyring_get_deg (Rq);
+  shake128_state_t hstate;
+
+  shake128_init (hstate);
+  shake128_absorb (hstate, hash, 32);
+  if (params->nex > 0)
+    __absorb_response_vec (hstate, z3, Rq, q, log2q, d);
+  if (params->nprime > 0)
+    __absorb_response_vec (hstate, z4, Rq, q, log2q, d);
+  shake128_squeeze (hstate, hash, 32);
+  shake128_clear (hstate);
+}
 
 /*
  * hash hash of tA1, tB
@@ -352,6 +417,7 @@ _lnp_tbox_prove (uint8_t hash[32], polyvec_t tB, polyvec_t h, poly_t c,
                           params);
   STOPWATCH_STOP (stopwatch_lnp_tbox_prove_z34);
   memcpy (hash0, hash, 32); // save this level of FS hash for later
+  __lnp_tbox_absorb_z34 (hash, z3, z4, params); /* F1(b) fix */
 
   /* tB = (tB_,tg,t) */
 
@@ -1037,6 +1103,7 @@ _lnp_tbox_verify (uint8_t hash[32], polyvec_t h, poly_t c, polyvec_t z1,
       goto ret;
     }
   memcpy (hash0, hash, 32); // save this level of FS hash for later
+  __lnp_tbox_absorb_z34 (hash, z3, z4, params); /* F1(b) fix */
 
   /* check if h's coeffs 0 and d/2 are zero. */
   b = 0;
@@ -2892,12 +2959,18 @@ ___schwartz_zippel_accumulate_z4 (
   intvec_t row1;
 
   INT_T (tmp, 2 * Rq->q->nlimbs);
-  INTVEC_T (u_, nprime * d, Rq->q->nlimbs);
-  INTVEC_T (z4_, 256, Rq->q->nlimbs);
-  INTMAT_T (V, lambda, 256, Rq->q->nlimbs);
-  INTMAT_T (vR_, lambda, nprime * d, Rq->q->nlimbs);
-  INTMAT_T (vR, lambda, nprime * d, 2 * Rq->q->nlimbs);
-  INTVEC_T (vRu, lambda, 2 * Rq->q->nlimbs);
+  /* Stack fix (hardened fork): these buffers scale with nprime and
+     reached ~1.6 MB of stack at the 34-note tier (svR below included);
+     the daemon verifies on 1 MiB coroutine stacks. Heap-allocate them,
+     mirroring accumulate_z3. */
+  intvec_t u_, z4_, vRu;
+  intmat_t V, vR_, vR;
+  intvec_alloc (u_, nprime * d, Rq->q->nlimbs);
+  intvec_alloc (z4_, 256, Rq->q->nlimbs);
+  intmat_alloc (V, lambda, 256, Rq->q->nlimbs);
+  intmat_alloc (vR_, lambda, nprime * d, Rq->q->nlimbs);
+  intmat_alloc (vR, lambda, nprime * d, 2 * Rq->q->nlimbs);
+  intvec_alloc (vRu, lambda, 2 * Rq->q->nlimbs);
   intmat_urandom (V, q, log2q, gseed, dom);
 
   polymat_alloc (mat, Rq, nprime, MAX (m1, l));
@@ -2937,11 +3010,11 @@ ___schwartz_zippel_accumulate_z4 (
   if (Rq->q->nlimbs == 1 && 1) // XXX add condition on q
     {
       const limb_t sq = Rq->q->limbs[0];
-      __int128 svR[lambda * nprime * d];
+      __int128 *svR = _alloc (lambda * nprime * d * sizeof (__int128));
       __int128 *sacc;
       int64_t schal;
 
-      memset (&svR, 0, sizeof (svR));
+      memset (svR, 0, lambda * nprime * d * sizeof (__int128));
 
       for (i = 0; i < 256; i++)
         {
@@ -2977,6 +3050,8 @@ ___schwartz_zippel_accumulate_z4 (
               int_set_i64 (coeff2, svR[(k * nprime * d) + j] % sq);
             }
         }
+
+      _free (svR, lambda * nprime * d * sizeof (__int128));
     }
   else
     {
@@ -3223,6 +3298,12 @@ ___schwartz_zippel_accumulate_z4 (
     polymat_free (vRDm);
   polymat_free (vRpol);
   polymat_free (mat);
+  intvec_free (u_);
+  intvec_free (z4_);
+  intvec_free (vRu);
+  intmat_free (V);
+  intmat_free (vR_);
+  intmat_free (vR);
 }
 
 static void
@@ -3341,11 +3422,11 @@ ___schwartz_zippel_accumulate_z3 (
   if (Rq->q->nlimbs == 1 && 1) // XXX add condition on q
     {
       const limb_t sq = Rq->q->limbs[0];
-      __int128 svR[lambda * nex * d];
+      __int128 *svR = _alloc (lambda * nex * d * sizeof (__int128));
       __int128 *sacc;
       int64_t schal;
 
-      memset (&svR, 0, sizeof (svR));
+      memset (svR, 0, lambda * nex * d * sizeof (__int128));
 
       for (i = 0; i < 256; i++)
         {
@@ -3381,6 +3462,8 @@ ___schwartz_zippel_accumulate_z3 (
               int_set_i64 (coeff2, svR[(k * nex * d) + j] % sq);
             }
         }
+
+      _free (svR, lambda * nex * d * sizeof (__int128));
     }
   else
     {

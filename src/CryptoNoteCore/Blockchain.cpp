@@ -2137,7 +2137,7 @@ bool Blockchain::checkCompactPqInputs(const Transaction& tx,uint32_t* maxHeight,
   if(maxHeight)*maxHeight=highest;return true;
 }
 
-bool Blockchain::getPqTransactionFee(const Transaction& tx, uint64_t& fee) {
+bool Blockchain::getPqTransactionFee(const Transaction& tx, uint64_t& fee, uint32_t validationHeight) {
   std::lock_guard<decltype(m_blockchain_lock)> lk(m_blockchain_lock);
   if (isSwapTransaction(tx)) {
     std::string error;
@@ -2145,7 +2145,10 @@ bool Blockchain::getPqTransactionFee(const Transaction& tx, uint64_t& fee) {
       swapResolvedFee(tx, resolveSwapInputs(tx, getCurrentBlockchainHeight(), nullptr), fee, &error);
   }
   if(tx.txType==TX_COMPACT_PQ){
-    if(!m_currency.compactPqActive(getCurrentBlockchainHeight()) || !checkCompactPqSemantic(tx))return false;
+    // Judged at the carrying height (see check_tx_semantic): block
+    // validation passes the block's height, pool/RPC callers get the tip.
+    const uint32_t at=validationHeight==AT_TIP?getCurrentBlockchainHeight():validationHeight;
+    if(!m_currency.compactPqActive(at) || !checkCompactPqSemantic(tx))return false;
     fee=tx.compactFee;return true; // conservation is independently checked at input validation.
   }
   const uint64_t inAmount = pqReferencedInputAmount(tx);
@@ -2686,7 +2689,7 @@ bool Blockchain::pushBlock(const Block& blockData, const std::vector<Transaction
         (isPqTransfer(curTx.txType) || isSwapTransaction(curTx) || curTx.txType == TX_COMPACT_PQ);
       uint64_t fee = 0;
       if (pqOnlyInputs) {
-        if (!getPqTransactionFee(curTx, fee)) {
+        if (!getPqTransactionFee(curTx, fee, block.height)) {
           logger(INFO, BRIGHT_WHITE) << "Block " << blockHash
             << " has TX_PQ with invalid value balance: " << tx_id;
           bvc.m_verification_failed = true;
