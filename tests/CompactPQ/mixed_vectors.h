@@ -1,9 +1,11 @@
 #pragma once
 // Known-answer vectors for the HARDENED package, regenerated
-// 2026-11-24 after the shape1 and shape2 pinv fixes (see
-// docs/COMPACT-PQ-HARDENING.md, "Shape1 production-mask fix").
-// The shape2 correction moved only the five 2-note entries
-// (cases 2, 4, 6, 9, 10); all other entries are unchanged.
+// 2026-11-25 after the F1(b) transcript fix (z3/z4 absorbed before
+// the Schwartz-Zippel combiner is derived; see
+// docs/COMPACT-PQ-HARDENING.md, "F1(b) fix and verifier stack fix").
+// Every entry moved: the transcript change re-rolls all challenges.
+// (History: 2026-11-24 regeneration after the shape1/shape2 pinv
+// fixes moved only the affected entries then.)
 // Deterministic: mixed_test drives every case from one fixed PRNG
 // stream with test-only coins, so these constants are stable
 // across runs and platforms for the same package code. Only the
@@ -11,30 +13,30 @@
 // is asserted for count and every case for verify/negatives.
 struct CompactProofVector { size_t size; const char* sha3; };
 static const CompactProofVector compactProofVectors[] = {
-  {23347, "24e7d27eaa34783e294e259522b8e52f468a1efa15ba674255504c251e4ecd6a"},
-  {25660, "4dabfeb8aae2604a26a8a36b833d91ed63d4e1d53da0d96f6454745b34d86053"},
-  {23320, "7d782fefaeaa616cc05a92774a940220508f3ddf8d2360c562d7522604ba9044"},
-  {25652, "65eea3ee4cd9b36f102eb39218df6ef8cbdbc5385a55f9caacc352ad5f2d0a17"},
-  {28617, "30a5144b13232fc6e6a9b6f351862a807aa6cfcf7c8a16ae46f51ef4c7e23a94"},
-  {25647, "b59b452a7787a260846b87077b941563574034ef0f24bc7ae7e5f1df3d88dce2"},
-  {28619, "24baad84a3fc82668bbcff34fd1ad958218ecc3910b17c3588d2be5b6f233f94"},
-  {30833, "d33baa430bb3f18326c352d2e2aa521bad3d66999d9de7660f6be4a27b03b3dd"},
-  {25651, "e6ecf5192a7d4f9d17f08d31689d055a42f962469385d2f9b02b407c007b5117"},
-  {25646, "aedceaf1073e509880a34db9062cf90fee73a3d3a9bb5829828e7de2e3fb6659"},
-  {30852, "9e9b5e33f31121cb025cb2f8ae88723c562aca3d3e2d7b8880f040a7665c4ecc"},
-  {28607, "566ad993a7fe7089e84948c8bc9571a467cc91486411de391c68c4795bc527a9"},
-  {30862, "e120260a7f84725c5d6af7a4d794302f2ccc331e58bf34de331c4ae3ba5d9aa2"},
-  {30829, "a598384e3d212557de2b647be6a0a7f08ff93761690aa04273cd2f2086f95806"},
-  {30826, "2dc14ea4d1f485cd7352c1e5751312b8126ebff4ec155b79ac67b6b34a39b4b7"},
-  {30846, "f68b41ce8935269d3abf65e9d846e7984cea096ff6d0d1f76df9c7faf7f5a50e"},
-  {30851, "d07ad4aba81c0f8126180a68cd8932a415c1c4f7b63573cf874325a4922e2c3f"},
-  {30839, "8df1f8700a59de9a07c78023f20f4e5cd5d8f0acebb467058adb71e2346ddf64"},
-  {30843, "4c8831123d448d41adf1249e4e32b8ec4d937061291eb91fe6e2fef4b6299622"},
-  {30841, "3039aa671d6db81cdd832ee11ec2f195488a42883c2c7dec8105c545f35f3177"},
-  {30835, "a311f156e2ddf60ac152e6a5046904a1ebca1cecd1044ed736f57215f80d6302"},
-  {30846, "cf80f8c30d671e09ee0dde148908db4c241e23e9f26261dfd1899a4a87f8af8e"},
-  {30840, "8f8f217ec69a398bc48b8ede3de1c2b9c0c4f979cc4c8e78b749e10bec8c7d8f"},
-  {30845, "aadd90c9197b668c5873f6280c0523e2305fe92abf0afc1ff54fafbc9a1f0c81"},
+  {23348, "6216f1ec587bdbc27afbbe7f73618ff27a71c2cb553586e396207b9de1e2d492"},
+  {25660, "a42016697fdd868ed7afae2e58b2b14abef085f61a19a4475a4e3dc8e93aa637"},
+  {23342, "01ab981406d17078eebfa95b8614c2b6fd43130bcd43ca772bb46ed5f8618303"},
+  {25651, "e305c8197feaed52719b2d404a53a7b38bffe02d8609333cc4c7c38cfc4d2a99"},
+  {28618, "95342dc2b922685247e106119606ad84cc482a5ad9c4b6882182513c9cfb5006"},
+  {25638, "47871c1e602de5cd1433d140102e96154dd2e4f9b1456e0bb3513d1dcff9a58f"},
+  {28619, "0c34c0655c57dda3028d7ab0f59b80d7c70586b47de45cba4facef88d8f5db13"},
+  {30834, "30bd6cce4eb1d3b9005f6c51d423c914a0243d43d34e40f0031e025b196bfdc4"},
+  {25650, "82600abdb677f5ba6cdecb0098047f5404b517d2125034b04a85f7a40efadc24"},
+  {25647, "c99c8fdda9260c4709c2cf4c9ac3a588c4187f42de89c0ea042b91e63a03e14e"},
+  {30854, "6c1e706fa5d592331335d6438ca1c646c60c265299db82dfd94fcb4ac343db37"},
+  {28608, "c985c52fe2266133b7c12550d977a9ee2f454a89b3fff62076e31ebe8c180032"},
+  {30862, "b99b725106b507587df01a5580c8b6bea93374354c3bd73dd2ec4f38ade32373"},
+  {30830, "d765ad2ea7888d7953a4829ddec6dbb954edf49ee679acbb3ffc69052cd84181"},
+  {30827, "21429f1a2113ce6cf2f07f07205acd27a03738072a7aeb19b1db21e4e5d170dc"},
+  {30845, "9742847248b6c20904324d1b04b5185cf2d6c80938615cb05ed792cbe9615915"},
+  {30851, "218247ac876250d658e25a4130ba392b005982a99429106baf53a363c35198b1"},
+  {30840, "2632184e6ae0b42a538e0043d69b6c3a7df3d0a0b8fe335638f0cd481a82ad74"},
+  {30842, "078f7e9e98e835df979919d682ec97c1d0ff99572a268d0b7b03f2a39aa2a7cc"},
+  {30840, "993e90d02891f5ca932ec3bb24745227dd2714d922e1e83b99760330a28832fe"},
+  {30835, "84b63fd12fd45ccf839a8294e9ad1d2e3e923bc232d2447a4cb7584d99e8ae8b"},
+  {30845, "bbcd28e6182dcd99c9a000db5f90703940572f91edb74c3ddccb815b90859024"},
+  {30840, "45fce9ad01566fc12e5ce19a64f9c089146826f1322bb1d919c07b812144ef12"},
+  {30843, "4c6de3116c8b1bff88f7dea6a0eb69492ec538ae45e29e71373869f8bd112b76"},
 };
 
 // Frozen September (v1-era, pre-hardening) vectors, retained as a
