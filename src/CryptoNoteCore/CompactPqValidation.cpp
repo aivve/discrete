@@ -23,6 +23,9 @@ bool shape(const Transaction& tx,bool complete,std::string* e){
   for(const auto& input:tx.inputs){
     if(input.type()!=typeid(PqInput))return fail(e,"compact input is not PQ");
     const auto& i=boost::get<PqInput>(input);
+    // Grouped authorization (tag 0x13) is not part of this family: every
+    // compact input carries its own key and its own signature.
+    if(i.keyRef!=PQ_NO_KEY_REF)return fail(e,"compact input must carry its own key");
     if(i.authPub.size()!=PQ_AUTH_PUB_SIZE || i.rhoReveal.size()!=PQ_RHO_SIZE)return fail(e,"invalid PQ input fields");
   }
   for(const auto& out:tx.outputs){
