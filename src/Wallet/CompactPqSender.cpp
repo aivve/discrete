@@ -14,7 +14,10 @@ CompactPqSendResult buildCompactPqSend(const std::vector<CompactPqSpendInput>& a
   if(request.recipients.empty()||request.recipients.size()>32||request.unlockHeight||request.extra.size()>4096)
     throw std::runtime_error("compact payment requires 1 to 32 recipients, bounded extra and per-output locks");
   CompactPqSendResult result;
-  const auto floor=parameters::pqTxFeeFloor(parameters::MINIMUM_FEE,request.extra.size());
+  // The floor depends on the final shape; price the largest one this request
+  // can take (two inputs, every recipient plus change) so selection can never
+  // land below it.
+  const auto floor=parameters::compactPqFeeFloor(2,request.recipients.size()+1,request.extra.size());
   result.fee=request.explicitFee?request.explicitFee:floor;
   if(result.fee<floor)throw std::runtime_error("compact fee below consensus floor");
   for(const auto& output:request.recipients){

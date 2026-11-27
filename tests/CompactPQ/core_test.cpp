@@ -73,6 +73,38 @@ TEST(CompactCore,RealWireProofAndContext) {
   }
   std::cout<<"Core compact full transaction bytes: "<<bytes.size()<<"\n";
 }
+TEST(CompactCore,VerifyWeightFeeFloorAndFailedProofReplay) {
+  using namespace parameters;
+  EXPECT_EQ(compactPqVerifyWeight(1,1),1u);EXPECT_EQ(compactPqVerifyWeight(2,2),1u);
+  EXPECT_EQ(compactPqVerifyWeight(2,4),2u);EXPECT_EQ(compactPqVerifyWeight(2,8),4u);
+  EXPECT_EQ(compactPqVerifyWeight(2,16),10u);EXPECT_EQ(compactPqVerifyWeight(2,17),34u);
+  EXPECT_EQ(compactPqVerifyWeight(2,32),34u);
+  EXPECT_EQ(compactPqFeeFloor(2,2,0),MINIMUM_FEE);EXPECT_EQ(compactPqFeeFloor(2,32,0),34*MINIMUM_FEE);
+  EXPECT_EQ(compactPqFeeFloor(1,1,4096),MINIMUM_FEE+pqTxExtraSurcharge(MINIMUM_FEE,4096));
+  auto f=deposit();CompactPqDelta delta;std::string error;bool proofRejected=false;
+  EXPECT_EQ(compactPqVerifyWeightOf(f.tx),1u);
+  EXPECT_EQ(compactPqBlobsVerifyWeight({toBinaryArray(f.tx),toBinaryArray(f.tx),BinaryArray{1,2,3}}),2u);
+  // Corrupt one proof byte and re-sign, so every signature passes and the
+  // proof is what fails: that failure is attributable to the input owner.
+  auto bad=f.tx;bad.compactProof[bad.compactProof.size()/2]^=1;
+  for(size_t j=0;j<bad.inputs.size();j++){
+    CryptoPQ::Hash256 digest;ASSERT_TRUE(compactPqSigningDigest(bad,chain,j,digest));
+    bad.pqSignatures[j]=CryptoPQ::dsa_sign(keys.second,digest.data(),digest.size());
+  }
+  const auto before=compactPqVerificationWork();
+  EXPECT_FALSE(checkCompactPqInputs(bad,f.resolved,chain,1,delta,&error,&proofRejected));
+  EXPECT_TRUE(proofRejected);EXPECT_EQ(error,"compact amount proof rejected");
+  EXPECT_EQ(compactPqVerificationWork()-before,1u);
+  // A byte-identical replay is answered from the failure cache.
+  EXPECT_FALSE(checkCompactPqInputs(bad,f.resolved,chain,1,delta,&error,&proofRejected));
+  EXPECT_TRUE(proofRejected);EXPECT_EQ(compactPqVerificationWork()-before,1u);
+  // A bad signature never reaches the proof and is not evidence against the owner.
+  auto forged=bad;forged.pqSignatures[0][0]^=1;
+  EXPECT_FALSE(checkCompactPqInputs(forged,f.resolved,chain,1,delta,&error,&proofRejected));
+  EXPECT_FALSE(proofRejected);EXPECT_EQ(compactPqVerificationWork()-before,1u);
+  EXPECT_TRUE(checkCompactPqInputs(f.tx,f.resolved,chain,1,delta,&error,&proofRejected))<<error;
+  EXPECT_FALSE(proofRejected);
+}
 TEST(CompactCore,ActivationDefaultAndBoundary) {
   Logging::ConsoleLogger logger(Logging::ERROR);
   auto disabled=CurrencyBuilder(logger).currency();EXPECT_FALSE(disabled.compactPqActive(0));EXPECT_FALSE(disabled.compactPqActive(UINT32_MAX));

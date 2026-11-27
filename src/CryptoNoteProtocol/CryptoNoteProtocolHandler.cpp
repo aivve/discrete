@@ -39,6 +39,7 @@
 #include "CryptoNoteCore/CryptoNoteFormatUtils.h"
 #include "CryptoNoteCore/CryptoNoteTools.h"
 #include "CryptoNoteCore/PqValidation.h"
+#include "CryptoNoteCore/CompactPqValidation.h"
 #include "CryptoNoteCore/Currency.h"
 #include "CryptoNoteCore/VerificationContext.h"
 #include "CryptoNoteProtocol/SyncPowThreadCount.h"
@@ -354,6 +355,21 @@ int CryptoNoteProtocolHandler::handle_notify_new_block(int command, NOTIFY_NEW_B
     return 1;
   }
 
+  // A block's own transactions are verified (kept-by-block) BEFORE the block,
+  // its proof of work and its compact budget are checked. Bound the compact
+  // proof work a block can make us do up front, from the wire shapes alone.
+  {
+    std::vector<BinaryArray> blobs;
+    for (const auto& blob : arg.b.txs) blobs.push_back(asBinaryArray(blob));
+    const uint64_t weight = CryptoNote::compactPqBlobsVerifyWeight(blobs);
+    if (weight > m_currency.compactPqBlockVerifyBudget()) {
+      logger(Logging::INFO) << context << "Block carries " << weight
+                            << " compact verification units, over the per-block budget, dropping connection";
+      m_p2p->drop_connection(context, true);
+      return 1;
+    }
+  }
+
   for (auto tx_blob_it = arg.b.txs.begin(); tx_blob_it != arg.b.txs.end(); tx_blob_it++) {
     CryptoNote::tx_verification_context tvc = boost::value_initialized<decltype(tvc)>();
 
@@ -423,8 +439,10 @@ int CryptoNoteProtocolHandler::handle_notify_new_transactions(int command, NOTIF
                         << " as " << (arg.stem ? "stem" : "fluff");
       CryptoNote::tx_verification_context tvc = boost::value_initialized<decltype(tvc)>();
       const uint64_t proofWorkBefore = CryptoNote::freeRegPowEvaluationCount();
+      const uint64_t compactWorkBefore = CryptoNote::compactPqVerificationWork();
       m_core.handle_incoming_tx(transactionBinary, tvc, false);
       const uint64_t proofWorkSpent = CryptoNote::freeRegPowEvaluationCount() - proofWorkBefore;
+      const uint64_t compactWorkSpent = CryptoNote::compactPqVerificationWork() - compactWorkBefore;
       if (tvc.m_verification_failed) {
         logger(Logging::DEBUGGING) << context << "Transaction verification failed";
       }
@@ -438,6 +456,16 @@ int CryptoNoteProtocolHandler::handle_notify_new_transactions(int command, NOTIF
           logger(Logging::WARNING, Logging::BRIGHT_YELLOW) << context
             << "peer spent " << context.m_wasted_proof_work
             << " registration-proof verifications with nothing to show for them, dropping";
+          m_p2p->drop_connection(context, true);
+          return 1;
+        }
+      }
+      if (compactWorkSpent != 0 && !tvc.m_added_to_pool) {
+        context.m_wasted_compact_work += compactWorkSpent;
+        if (context.m_wasted_compact_work > CryptoNote::parameters::COMPACT_PQ_PEER_WORK_BUDGET) {
+          logger(Logging::WARNING, Logging::BRIGHT_YELLOW) << context
+            << "peer spent " << context.m_wasted_compact_work
+            << " compact-proof verification units with nothing to show for them, dropping";
           m_p2p->drop_connection(context, true);
           return 1;
         }
@@ -954,6 +982,12 @@ int CryptoNoteProtocolHandler::doPushLiteBlock(NOTIFY_NEW_LITE_BLOCK::request ar
    */
   if (need_txs.empty()) {
     context.m_pending_lite_block = boost::none;
+
+    if (CryptoNote::compactPqBlobsVerifyWeight(have_txs) > m_currency.compactPqBlockVerifyBudget()) {
+      logger(Logging::INFO) << context << "Lite block over the compact verification budget, dropping connection";
+      m_p2p->drop_connection(context, true);
+      return 1;
+    }
 
     for (auto transactionBinary : have_txs) {
       CryptoNote::tx_verification_context tvc = boost::value_initialized<decltype(tvc)>();

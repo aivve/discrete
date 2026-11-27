@@ -2099,6 +2099,19 @@ bool Blockchain::checkCompactPqInputs(const Transaction& tx,uint32_t* maxHeight,
   const uint32_t at=validationHeight==AT_TIP?getCurrentBlockchainHeight():validationHeight;
   if(at==0 || !compactPqSupported() || !m_currency.compactPqActive(at) || !checkCompactPqSemantic(tx))return false;
   std::vector<CompactPqResolvedInput> resolved;uint32_t highest=0;
+  resolveCompactPqInputs(tx,at,resolved,highest);
+  CompactPqDelta checked;std::string error;
+  const uint64_t floor=parameters::compactPqFeeFloor(tx.inputs.size(),tx.outputs.size(),tx.extra.size());
+  if(!CryptoNote::checkCompactPqInputs(tx,resolved,m_currency.genesisBlockHash(),floor,checked,&error))return false;
+  uint64_t reserve,next;
+  if(!m_db.getCompactReserve(reserve) || !compactPqNextReserve(reserve,checked,next) || next>m_currency.moneySupply())return false;
+  if(delta)*delta=std::move(checked);
+  if(maxHeight)*maxHeight=highest;return true;
+}
+
+void Blockchain::resolveCompactPqInputs(const Transaction& tx,uint32_t at,
+                                        std::vector<CompactPqResolvedInput>& resolved,uint32_t& highest) {
+  resolved.clear();highest=0;
   for(const auto& input:tx.inputs){
     const auto& i=boost::get<PqInput>(input);CompactPqResolvedInput r;r.prevTxid=i.prevTxid;r.prevOutIndex=i.prevOutIndex;
     uint32_t height;uint16_t slot;
@@ -2114,13 +2127,61 @@ bool Blockchain::checkCompactPqInputs(const Transaction& tx,uint32_t* maxHeight,
     }
     resolved.push_back(std::move(r));
   }
-  CompactPqDelta checked;std::string error;
-  const uint64_t floor=parameters::pqTxFeeFloor(parameters::MINIMUM_FEE,tx.extra.size());
-  if(!CryptoNote::checkCompactPqInputs(tx,resolved,m_currency.genesisBlockHash(),floor,checked,&error))return false;
-  uint64_t reserve,next;
-  if(!m_db.getCompactReserve(reserve) || !compactPqNextReserve(reserve,checked,next) || next>m_currency.moneySupply())return false;
-  if(delta)*delta=std::move(checked);
-  if(maxHeight)*maxHeight=highest;return true;
+}
+
+bool Blockchain::compactSpendCoolingDown(const Transaction& tx,uint32_t height) {
+  std::lock_guard<std::mutex> lk(m_compactCooldownLock);
+  for(const auto& input:tx.inputs){
+    if(input.type()!=typeid(PqInput))continue;
+    const auto it=m_compactCooldown.find(pqInputNullifierAsKeyImage(boost::get<PqInput>(input)));
+    if(it!=m_compactCooldown.end() && height<it->second)return true;
+  }
+  return false;
+}
+
+void Blockchain::coolDownCompactSpend(const Transaction& tx,uint32_t height) {
+  std::lock_guard<std::mutex> lk(m_compactCooldownLock);
+  for(const auto& input:tx.inputs){
+    if(input.type()!=typeid(PqInput))continue;
+    const auto key=pqInputNullifierAsKeyImage(boost::get<PqInput>(input));
+    const uint32_t until=height+parameters::COMPACT_PQ_FAILED_SPEND_COOLDOWN;
+    const auto it=m_compactCooldown.find(key);
+    if(it!=m_compactCooldown.end()){it->second=std::max(it->second,until);continue;}
+    // Bounded and FIFO-evicted, like the free-reg proof caches.
+    if(m_compactCooldownOrder.size()>=parameters::COMPACT_PQ_BAD_PROOF_CACHE_SIZE){
+      m_compactCooldown.erase(m_compactCooldownOrder.front());m_compactCooldownOrder.pop_front();
+    }
+    m_compactCooldown.emplace(key,until);m_compactCooldownOrder.push_back(key);
+  }
+}
+
+bool Blockchain::precheckCompactPq(const Transaction& tx) {
+  // Phase one, with NO lock held across the verification. Everything cheap
+  // first: activation and shape, the cool-down, then input resolution under a
+  // short lock of its own. Only then the signatures and the proof.
+  ++m_compactPrechecks;
+  std::vector<CompactPqResolvedInput> resolved;uint32_t at=0;
+  {
+    std::lock_guard<decltype(m_blockchain_lock)> lk(m_blockchain_lock);
+    at=getCurrentBlockchainHeight();
+    if(at==0 || !compactPqSupported() || !m_currency.compactPqActive(at) || !checkCompactPqSemantic(tx))return false;
+    uint32_t highest=0;resolveCompactPqInputs(tx,at,resolved,highest);
+  }
+  if(compactSpendCoolingDown(tx,at)){
+    logger(INFO,BRIGHT_WHITE)<<"compact spend refused: an input's last proof failed less than "
+                             <<parameters::COMPACT_PQ_FAILED_SPEND_COOLDOWN<<" blocks ago";
+    return false;
+  }
+  // No lock is held here, and none may be taken. Phase two re-resolves under
+  // the locks, so nothing read above is trusted across this gap.
+  CompactPqDelta checked;std::string error;bool proofRejected=false;
+  const uint64_t floor=parameters::compactPqFeeFloor(tx.inputs.size(),tx.outputs.size(),tx.extra.size());
+  if(!CryptoNote::checkCompactPqInputs(tx,resolved,m_currency.genesisBlockHash(),floor,checked,&error,&proofRejected)){
+    if(proofRejected)coolDownCompactSpend(tx,at);
+    logger(INFO,BRIGHT_WHITE)<<"compact transaction rejected at admission: "<<error;
+    return false;
+  }
+  return true;
 }
 
 bool Blockchain::getPqTransactionFee(const Transaction& tx, uint64_t& fee, uint32_t validationHeight) {
@@ -2563,6 +2624,19 @@ bool Blockchain::pushBlock(const Block& blockData, const std::vector<Transaction
       << " has wrong miner signature.";
     bvc.m_verification_failed = true;
     return false;
+  }
+
+  // Consensus: bound the compact-proof verification a block can demand before
+  // any of it is done. Weights depend on the wire shape alone.
+  {
+    uint64_t compactWeight = 0;
+    for (const auto& tx : transactions) compactWeight += compactPqVerifyWeightOf(tx);
+    if (compactWeight > m_currency.compactPqBlockVerifyBudget()) {
+      logger(INFO, BRIGHT_WHITE) << "Block " << blockHash << " exceeds the compact verification budget ("
+                                 << compactWeight << " > " << m_currency.compactPqBlockVerifyBudget() << ")";
+      bvc.m_verification_failed = true;
+      return false;
+    }
   }
 
   // Pre-compute values that are stable across map-full retries.
