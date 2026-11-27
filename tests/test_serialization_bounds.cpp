@@ -21,10 +21,13 @@
 #include <vector>
 
 #include "CryptoNote.h"
+#include "CryptoNoteConfig.h"
+#include "PqTxType.h"
 #include "CryptoNoteCore/CryptoNoteSerialization.h"
 #include "CryptoNoteCore/CryptoNoteTools.h"
 #include "Common/MemoryInputStream.h"
 #include "Common/StringOutputStream.h"
+#include "Common/VectorOutputStream.h"
 #include "Serialization/BinaryInputStreamSerializer.h"
 #include "Serialization/BinaryOutputStreamSerializer.h"
 #include "Serialization/SerializationOverloads.h"
@@ -236,6 +239,121 @@ TEST(SerializationBounds, TinyBlockBlobWithHugeTransactionCountIsRejected) {
   const auto start = std::chrono::steady_clock::now();
   EXPECT_FALSE(fromBinaryArray(block, BinaryArray(blob.begin(), blob.end())));
   EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(5));
+}
+
+// --- TX_COMPACT_PQ count limits ---------------------------------------------
+//
+// The compact family bounds its input and output counts in the serializer,
+// before allocation. Inputs stay at the relation's 2; outputs follow the
+// multi-output tiers (PQ_COMPACT_MAX_OUTPUTS = 32). The serializer used to
+// cap both at 2, so every 3+-output compact transaction failed to serialize
+// (toBinaryArray returned a truncated array and getObjectHash NULL_HASH).
+
+namespace {
+
+Transaction makeCompactTx(size_t inputs, size_t outputs) {
+  Transaction tx;
+  tx.version = TRANSACTION_VERSION_1;
+  tx.txType = TX_COMPACT_PQ;
+  tx.unlockHeight = 0;
+  tx.compactFee = 1000000;
+  for (size_t i = 0; i < inputs; ++i) {
+    PqInput in;
+    in.prevTxid = Crypto::Hash{};
+    in.prevTxid.data[0] = static_cast<uint8_t>(i + 1);
+    in.prevOutIndex = static_cast<uint32_t>(i);
+    in.authPub.assign(PQ_AUTH_PUB_SIZE, static_cast<uint8_t>(0x11 + i));
+    in.rhoReveal.assign(PQ_RHO_SIZE, static_cast<uint8_t>(0x22 + i));
+    tx.inputs.push_back(in);
+  }
+  for (size_t j = 0; j < outputs; ++j) {
+    PqCompactOutput o;
+    o.kemCt.assign(PQ_KEM_CIPHERTEXT_SIZE, static_cast<uint8_t>(j));
+    o.encPayload.assign(PQ_COMPACT_PAYLOAD_SIZE, static_cast<uint8_t>(j ^ 0x5a));
+    o.spendCommit.data[0] = static_cast<uint8_t>(j);
+    TransactionOutput out;
+    out.amount = 0;
+    out.target = o;
+    tx.outputs.push_back(out);
+  }
+  tx.compactProof.assign(64, 0xab);
+  tx.pqSignatures.resize(inputs);
+  return tx;
+}
+
+// Writes the TX_COMPACT_PQ wire layout field by field, without the count
+// checks, so the reader's bounds can be tested on otherwise valid bytes.
+BinaryArray writeCompactUnchecked(Transaction tx) {
+  BinaryArray ba;
+  Common::VectorOutputStream stream(ba);
+  BinaryOutputStreamSerializer s(stream);
+  s(tx.version, "version");
+  s(tx.txType, "tx_type");
+  s(tx.compactFee, "compact_fee");
+  s(tx.unlockHeight, "unlock_height");
+  size_t n = tx.inputs.size();
+  s.beginArray(n, "vin");
+  for (auto& input : tx.inputs) s(input, "");
+  s.endArray();
+  n = tx.outputs.size();
+  s.beginArray(n, "vout");
+  for (auto& output : tx.outputs) s(output, "");
+  s.endArray();
+  uint64_t extra = tx.extra.size();
+  s(extra, "extra");
+  uint64_t proof = tx.compactProof.size();
+  s(proof, "compact_proof");
+  s.binary(tx.compactProof.data(), tx.compactProof.size(), "compact_proof");
+  for (auto& sig : tx.pqSignatures) s.binary(sig.data(), sig.size(), "pq_sig");
+  return ba;
+}
+
+}  // namespace
+
+TEST(SerializationBounds, CompactTransactionWithMaximumOutputsRoundTrips) {
+  const Transaction tx = makeCompactTx(PQ_COMPACT_MAX_INPUTS, PQ_COMPACT_MAX_OUTPUTS);
+  BinaryArray blob;
+  ASSERT_TRUE(toBinaryArray(tx, blob));
+  // The unchecked writer reproduces the real serializer byte for byte, so the
+  // over-limit blobs below differ from valid ones only in their counts.
+  EXPECT_EQ(writeCompactUnchecked(tx), blob);
+
+  Transaction parsed;
+  ASSERT_TRUE(fromBinaryArray(parsed, blob));
+  EXPECT_EQ(parsed.inputs.size(), PQ_COMPACT_MAX_INPUTS);
+  ASSERT_EQ(parsed.outputs.size(), PQ_COMPACT_MAX_OUTPUTS);
+  EXPECT_EQ(boost::get<PqCompactOutput>(parsed.outputs.back().target).spendCommit.data[0],
+            static_cast<uint8_t>(PQ_COMPACT_MAX_OUTPUTS - 1));
+  EXPECT_EQ(toBinaryArray(parsed), blob);
+
+  Crypto::Hash hash;
+  ASSERT_TRUE(getObjectHash(tx, hash));
+  EXPECT_NE(hash, NULL_HASH);
+}
+
+TEST(SerializationBounds, CompactTransactionWithThreeOutputsRoundTrips) {
+  const Transaction tx = makeCompactTx(1, 3);
+  BinaryArray blob;
+  ASSERT_TRUE(toBinaryArray(tx, blob));
+  Transaction parsed;
+  ASSERT_TRUE(fromBinaryArray(parsed, blob));
+  EXPECT_EQ(parsed.outputs.size(), 3u);
+}
+
+TEST(SerializationBounds, CompactCountsBeyondLimitsAreRejected) {
+  BinaryArray blob;
+  EXPECT_FALSE(toBinaryArray(makeCompactTx(1, PQ_COMPACT_MAX_OUTPUTS + 1), blob));
+  blob.clear();
+  EXPECT_FALSE(toBinaryArray(makeCompactTx(PQ_COMPACT_MAX_INPUTS + 1, 1), blob));
+  blob.clear();
+  EXPECT_FALSE(toBinaryArray(makeCompactTx(1, 0), blob));
+
+  Transaction parsed;
+  EXPECT_FALSE(fromBinaryArray(parsed, writeCompactUnchecked(makeCompactTx(1, PQ_COMPACT_MAX_OUTPUTS + 1))));
+  EXPECT_FALSE(fromBinaryArray(parsed, writeCompactUnchecked(makeCompactTx(PQ_COMPACT_MAX_INPUTS + 1, 1))));
+  EXPECT_FALSE(fromBinaryArray(parsed, writeCompactUnchecked(makeCompactTx(1, 0))));
+  // Control: the same writer at the limit is accepted.
+  EXPECT_TRUE(fromBinaryArray(parsed, writeCompactUnchecked(makeCompactTx(PQ_COMPACT_MAX_INPUTS, PQ_COMPACT_MAX_OUTPUTS))));
 }
 
 int main(int argc, char** argv) {

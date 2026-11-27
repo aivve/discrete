@@ -233,9 +233,9 @@ void serialize(TransactionPrefix& txP, ISerializer& serializer) {
   if (txP.txType == TX_COMPACT_PQ) serializer(txP.compactFee, "compact_fee");
   else if (serializer.type() == ISerializer::INPUT) txP.compactFee = 0;
   serializer(txP.unlockHeight, "unlock_height");
-  // Bounds match checkCompactPqSemantic's shape: 1-2 inputs, 1-32 outputs.
+  // Bounds match checkCompactPqSemantic's shape (CompactPqValidation.cpp).
   const bool compact = txP.txType == TX_COMPACT_PQ;
-  if (compact) serializeCompactArray(txP.inputs, 2, "vin", serializer);
+  if (compact) serializeCompactArray(txP.inputs, PQ_COMPACT_MAX_INPUTS, "vin", serializer);
   else serializer(txP.inputs, "vin");
   if (serializer.type() == ISerializer::INPUT) {
     // Key-reference inputs travel without their key; give each one the key of
@@ -243,7 +243,7 @@ void serialize(TransactionPrefix& txP, ISerializer& serializer) {
     resolvePqKeyReferences(txP.inputs);
   }
   if (compact) {
-    serializeCompactArray(txP.outputs, 32, "vout", serializer);
+    serializeCompactArray(txP.outputs, PQ_COMPACT_MAX_OUTPUTS, "vout", serializer);
     serializeCompactBytes(txP.extra, 4096, "extra", serializer);
   } else {
     serializer(txP.outputs, "vout");
