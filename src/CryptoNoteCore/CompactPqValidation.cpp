@@ -18,7 +18,7 @@ bool fail(std::string* e,const char* text){if(e)*e=text;return false;}
 bool shape(const Transaction& tx,bool complete,std::string* e){
   if(tx.version!=TRANSACTION_VERSION_1 || tx.txType!=TX_COMPACT_PQ || tx.unlockHeight!=0)
     return fail(e,"invalid compact family/version/unlock");
-  if(tx.inputs.empty() || tx.inputs.size()>2 || tx.outputs.empty() || tx.outputs.size()>32 || tx.extra.size()>4096)
+  if(tx.inputs.empty() || tx.inputs.size()>PQ_COMPACT_MAX_INPUTS || tx.outputs.empty() || tx.outputs.size()>PQ_COMPACT_MAX_OUTPUTS || tx.extra.size()>4096)
     return fail(e,"compact counts or extra outside limits");
   for(const auto& input:tx.inputs){
     if(input.type()!=typeid(PqInput))return fail(e,"compact input is not PQ");

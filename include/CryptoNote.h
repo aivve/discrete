@@ -95,6 +95,8 @@ struct PqOutput {
 constexpr size_t PQ_COMPACT_COMMITMENT_SIZE = 336;
 constexpr size_t PQ_COMPACT_PAYLOAD_SIZE = 64;
 constexpr size_t PQ_COMPACT_MAX_PROOF_SIZE = 131072; // mirrors XDS_CPQ_MAX_PROOF (multi-output tiers, Stage 2)
+constexpr size_t PQ_COMPACT_MAX_INPUTS = 2;   // mirrors XDS_CPQ_MAX_INPUTS
+constexpr size_t PQ_COMPACT_MAX_OUTPUTS = 32; // mirrors XDS_CPQ_MAX_OUTPUTS
 struct PqCompactOutput {
   std::array<uint8_t, PQ_COMPACT_COMMITMENT_SIZE> amountCommitment{};
   std::vector<uint8_t> kemCt;
