@@ -263,6 +263,44 @@ const size_t   FREE_REG_BAD_PROOF_CACHE_SIZE                = 8192;
 // verified proofs do not count against the budget — only wasted work does.
 const size_t   FREE_REG_PEER_WORK_BUDGET                    = 32;
 
+// ─── Compact confidential amounts (TX_COMPACT_PQ): verification cost model ──
+// Verifying a compact amount proof is by far the most expensive thing a
+// transaction can make a node do, and the cost grows with the parameter tier
+// that the note count selects (CompactPQ/mixed_proof.c layout_for: <= 4 notes
+// native, then tiers 6/10/18/34). One weight unit is one native verification;
+// the tier weights follow the measured AVX2-backend verify times (tier6 160 ms,
+// tier10 314 ms, tier18 790 ms, tier34 2.7 s, i.e. ~80 ms per unit). The note
+// count is taken from the transaction (inputs + outputs), an upper bound on the
+// active notes, so the weight is fixed by the wire shape alone.
+//
+// Consensus: the compact fee floor is MINIMUM_FEE per unit plus the tx_extra
+// surcharge, and a block carries at most PQ_COMPACT_BLOCK_VERIFY_BUDGET units.
+// Calibration gate: both are pinned against the AVX2 backend; re-measure on the
+// generic backend Core builds by default before any activation height is set.
+constexpr uint32_t compactPqVerifyWeight(size_t inputs, size_t outputs) {
+  return inputs + outputs <= 4 ? 1 : inputs + outputs <= 6 ? 2 : inputs + outputs <= 10 ? 4 :
+         inputs + outputs <= 18 ? 10 : 34;
+}
+inline uint64_t compactPqFeeFloor(size_t inputs, size_t outputs, uint64_t extraSize) {
+  return MINIMUM_FEE * compactPqVerifyWeight(inputs, outputs) + pqTxExtraSurcharge(MINIMUM_FEE, extraSize);
+}
+const uint32_t PQ_COMPACT_BLOCK_VERIFY_BUDGET               = 40;
+static_assert(PQ_COMPACT_BLOCK_VERIFY_BUDGET >= compactPqVerifyWeight(2, 32),
+              "a block must be able to carry one compact transaction of the largest shape");
+
+// Node-local anti-DoS for compact proofs, not consensus. Mirrors TX_FREE_REG:
+// the proof is verified at admission with no lock held, byte-identical failures
+// are remembered, and a peer that makes us verify proofs that land nothing is
+// dropped once the wasted weight passes COMPACT_PQ_PEER_WORK_BUDGET. Junk is
+// not free to re-sign either: proofs are checked only after every input's
+// ML-DSA signature, so a failing proof is evidence against the owner of those
+// outpoints, and further admissions spending them are refused for
+// COMPACT_PQ_FAILED_SPEND_COOLDOWN blocks (blocks still carry them; this gates
+// relay only).
+const size_t   COMPACT_PQ_BAD_PROOF_CACHE_SIZE              = 4096;
+const uint64_t COMPACT_PQ_PEER_WORK_BUDGET                  = 68;   // two tier-34 verifications
+const uint32_t COMPACT_PQ_FAILED_SPEND_COOLDOWN             = 40;   // blocks, ~1 hour
+
 // ─── DiscretePower (signature-tape proof of work) ────────────────────────────
 // Consensus PoW. Every candidate carries exactly one ML-DSA-65 signature which is
 // padded to a 3312-byte "tape" and injected, 8 bytes at a time, throughout a

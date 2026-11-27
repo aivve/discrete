@@ -5,6 +5,7 @@
 #include "CryptoNoteCore/MinerConfig.h"
 #include "CryptoNoteCore/CryptoNoteTools.h"
 #include "CryptoNoteCore/CryptoNoteFormatUtils.h"
+#include "CryptoNoteCore/CompactPqValidation.h"
 #include "Logging/ConsoleLogger.h"
 #include "System/Dispatcher.h"
 #include "../TestGenerator/TestGenerator.h"
@@ -311,6 +312,58 @@ TEST(CompactChain,V2AndHiddenTransfersShareBlocksAndRecover){
     if(!pooled)ASSERT_TRUE(admit(*core,tx));
   }
   ASSERT_TRUE(mine(*core,currency,gen,miner,timestamp,{deposit,ordinary.tx}));EXPECT_EQ(reserve(*core),hidden);
+  ASSERT_TRUE(core->deinit());
+}
+TEST(CompactChain,BlockVerifyBudgetTemplateAndAdmissionCooldown){
+  Logging::ConsoleLogger logger(Logging::ERROR);
+  const auto currency=CurrencyBuilder(logger).testnet(true).compactPqActivationHeight(15)
+      .compactPqBlockVerifyBudget(1).currency();
+  auto path=std::filesystem::temp_directory_path()/(std::string("compact-budget-")+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  ASSERT_TRUE(std::filesystem::create_directory(path));
+  CoreConfig config;config.configFolder=path.string();MinerConfig minerConfig;System::Dispatcher dispatcher;
+  auto core=std::make_unique<Core>(currency,nullptr,logger,dispatcher);ASSERT_TRUE(core->init(config,minerConfig,false));
+  test_generator gen(currency);gen.setBlockchain(&core->get_blockchain_storage());AccountBase miner;miner.generate();
+  const auto chain=currency.genesisBlockHash();Block genesis;ASSERT_TRUE(core->getBlockByHash(chain,genesis));
+  std::vector<size_t> sizes;gen.addBlock(genesis,0,0,sizes,0);
+  uint64_t timestamp=static_cast<uint64_t>(std::time(nullptr))-86400;const auto step=currency.difficultyTarget()*10;
+  for(unsigned i=0;i<14;++i){ASSERT_TRUE(mine(*core,currency,gen,miner,timestamp));timestamp+=step;}
+  const auto owner=derivePqWalletKeys(CryptoPQ::SeedMaster{{105}});
+  PqInputAuth minerAuth;minerAuth.spendPub=miner.pqSpendPk();minerAuth.spendSk=miner.pqSpendSk();
+  const uint64_t fee=50;
+  auto deposit=[&](uint32_t height){
+    Block block;if(!core->getBlockByHash(core->getBlockIdByHeight(height),block))throw std::runtime_error("block");
+    CompactPqSpendInput funding;funding.source={getObjectHash(block.baseTransaction),0,block.baseTransaction.outputs[0],true,true};
+    funding.opening.amount=block.baseTransaction.outputs[0].amount;funding.opening.rho=CryptoPQ::coinbaseRho(miner.pqSpendPk(),height,0);
+    return buildCompactPqTransaction({funding},{{{owner.viewPub,owner.spendPub,funding.opening.amount-fee,44,17},true}},{minerAuth},chain,fee);
+  };
+  const auto a=deposit(1),b=deposit(2),c=deposit(3);
+  ASSERT_EQ(parameters::compactPqVerifyWeight(a.inputs.size(),a.outputs.size()),1u);
+  const auto prechecks=core->get_blockchain_storage().compactPrecheckCount();
+  ASSERT_TRUE(admit(*core,a));ASSERT_TRUE(admit(*core,b));
+  EXPECT_EQ(core->get_blockchain_storage().compactPrecheckCount(),prechecks+2);
+  // The miner template respects the budget: one of the two pooled compact txs.
+  {
+    Block tmpl;Difficulty difficulty=0;uint32_t height=0;
+    ASSERT_TRUE(core->get_block_template_pq(tmpl,miner.pqViewPk(),miner.pqSpendPk(),difficulty,height,BinaryArray()));
+    EXPECT_EQ(tmpl.transactionHashes.size(),1u);
+  }
+  // Consensus: a block carrying both exceeds the budget and is invalid.
+  const auto tip=core->get_tail_id();
+  EXPECT_FALSE(mine(*core,currency,gen,miner,timestamp,{a,b}));EXPECT_EQ(core->get_tail_id(),tip);
+  ASSERT_TRUE(mine(*core,currency,gen,miner,timestamp,{a}));timestamp+=step;
+  // A proof that fails behind valid signatures is rejected at admission, and the
+  // spent outpoint is then refused at admission even with an honest proof ...
+  auto bad=c;bad.compactProof[bad.compactProof.size()/2]^=1;
+  CryptoPQ::Hash256 digest;ASSERT_TRUE(compactPqSigningDigest(bad,chain,0,digest));
+  bad.pqSignatures[0]=CryptoPQ::dsa_sign(minerAuth.spendSk,digest.data(),digest.size());
+  const auto work=compactPqVerificationWork();
+  EXPECT_FALSE(admit(*core,bad));EXPECT_EQ(compactPqVerificationWork()-work,1u);
+  EXPECT_FALSE(admit(*core,c));EXPECT_EQ(compactPqVerificationWork()-work,1u);
+  // ... while blocks are never judged by the cool-down: a block's own
+  // transactions arrive kept-by-block (the P2P NOTIFY_NEW_BLOCK path), skip
+  // phase one, and are fully verified by block validation instead.
+  {tx_verification_context tvc{};ASSERT_TRUE(core->handle_incoming_tx(toBinaryArray(c),tvc,true));EXPECT_FALSE(tvc.m_verification_failed);}
+  ASSERT_TRUE(mine(*core,currency,gen,miner,timestamp,{c}));timestamp+=step;
   ASSERT_TRUE(core->deinit());
 }
 TEST(CompactChain,CompetingForkRestoresReserveAndHiddenInputs){

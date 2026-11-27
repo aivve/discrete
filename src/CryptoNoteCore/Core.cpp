@@ -226,6 +226,17 @@ size_t Core::addChain(const std::vector<const IBlock*>& chain) {
   size_t blocksCounter = 0;
 
   for (const IBlock* block : chain) {
+    // Same pre-pass as NOTIFY_NEW_BLOCK: refuse a block whose attached compact
+    // proofs exceed the budget before verifying any of them.
+    uint64_t compactWeight = 0;
+    for (size_t txNumber = 0; txNumber < block->getTransactionCount(); ++txNumber) {
+      compactWeight += compactPqVerifyWeightOf(block->getTransaction(txNumber));
+    }
+    if (compactWeight > m_currency.compactPqBlockVerifyBudget()) {
+      logger(ERROR, BRIGHT_RED) << "Core::addChain() block " << blocksCounter << "/" << chain.size()
+                                << " exceeds the compact verification budget";
+      break;
+    }
     bool allTransactionsAdded = true;
     for (size_t txNumber = 0; txNumber < block->getTransactionCount(); ++txNumber) {
       const Transaction& tx = block->getTransaction(txNumber);
@@ -1338,6 +1349,17 @@ bool Core::handleIncomingTransaction(const Transaction& tx, const Crypto::Hash& 
   if (!keptByBlock && tx.version >= TRANSACTION_VERSION_1 && tx.txType == TX_FREE_REG) {
     if (!m_blockchain.precheckFreeRegPow(tx)) {
       logger(INFO) << "free-reg registration proof rejected for tx " << txHash;
+      tvc.m_verification_failed = true;
+      return false;
+    }
+  }
+
+  // Phase one of TX_COMPACT_PQ admission, for the same reason and with the same
+  // exemption: a compact proof costs up to seconds of CPU, so it is verified
+  // here, before add_new_tx() takes the mempool and blockchain locks.
+  if (!keptByBlock && tx.version >= TRANSACTION_VERSION_1 && tx.txType == TX_COMPACT_PQ) {
+    if (!m_blockchain.precheckCompactPq(tx)) {
+      logger(INFO) << "compact transaction rejected at admission: " << txHash;
       tvc.m_verification_failed = true;
       return false;
     }

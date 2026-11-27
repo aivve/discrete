@@ -64,6 +64,9 @@ struct CryptoNoteConnectionContext {
   // peer nothing, so the imbalance is metered and the connection is dropped once
   // it goes past parameters::FREE_REG_PEER_WORK_BUDGET.
   uint64_t m_wasted_proof_work = 0;
+  // The same meter for compact amount proofs, in compactPqVerifyWeight units,
+  // against parameters::COMPACT_PQ_PEER_WORK_BUDGET.
+  uint64_t m_wasted_compact_work = 0;
 };
 
 inline std::string get_protocol_state_string(CryptoNoteConnectionContext::state s) {

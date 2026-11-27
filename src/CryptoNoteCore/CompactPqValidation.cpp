@@ -9,6 +9,8 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
+#include <deque>
 #ifdef DISCRETE_COMPACT_PQ
 #include "CompactPQ/transaction.h"
 #endif
@@ -72,6 +74,12 @@ CryptoPQ::Hash256 prefixHash(const Transaction& tx,const Crypto::Hash& chain){
 // cached; they are recomputed on every call. Bounded LRU, 1024 entries,
 // mutex-guarded (the wallet builder reaches this path without the blockchain
 // lock). No consensus-visible behaviour change.
+thread_local uint64_t g_compactVerificationWork=0;
+// Failures, keyed exactly like successes. A byte-identical replay of a proof
+// that already failed costs one hash instead of a verification. FIFO-bounded.
+std::mutex badMutex;
+std::unordered_set<std::string> badIndex;
+std::deque<std::string> badOrder;
 bool compactProofVerifiedOnce(const xds_cpq_statement& s,const std::vector<uint8_t>& proof){
   static constexpr size_t cacheCapacity=1024;
   static std::mutex cacheMutex;
@@ -99,7 +107,19 @@ bool compactProofVerifiedOnce(const xds_cpq_statement& s,const std::vector<uint8
       return true;
     }
   }
-  if(xds_cpq_verify(&s,proof.data(),proof.size())!=XDS_CPQ_OK)return false;
+  {
+    std::lock_guard<std::mutex> lock(badMutex);
+    if(badIndex.count(key))return false;
+  }
+  g_compactVerificationWork+=parameters::compactPqVerifyWeight(s.input_count,s.output_count);
+  if(xds_cpq_verify(&s,proof.data(),proof.size())!=XDS_CPQ_OK){
+    std::lock_guard<std::mutex> lock(badMutex);
+    if(badIndex.insert(key).second){
+      badOrder.push_back(key);
+      if(badOrder.size()>parameters::COMPACT_PQ_BAD_PROOF_CACHE_SIZE){badIndex.erase(badOrder.front());badOrder.pop_front();}
+    }
+    return false;
+  }
   std::lock_guard<std::mutex> lock(cacheMutex);
   if(cacheIndex.find(key)==cacheIndex.end()){
     if(cacheOrder.size()>=cacheCapacity){
@@ -156,6 +176,22 @@ bool compactPqSupported(){
   return false;
 #endif
 }
+uint64_t compactPqVerifyWeightOf(const Transaction& tx){
+  if(tx.version<TRANSACTION_VERSION_1 || tx.txType!=TX_COMPACT_PQ)return 0;
+  return parameters::compactPqVerifyWeight(tx.inputs.size(),tx.outputs.size());
+}
+uint64_t compactPqBlobsVerifyWeight(const std::vector<BinaryArray>& blobs){
+  uint64_t weight=0;
+  for(const auto& blob:blobs){Transaction tx;if(fromBinaryArray(tx,blob))weight+=compactPqVerifyWeightOf(tx);}
+  return weight;
+}
+uint64_t compactPqVerificationWork(){
+#ifdef DISCRETE_COMPACT_PQ
+  return g_compactVerificationWork;
+#else
+  return 0;
+#endif
+}
 bool checkCompactPqSemantic(const Transaction& tx,std::string* e){
   if(!compactPqSupported())return fail(e,"compact backend not built");
   if(!shape(tx,true,e))return false;
@@ -173,7 +209,8 @@ bool compactPqSigningDigest(const Transaction& tx,const Crypto::Hash& chain,size
   digest=CryptoPQ::sha3_256(b.data(),b.size());return true;
 }
 bool checkCompactPqInputs(const Transaction& tx,const std::vector<CompactPqResolvedInput>& resolved,
- const Crypto::Hash& chain,uint64_t floor,CompactPqDelta& out,std::string* e){
+ const Crypto::Hash& chain,uint64_t floor,CompactPqDelta& out,std::string* e,bool* proofRejected){
+  if(proofRejected)*proofRejected=false;
 #ifdef DISCRETE_COMPACT_PQ
   if(!checkCompactPqSemantic(tx,e) || tx.compactFee<floor)return fail(e,"compact shape or fee rejected");
   xds_cpq_statement s{};if(!statement(tx,resolved,chain,s,e))return false;
@@ -185,7 +222,12 @@ bool checkCompactPqInputs(const Transaction& tx,const std::vector<CompactPqResol
     if(!compactPqSigningDigest(tx,chain,j,digest) || !CryptoPQ::dsa_verify(key,digest.data(),digest.size(),tx.pqSignatures[j]))return fail(e,"compact ML-DSA signature rejected");
     auto nf=CryptoPQ::nullifier(key,rho,ref,i.prevOutIndex);Crypto::Hash hash;std::copy(nf.begin(),nf.end(),hash.data);delta.nullifiers.push_back(hash);
   }
-  if(!compactProofVerifiedOnce(s,tx.compactProof))return fail(e,"compact amount proof rejected");
+  // Every input signature verified above, so a failure here was produced by
+  // the owners of these outpoints (the signatures cover the proof bytes).
+  if(!compactProofVerifiedOnce(s,tx.compactProof)){
+    if(proofRejected)*proofRejected=true;
+    return fail(e,"compact amount proof rejected");
+  }
   out=std::move(delta);return true;
 #else
   return fail(e,"compact backend not built");

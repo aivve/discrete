@@ -89,6 +89,9 @@ bool getPqAccountRegistrationId(const Transaction& tx, Crypto::Hash& accountId) 
       if (tx.version >= TRANSACTION_VERSION_1 && tx.txType == TX_FREE_REG) {
         ++m_freeRegCount;
       }
+      if (tx.version >= TRANSACTION_VERSION_1 && tx.txType == TX_COMPACT_PQ) {
+        m_compactWeight += parameters::compactPqVerifyWeight(tx.inputs.size(), tx.outputs.size());
+      }
 
       m_txHashes.push_back(txid);
       return true;
@@ -97,6 +100,9 @@ bool getPqAccountRegistrationId(const Transaction& tx, Crypto::Hash& accountId) 
     const std::vector<Crypto::Hash>& getTransactions() const {
       return m_txHashes;
     }
+
+    explicit BlockTemplate(uint64_t compactBudget = parameters::PQ_COMPACT_BLOCK_VERIFY_BUDGET)
+      : m_compactBudget(compactBudget) {}
 
   private:
 
@@ -117,12 +123,18 @@ bool getPqAccountRegistrationId(const Transaction& tx, Crypto::Hash& accountId) 
           m_freeRegCount >= parameters::FREE_REG_PER_BLOCK) {
         return false;
       }
+      if (tx.version >= TRANSACTION_VERSION_1 && tx.txType == TX_COMPACT_PQ &&
+          m_compactWeight + parameters::compactPqVerifyWeight(tx.inputs.size(), tx.outputs.size()) > m_compactBudget) {
+        return false;
+      }
       return true;
     }
     
     std::unordered_set<Crypto::KeyImage> m_keyImages;
     std::unordered_set<Crypto::Hash> m_pqAccountRegistrations;
     size_t m_freeRegCount = 0;
+    uint64_t m_compactWeight = 0;
+    uint64_t m_compactBudget;
     std::set<std::pair<uint64_t, uint64_t>> m_usedOutputs;
     std::vector<Crypto::Hash> m_txHashes;
   };
@@ -510,7 +522,7 @@ bool getPqAccountRegistrationId(const Transaction& tx, Crypto::Hash& accountId) 
       if (ready) freshlyValidated.insert(txd.id);
     }
 
-    BlockTemplate blockTemplate;
+    BlockTemplate blockTemplate(m_currency.compactPqBlockVerifyBudget());
 
     for (auto i = m_fee_index.begin(); i != m_fee_index.end(); ++i) {
       const auto& txd = *i;

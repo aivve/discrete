@@ -120,6 +120,18 @@ namespace CryptoNote {
     // Shape must already have been validated (Core::check_tx_semantic).
     bool precheckFreeRegPow(const Transaction& tx);
 
+    // Phase one of TX_COMPACT_PQ admission, the same split as precheckFreeRegPow:
+    // inputs are resolved under a short chain lock, then every ML-DSA signature
+    // and the amount proof are verified with NO lock held. Phase two
+    // (checkCompactPqInputs, under the locks) re-resolves and reuses the proof
+    // verdict through the verify-once cache. A proof that fails after its
+    // signatures verified puts the spent outpoints on a cool-down
+    // (COMPACT_PQ_FAILED_SPEND_COOLDOWN blocks) during which further admissions
+    // spending them are refused before any work. Admission only: blocks are
+    // never judged by the cool-down.
+    bool precheckCompactPq(const Transaction& tx);
+    uint64_t compactPrecheckCount() const { return m_compactPrechecks.load(); }
+
     // How many times phase one has been entered. A meter, like
     // freeRegPowEvaluationCount(): it lets a test establish that admission
     // actually routes through phase one, which is a fact about where the call
@@ -366,6 +378,10 @@ namespace CryptoNote {
     std::mutex m_goodFreeRegProofsLock;
     std::unordered_set<Crypto::Hash> m_goodFreeRegProofs;
     std::deque<Crypto::Hash> m_goodFreeRegProofsOrder;
+    std::atomic<uint64_t> m_compactPrechecks{0};
+    std::mutex m_compactCooldownLock;
+    std::unordered_map<Crypto::KeyImage, uint32_t> m_compactCooldown;   // nullifier -> first height allowed again
+    std::deque<Crypto::KeyImage> m_compactCooldownOrder;
 
     UpgradeDetector m_upgradeDetectorV2;
     UpgradeDetector m_upgradeDetectorV3;
@@ -443,6 +459,11 @@ namespace CryptoNote {
     bool checkPqInputs(const Transaction& tx, uint32_t* pmax_used_block_height);
     bool checkCompactPqInputs(const Transaction& tx,uint32_t* maxHeight,
                               CompactPqDelta* delta=nullptr,uint32_t validationHeight=AT_TIP);
+    // Caller holds m_blockchain_lock.
+    void resolveCompactPqInputs(const Transaction& tx,uint32_t at,
+                                std::vector<CompactPqResolvedInput>& resolved,uint32_t& highest);
+    bool compactSpendCoolingDown(const Transaction& tx,uint32_t height);
+    void coolDownCompactSpend(const Transaction& tx,uint32_t height);
     // Sum of a TX_PQ's referenced-output amounts (resolved from the chain) — the
     // input-side value for fee/reward accounting, since PQ inputs carry no amount.
     uint64_t pqReferencedInputAmount(const Transaction& tx);
