@@ -80,7 +80,10 @@ thread_local uint64_t g_compactVerificationWork=0;
 std::mutex badMutex;
 std::unordered_set<std::string> badIndex;
 std::deque<std::string> badOrder;
-bool compactProofVerifiedOnce(const xds_cpq_statement& s,const std::vector<uint8_t>& proof){
+// Returns the verifier's verdict. Only XDS_CPQ_INVALID_PROOF is a fact about
+// the proof; anything else (an unsupported environment, an init failure) is a
+// fact about this node, so it is neither cached nor held against the sender.
+xds_cpq_result compactProofVerifiedOnce(const xds_cpq_statement& s,const std::vector<uint8_t>& proof){
   static constexpr size_t cacheCapacity=1024;
   static std::mutex cacheMutex;
   static std::list<std::array<uint8_t,32>> cacheOrder;
@@ -104,21 +107,23 @@ bool compactProofVerifiedOnce(const xds_cpq_statement& s,const std::vector<uint8
     const auto it=cacheIndex.find(key);
     if(it!=cacheIndex.end()){
       cacheOrder.splice(cacheOrder.begin(),cacheOrder,it->second);
-      return true;
+      return XDS_CPQ_OK;
     }
   }
   {
     std::lock_guard<std::mutex> lock(badMutex);
-    if(badIndex.count(key))return false;
+    if(badIndex.count(key))return XDS_CPQ_INVALID_PROOF;
   }
   g_compactVerificationWork+=parameters::compactPqVerifyWeight(s.input_count,s.output_count);
-  if(xds_cpq_verify(&s,proof.data(),proof.size())!=XDS_CPQ_OK){
+  const xds_cpq_result verdict=xds_cpq_verify(&s,proof.data(),proof.size());
+  if(verdict!=XDS_CPQ_OK){
+    if(verdict!=XDS_CPQ_INVALID_PROOF)return verdict;
     std::lock_guard<std::mutex> lock(badMutex);
     if(badIndex.insert(key).second){
       badOrder.push_back(key);
       if(badOrder.size()>parameters::COMPACT_PQ_BAD_PROOF_CACHE_SIZE){badIndex.erase(badOrder.front());badOrder.pop_front();}
     }
-    return false;
+    return XDS_CPQ_INVALID_PROOF;
   }
   std::lock_guard<std::mutex> lock(cacheMutex);
   if(cacheIndex.find(key)==cacheIndex.end()){
@@ -129,7 +134,7 @@ bool compactProofVerifiedOnce(const xds_cpq_statement& s,const std::vector<uint8
     cacheOrder.push_front(digest);
     cacheIndex.emplace(key,cacheOrder.begin());
   }
-  return true;
+  return XDS_CPQ_OK;
 }
 bool statement(const Transaction& tx,const std::vector<CompactPqResolvedInput>& resolved,
                const Crypto::Hash& chain,xds_cpq_statement& result,std::string* e){
@@ -224,8 +229,9 @@ bool checkCompactPqInputs(const Transaction& tx,const std::vector<CompactPqResol
   }
   // Every input signature verified above, so a failure here was produced by
   // the owners of these outpoints (the signatures cover the proof bytes).
-  if(!compactProofVerifiedOnce(s,tx.compactProof)){
-    if(proofRejected)*proofRejected=true;
+  const xds_cpq_result verdict=compactProofVerifiedOnce(s,tx.compactProof);
+  if(verdict!=XDS_CPQ_OK){
+    if(proofRejected)*proofRejected=verdict==XDS_CPQ_INVALID_PROOF;
     return fail(e,"compact amount proof rejected");
   }
   out=std::move(delta);return true;
