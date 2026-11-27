@@ -59,6 +59,9 @@ TEST(CompactCore,RealWireProofAndContext) {
   auto other=chain;other.data[0]^=1;EXPECT_FALSE(checkCompactPqInputs(parsed,f.resolved,other,1,delta));
   auto changed=parsed;changed.outputs[0].unlockHeight=1;EXPECT_FALSE(checkCompactPqInputs(changed,f.resolved,chain,1,delta));
   changed=parsed;changed.outputs[0].amount=1;EXPECT_FALSE(checkCompactPqSemantic(changed));
+  // Grouped-auth key references (tag 0x13) stay out of the compact family.
+  changed=parsed;boost::get<PqInput>(changed.inputs[0]).keyRef=0;EXPECT_FALSE(checkCompactPqSemantic(changed,&error));
+  EXPECT_EQ(error,"compact input must carry its own key");
   auto unavailable=f.resolved;unavailable[0].spendable=false;delta.fee=777;
   EXPECT_FALSE(checkCompactPqInputs(parsed,unavailable,chain,1,delta));EXPECT_EQ(delta.fee,777);
   EXPECT_TRUE(checkCompactPqInputs(parsed,f.resolved,chain,1,delta));
