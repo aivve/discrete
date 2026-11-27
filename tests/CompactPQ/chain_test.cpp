@@ -138,6 +138,9 @@ TEST(CompactChain,DepositReceiveRespendWithdrawReopenAndRollback){
   CompleteBlock confirmed;confirmed.block=Block();confirmed.blockHash=core->getBlockIdByHeight(15);
   confirmed.transactions.push_back(std::shared_ptr<ITransactionReader>(createTransactionPrefix(deposit).release()));
   ASSERT_EQ(consumer.onNewBlocks(&confirmed,15,1),1u);EXPECT_EQ(consumer.state().pendingBalance(),0u);
+  // A mined tx leaves the pool, and the synchronizer reports it as deleted;
+  // the ledger keeps its confirmed effects and stops tracking it as pooled.
+  ASSERT_FALSE(consumer.onPoolUpdated({}, {getObjectHash(deposit)}));EXPECT_EQ(consumer.state().pendingBalance(),0u);
   EXPECT_EQ(consumer.state().depositBalance(44),amount/2);EXPECT_EQ(consumer.state().unattributedBalance(),amount-amount/2-fee);
   EXPECT_TRUE(consumer.state().spendableInputs().empty());ASSERT_EQ(consumer.state().compactSpendableInputs().size(),2u);
   std::stringstream state;consumer.state().save(state);const auto cache=state.str();ASSERT_EQ(static_cast<uint8_t>(cache[0]),9u);
