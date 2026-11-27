@@ -69,6 +69,8 @@ static int __lnp_tbox_check_z34 (uint8_t hash[32], polyvec_t z3, polyvec_t z4,
 static void __lnp_tbox_absorb_z34 (uint8_t hash[32], polyvec_t z3,
                                    polyvec_t z4,
                                    const lnp_tbox_params_t params);
+static void __sz_rep_seed (uint8_t out[32], const uint8_t seed[32],
+                           uint32_t dom, uint32_t rep);
 static void ___schwartz_zippel_accumulate_beta3 (
     spolymat_ptr R2i[], spolyvec_ptr r1i[], poly_ptr r0i[],
     spolymat_ptr R2i2[], spolyvec_ptr r1i2[], poly_ptr r0i2[],
@@ -258,6 +260,33 @@ __lnp_tbox_absorb_z34 (uint8_t hash[32], polyvec_t z3, polyvec_t z4,
   if (params->nprime > 0)
     __absorb_response_vec (hstate, z4, Rq, q, log2q, d);
   shake128_squeeze (hstate, hash, 32);
+  shake128_clear (hstate);
+}
+
+/* Hardened fork: an independent Schwartz-Zippel combiner seed per
+   (seed, dom, repetition). Upstream ___schwartz_zippel_accumulate2 drew the
+   same (seed, dom) vector for every one of its lambda/2 repetitions, so the
+   repetitions carried identical challenges and gave no soundness
+   amplification. */
+static void
+__sz_rep_seed (uint8_t out[32], const uint8_t seed[32], uint32_t dom,
+               uint32_t rep)
+{
+  static const uint8_t tag[] = "XDS-LAZER-SZ-REP-v1";
+  uint8_t buf[8];
+  shake128_state_t hstate;
+  unsigned int k;
+
+  for (k = 0; k < 4; k++)
+    {
+      buf[k] = (uint8_t)(dom >> (8 * k));
+      buf[4 + k] = (uint8_t)(rep >> (8 * k));
+    }
+  shake128_init (hstate);
+  shake128_absorb (hstate, tag, sizeof (tag) - 1);
+  shake128_absorb (hstate, seed, 32);
+  shake128_absorb (hstate, buf, sizeof (buf));
+  shake128_squeeze (hstate, out, 32);
   shake128_clear (hstate);
 }
 
@@ -2350,7 +2379,10 @@ ___schwartz_zippel_accumulate2 (
 
   for (i = 0; i < lambda / 2; i++)
     {
-      intvec_urandom (V, q, log2q, seed, dom);
+      uint8_t repseed[32];
+
+      __sz_rep_seed (repseed, seed, dom, i);
+      intvec_urandom (V, q, log2q, repseed, dom);
 
       ___schwartz_zippel_accumulate (R2i[i], r1i[i], r0i[i], R2primei,
                                      r1primei, r0primei, M, subv1, u0, u1, u2,
@@ -2909,9 +2941,13 @@ ___schwartz_zippel_accumulate_l2 (
       r1tptr[0] = r1t;
       r0tptr[0] = r0t;
 
+      /* Hardened fork: one domain per exact-l2 block. Upstream passed the
+         same dom for all Z blocks, so every block's norm equation got the
+         same challenges and only their sum was enforced. dom + i stays
+         inside the lambda * Z range the callers reserve for this group. */
       ___schwartz_zippel_accumulate2 (
           R2i, r1i, r0i, R2i2, r1i2, r0i2, R2tptr, r1tptr, r0tptr, 1, seed,
-          dom, params->quad_eval, u0, u1, u2, t0, t1, t2);
+          dom + i, params->quad_eval, u0, u1, u2, t0, t1, t2);
     }
 
   polyvec_free (tmp_polyvec);
