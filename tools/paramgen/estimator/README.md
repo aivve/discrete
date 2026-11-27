@@ -50,8 +50,8 @@ the cheapest attack's cost, `beta` its block size).
 | commitment hiding | 168.8 (usvp) | 578 | 186.3 (bdd) |
 
 MLWE rows are the deployed-sample regime; the unlimited-sample lattice numbers
-are identical. ML-DSA-65's published core-SVP level is ~2^182 (SIS β 638) /
-2^182 (LWE β 624).
+are identical. For comparison, ML-DSA-65's published core-SVP levels are
+2^186 for MSIS (β 638) and 2^182 for MLWE (β 624).
 
 Reading: the published estimator agrees with the generator's internal δ model
 for every set (MSIS β 623–634 against the δ ≈ 1.0029 target; MLWE β 614–615).
