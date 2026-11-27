@@ -2,6 +2,7 @@
 # Standalone qualification build for the Compact PQ amount layer (Linux).
 # Needs: gcc/g++ >= 13.2, GMP + MPFR headers/libs, OpenSSL (hash shim only;
 # production mixed_hash.cpp uses Core CryptoPQ, byte-identical SHA3-256).
+# python3 is needed for the N1 forgery negative (forgery/forgery.sh).
 # Usage: DEPS=/path/to/gmp-mpfr-prefix ./build.sh
 set -e
 ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -116,3 +117,6 @@ for c in 1 2 3 4 5 6 7 8 9; do
   case "$out" in *VERIFY_ACCEPT*) :;; *) echo "FAIL: case $c verify at 1 MiB stack: $out"; exit 1;; esac
 done
 echo "1 MiB stack: cases 1-9 verify ACCEPT"
+# N1 forgery negative: a cheating prover that picks z4 after the SZ
+# combiner V is known must not get a mint past the stock verifier.
+DEPS=$DEPS sh "$ROOT/tests/CompactPQ/standalone/forgery/forgery.sh" "$ROOT" "$B"
