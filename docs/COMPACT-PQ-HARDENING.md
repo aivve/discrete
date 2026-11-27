@@ -895,7 +895,9 @@ before the Core test suite means anything again.
   negative" below). Still owed: a z3 (over-norm mask) variant, a PoC
   for the original F1(a) `h`-before-`mu` ordering, and the
   bad-witness set (non-binary amount, nonzero carry, wrong opening).
-- Independent published-estimator run (Lattice Estimator) against the
+- Independent published-estimator run — DONE 2026-11-27 (see "Rebase onto
+  master, compact-ON build, published estimator, DoS and fees"). Previously:
+  Lattice Estimator against the
   regenerated parameter instances. Regeneration itself is done (F2
   above) using the generator's internal delta model, validated against
   the shipped boundary; the independent confirmation is still owed.
@@ -909,7 +911,9 @@ before the Core test suite means anything again.
   was SENT 2026-11-24 (Steuer, cc Lyubashevsky, Seiler); the reply is
   awaited. The F1(b) residual below postdates the letter and must be
   included in a follow-up once the team responds.
-- Byte-weighted fees, wallet exact-amount rule. (Verify-once wiring
+- Byte-weighted fees — DONE 2026-11-27 as verification-weighted fees with a
+  per-block budget (see the 2026-11-27 section); calibration on the generic
+  backend still owed. Wallet exact-amount rule still open. (Verify-once wiring
   landed in the Stage-2 prep section above, awaiting the MSI build.
   Decoder fuzzing and the `abort()` reachability audit are closed —
   see the Stage 1 gates section above.)
@@ -1141,3 +1145,115 @@ OFF) with 0 errors. That includes the 2026-11-25 Core edits
 (`Blockchain.cpp/.h`, `Core.cpp`, serializer), which until now were
 edit-only. The Pq gate passes 30/30. `BUILD_COMPACT_PQ=ON` is still not
 built: it needs clang-cl and GMP/MPFR.
+
+## Rebase onto master, compact-ON build, published estimator, DoS and fees (2026-11-27)
+
+### Rebase
+
+Rebased onto discretecoin/discrete master `95271fc6`, as local branch
+`review/compact-pq-rebased`. The 15 commits replayed in order. Conflicts were
+in 13 files on the first commit and in the serializer on two later ones. Almost
+all of it was master's swap removal (`8cfad9ad`) colliding with this branch's
+swap-aware edits, so `SwapInput`/`SwapOutput`, `TX_SWAP_*` and the swap legs of
+the mixed chain test are gone. The serializer now orders compact parsing around
+master's grouped-auth key-reference resolution: inputs, resolve, outputs,
+extra. It also includes `PqTxType.h` itself, which the swap PR had provided.
+Every rebased commit compiles.
+
+Grouped authorization (input tag 0x13) is excluded from this family. `shape()`
+rejects any compact input with `keyRef != PQ_NO_KEY_REF`, so every compact input
+carries its own key and signature, as before. Tested in `CompactCore.RealWireProofAndContext`.
+
+Master's pool-delivery dedup (`06a8f4ef`) keeps a mined tx in the ledger's
+pool set until the synchronizer reports it deleted. The deposit chain test now
+sends that deletion after confirmation, as a real synchronizer does. Before
+the fix, the later re-add after a detach was ignored.
+
+### `BUILD_COMPACT_PQ=ON` build
+
+The first full Core build with compact support was done on Linux: WSL Ubuntu
+24.04, gcc 13.3, Boost 1.83 with `DISCRETE_BOOST_PREFER_MODULE=ON` (the apt
+Boost config package mis-links, as `CMakeLists.txt` already notes), GMP/MPFR
+6.3/4.2 from the Ubuntu .debs unpacked into a user prefix. `ctest -R
+"compact-pq|Pq"` gives **39/39**: the six compact targets
+(`compact-pq-native`, `-shape-contract`, `-bounded-encoder`, `-transaction`,
+`-payment-proof`, `-core`, `-chain`) and the 32 Pq tests. Windows still needs
+clang-cl for the compact module; MSVC Release with `BUILD_COMPACT_PQ` OFF builds
+with 0 errors and passes the Pq gate 32/32.
+
+### Published Lattice Estimator (Stage 3 gate: run)
+
+`tools/paramgen/estimator/` runs malb/lattice-estimator at commit `1d5c3f5c`
+under SageMath 10.7 on all eight parameter sets and on the amount commitment.
+The README there has the instance mapping and the full table. Results, as the
+log2 of the cheapest attack:
+
+- Proof MSIS (knowledge soundness): 181.9–185.1 core-SVP (β 623–634), 206.7–209.8 MATZOV.
+- Proof MLWE (zero knowledge): 179.4–179.8 core-SVP (β 614–615), 204.6–205.0 MATZOV.
+- Commitment binding: B=49 180.7 / B=45 190.4 / B=43 195.6 core-SVP.
+- Commitment hiding: 168.8 core-SVP (153 quantum), 186.3 MATZOV.
+
+The published estimator confirms the generator's internal δ model for every
+set, which closes the Stage 3 gate. Two findings:
+
+1. **Mask bound.** At the shipped B = 49 the amount-commitment binding is the
+   weakest soundness term, about a bit below the weakest proof MSIS. B = 43
+   moves the minimum to the proof MSIS (+1.2 bits on the minimum, +15 on
+   binding). The l2 bound is part of the proof statement, so changing it means
+   regenerating all eight sets. Recommendation: take B = 43 on the next
+   regeneration; it is not worth one on its own.
+2. **Hiding is the weakest term overall** (2^169 core-SVP). It bounds amount
+   privacy, not inflation, and B does not change it. If hiding at the ML-DSA-65
+   tier is a requirement, the commitment needs more mask polynomials or a
+   larger modulus. That is a format change.
+
+Not covered: QROM soundness, and attack variants beyond the estimator's
+defaults. End-to-end soundness stays ≈128-bit (F-6).
+
+### Node-side DoS and fees
+
+Consensus (pre-activation, so no fork cost):
+
+- `compactPqVerifyWeight(inputs, outputs)` in `CryptoNoteConfig.h`: one unit
+  per native proof, then 2/4/10/34 for tiers 6/10/18/34, following measured
+  verify time. Fixed by the wire shape.
+- Fee floor `compactPqFeeFloor` = `MINIMUM_FEE` × weight + the tx_extra
+  surcharge. This replaces the flat floor, under which a 196 KB tier-34 tx paid
+  the same as a native one. The wallet prices the largest shape a request can
+  take (2 inputs, recipients + change).
+- Per-block budget `PQ_COMPACT_BLOCK_VERIFY_BUDGET` = 40 units, checked in
+  `pushBlock` before any verification. It admits one tier-34 tx (static_assert).
+  The miner template respects it.
+
+Node-local:
+
+- Admission verifies signatures and the proof in
+  `Blockchain::precheckCompactPq`, before `add_new_tx` takes the pool and chain
+  locks, the same split as TX_FREE_REG. Phase two hits the verify-once cache.
+- Byte-identical failures are cached (`COMPACT_PQ_BAD_PROOF_CACHE_SIZE`).
+- A proof that fails behind valid signatures can only come from the input
+  owner, since the signatures cover the proof. Those outpoints are refused at
+  admission for `COMPACT_PQ_FAILED_SPEND_COOLDOWN` = 40 blocks. Blocks are not
+  judged by the cool-down. A bad signature never reaches the proof and never
+  triggers the cool-down, so a third party cannot lock someone else's coins.
+- Per-peer metering: wasted verification weight past
+  `COMPACT_PQ_PEER_WORK_BUDGET` = 68 drops the peer.
+- A block's attached transactions are verified kept-by-block before the block
+  itself (NOTIFY_NEW_BLOCK, lite blocks, `addChain`). That was a pre-existing
+  path for unbounded compact work behind a block with no valid PoW. All three
+  now sum the attached compact weight first and refuse an over-budget block
+  before verifying anything.
+
+Calibration gate: the weights and budgets are pinned against the AVX2 backend
+timings. Core builds the generic backend by default, so re-measure before any
+activation height is set.
+
+Tests: `CompactCore.VerifyWeightFeeFloorAndFailedProofReplay` covers the table,
+the floor, a failed proof costing one verification and its replay none, and a
+bad signature not counting as owner evidence.
+`CompactChain.BlockVerifyBudgetTemplateAndAdmissionCooldown` uses a test budget
+of 1. It covers: the template takes one of two pooled compact txs; a block with
+both is invalid; phase one runs at admission; a re-signed bad proof costs one
+verification and cools the outpoint; the honest tx for that outpoint is refused
+at admission at no cost; the same tx still enters a block kept-by-block.
+
