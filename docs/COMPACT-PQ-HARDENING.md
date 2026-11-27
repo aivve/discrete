@@ -888,9 +888,13 @@ before the Core test suite means anything again.
 
 ## Still open before any activation (2026-09-30 second opinion, §6)
 
-- Executed forgery PoC against the pre-fix code (the F1 fix above rests
-  on code-level confirmation of the ordering flaw plus the 124-vs-64
-  dimension count; nobody has run the cheating prover yet).
+- Executed forgery PoC — DONE 2026-11-26 for the F1(b) residual: a
+  cheating prover forged a 1-in/1-out mint that the stock `496c4c22`
+  verifier accepted, and the same forgery is now a permanent negative
+  in the harness (see "Schwartz–Zippel domains and N1 forgery
+  negative" below). Still owed: a z3 (over-norm mask) variant, a PoC
+  for the original F1(a) `h`-before-`mu` ordering, and the
+  bad-witness set (non-binary amount, nonzero carry, wrong opening).
 - Independent published-estimator run (Lattice Estimator) against the
   regenerated parameter instances. Regeneration itself is done (F2
   above) using the generator's internal delta model, validated against
@@ -932,11 +936,11 @@ before the Core test suite means anything again.
   (`PQ_COMPACT_MAX_PROOF_SIZE` → 131,072, compact maxWire → 196,608)
   and the wallet/decoder widening landed in the Stage-2 prep section
   above, awaiting the MSI Core build.
-- Schwartz–Zippel combiner challenge reuse: the vendored
-  `___schwartz_zippel_accumulate2` reuses one challenge vector across
-  all λ/2 repetitions — the same behaviour as upstream LaZer. Not a
-  demonstrated break; recorded as an open question to bundle with the
-  F1 upstream disclosure.
+- Schwartz–Zippel combiner challenge reuse — FIXED 2026-11-26 in this
+  fork (per-repetition seeds in `___schwartz_zippel_accumulate2`, one
+  domain per block in `___schwartz_zippel_accumulate_l2`; see below).
+  Upstream LaZer has the same behaviour; still to be raised in the F1
+  disclosure follow-up.
 
 ## F1(b) fix, verifier stack fix, Core serializer and activation-height fixes (2026-11-25)
 
@@ -1066,3 +1070,74 @@ the fork; byte/verify-weighted fees and a per-block compact budget
 land (activation gates, per the maintainer's flat-fee-for-now
 decision). The conflicts with master / PR #56 / PR #57 noted by the
 review are untouched by this slice.
+
+## Schwartz–Zippel domains and N1 forgery negative (2026-11-26)
+
+Follow-up to the 2026-11-25 slice, porting the parts of the MSI
+review's local fix branch that slice did not carry.
+
+### Executed F1(b) forgery against `496c4c22`
+
+`tests/CompactPQ/standalone/forgery/` holds a cheating prover:
+`apply_cheat.py` patches a copy of `lin-proofs.c` and `mixed_proof.c`
+with hooks that do nothing unless `CPQ_CHEAT` is set. The tree itself is
+never modified. The forger works in two passes:
+
+1. It builds a 1-in/1-out statement with honest commitments to hidden
+   amounts of 1,000 in and 100,000,000,000 out (fee 100). Only the
+   balance row of `A·w + t` is false.
+2. Pass 1 skips z4 rejection sampling and dumps `V` together with the
+   huge honest `z4` (‖z4‖∞ ≈ 6.9×10¹²).
+3. `solve_z4.py` runs exact LLL on 14 coordinates and finds `z4'` with
+   `V·z4' ≡ V·z4 (mod q)`, at about 2–3×10⁻³ of `Bz4`.
+4. Pass 2 uses the same coins and swaps in `z4'`.
+
+On `496c4c22`, `V` is byte-identical in both passes and the prover's own
+assertions pass. The stock, unmodified `xds_cpq_verify` **accepts** the
+25,622-byte proof, which mints about 10⁹ XDS. On `1e356d8c` and later,
+`V` changes after the swap and the stock verifier rejects the proof.
+
+`forgery.sh` runs this at the end of `build.sh` and fails the suite if
+`V` is unchanged after the swap or if the stock verifier accepts. Run
+against `496c4c22` objects it fails with "V unchanged … (N1
+regression)", as it should. It needs `python3`. The z3 half is the same
+algebra and is not run separately.
+
+### Per-repetition and per-block Schwartz–Zippel domains (transcript change)
+
+- `___schwartz_zippel_accumulate2` now draws each of its λ/2
+  repetitions from `__sz_rep_seed(seed, dom, i)` =
+  SHAKE128("XDS-LAZER-SZ-REP-v1" ‖ seed ‖ LE32(dom) ‖ LE32(i)).
+  Before, every repetition reused one challenge vector, so the
+  repetitions added no soundness.
+- `___schwartz_zippel_accumulate_l2` passes `dom + i` per exact-l2
+  block, which stays inside the λ·Z range its callers reserve. Before,
+  every block got the same challenges, so only the sum of the block
+  equations was enforced.
+
+The transcript changes again, so `mixed_vectors.h` was regenerated. The
+2026-11-25 set is kept as `compactProofVectorsHardenedNov25`. Sizes:
+30,835 / 23,345 / 25,659 / **28,616** (case 4 pin, was 28,617) /
+36,848 / 36,832 / 47,381 / 65,924 / 103,676. All 48 negatives reject,
+production-mask runs accept, and `mixed_test` passes (24 cases, 220
+checks).
+
+### Tests added
+
+- `build.sh` verifies cases 1–9 under `ulimit -s 1024`. This is the
+  daemon's coroutine stack size, and it is the regression test for the
+  heap move in the slice above. Measured on `1e356d8c`: every case
+  needs about 127 KiB.
+- `PQ_COMPACT_MAX_INPUTS` (2) and `PQ_COMPACT_MAX_OUTPUTS` (32) in
+  `include/CryptoNote.h` are used by the serializer and by `shape()`.
+- Three `PqSerializationBoundsTests`: a 32-output round trip, a
+  3-output round trip, and 33 outputs / 3 inputs / 0 outputs rejected
+  on both write and read. All three fail with the old cap of 2.
+
+### Core build
+
+This branch builds under MSVC Release (VS 2022, `BUILD_COMPACT_PQ`
+OFF) with 0 errors. That includes the 2026-11-25 Core edits
+(`Blockchain.cpp/.h`, `Core.cpp`, serializer), which until now were
+edit-only. The Pq gate passes 30/30. `BUILD_COMPACT_PQ=ON` is still not
+built: it needs clang-cl and GMP/MPFR.
