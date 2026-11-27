@@ -45,11 +45,12 @@ reject(){
 # 25647 -> 25659. The F1(b) transcript fix (z3/z4 absorbed before the
 # SZ combiner is derived) re-rolls the challenges, so entropy-coded
 # lengths can move by a byte: case 2 is 23345 under it; cases 1, 3, 4
-# landed unchanged.
+# landed unchanged. Per-repetition SZ seeds and per-block l2 domains
+# (second transcript change) move case 4 to 28616; 1-3 unchanged.
 prove_size 1 "$B/p1.bin" 30835
 prove_size 2 "$B/p2.bin" 23345
 prove_size 3 "$B/p3.bin" 25659
-prove_size 4 "$B/p4.bin" 28617
+prove_size 4 "$B/p4.bin" 28616
 # Tier case: 6 notes (2-in/4-out) on the tier6 parameter set.
 prove_size 5 "$B/p5.bin" 0
 start=$(date +%s%N); "$B/cpq_harness" verify 5 "$B/p5.bin" plain >/dev/null; end=$(date +%s%N)
@@ -105,3 +106,13 @@ for mode in tamper fee trunc swap dup wamt; do
   CPQ_RUN=0 reject 10 "$B/prod10.bin" "$mode"
   CPQ_RUN=0 reject 11 "$B/prod11.bin" "$mode"
 done
+# Stack regression: the daemon verifies on 1 MiB coroutine stacks
+# (src/System/Dispatcher.cpp CRYPTO_COROUTINE_STACK_SIZE) and Windows
+# threads default to 1 MiB. Every case, tier34 included, must verify
+# with a 1 MiB main-thread stack. Before the heap move in the SZ
+# accumulators (1e356d8c), cases 7-9 crashed here.
+for c in 1 2 3 4 5 6 7 8 9; do
+  out=$( (ulimit -s 1024 && "$B/cpq_harness" verify $c "$B/p$c.bin" plain) 2>&1 ) || { echo "FAIL: case $c verify at 1 MiB stack: $out"; exit 1; }
+  case "$out" in *VERIFY_ACCEPT*) :;; *) echo "FAIL: case $c verify at 1 MiB stack: $out"; exit 1;; esac
+done
+echo "1 MiB stack: cases 1-9 verify ACCEPT"

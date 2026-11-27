@@ -1,11 +1,13 @@
 #pragma once
 // Known-answer vectors for the HARDENED package, regenerated
-// 2026-11-25 after the F1(b) transcript fix (z3/z4 absorbed before
-// the Schwartz-Zippel combiner is derived; see
-// docs/COMPACT-PQ-HARDENING.md, "F1(b) fix and verifier stack fix").
-// Every entry moved: the transcript change re-rolls all challenges.
-// (History: 2026-11-24 regeneration after the shape1/shape2 pinv
-// fixes moved only the affected entries then.)
+// 2026-11-26 after the second transcript change on top of 1e356d8c:
+// per-repetition Schwartz-Zippel combiner seeds in accumulate2 and
+// one domain per exact-l2 block in accumulate_l2 (see
+// docs/COMPACT-PQ-HARDENING.md, "Schwartz-Zippel domains and N1
+// forgery negative"). Every entry moved again.
+// (History: 2026-11-25 regeneration after the F1(b) transcript fix,
+// kept below as compactProofVectorsHardenedNov25; 2026-11-24 after
+// the shape1/shape2 pinv fixes.)
 // Deterministic: mixed_test drives every case from one fixed PRNG
 // stream with test-only coins, so these constants are stable
 // across runs and platforms for the same package code. Only the
@@ -13,6 +15,36 @@
 // is asserted for count and every case for verify/negatives.
 struct CompactProofVector { size_t size; const char* sha3; };
 static const CompactProofVector compactProofVectors[] = {
+  {23349, "226f07325c24d37b88c61f69903d56d39cee3ed5c8aa9ae6553ad9cf7ea96027"},
+  {25659, "b83ee92fbb15a211e1555fe7a0c7bc20bec43c7b6b2376289ab8ecff12f7d947"},
+  {23342, "a2104218261e9d7231f45b9991ebde7925be51415f9fe84bd6fbb26fdbe01353"},
+  {25653, "ba48a9a239e49300fe930d644e458b7bb001bfaf0c05f7ecaa12050c4d8a9bf7"},
+  {28617, "9236252a81ea4db8a9d58bb85e86370c8c399b4e18aabbd4582b2a6bd10628ec"},
+  {25637, "308cad2937fc4bf7fe0ea763730834910f74ce5d04930b046f7398a4c8927f6e"},
+  {28619, "46204c116b2910af5e22a5f2dd6357b27a0a187ffde01afa9466859c0552e79b"},
+  {30834, "60e8ea10b53d32eb6c854344b69ca9fd47593b695862185cfbd6bbf49e7151ff"},
+  {25650, "8847885048663842ec51089eca51d8623c75f2a695a0eb5522988ba06693d4ad"},
+  {25647, "b3878a1077801d4ca0f4f4703ee9f15f9a83a4439cf75a98247c021c8a9a6875"},
+  {30853, "c83bce1e70c46447c30dd1fac2d089234d5af96e97fac7dae13a6af99d2f4184"},
+  {28607, "0cf7cbaa21b8d2d8b7ad8f9b5060da4b70b2c515946e7dfe685c9fe11cf07668"},
+  {30862, "30562da26d301ce598bf880b5ceb61940893895f34d5e58c81b37c71077129ca"},
+  {30829, "59dfe8fb9f148ef8584455169d73ed1921fbf4aaa177c7f73b17747070135f8c"},
+  {30827, "c9ea470c306071b93ad63ddc1478ff5e3b23f85d29852b5471f3c0e4acd888e3"},
+  {30846, "a98e5ce2ba4ad2e1612339e36fbd0372f834621a00eb428930eaf03818b62b3a"},
+  {30851, "4f41ccdd2a9a3fd28d9f96c2ba258a38cd6e0eecf934de63d438856878e13932"},
+  {30839, "ea3e2297a838f9a64bc12df8437de0805c5865ced2c22824ef0f6ec7fe77a517"},
+  {30843, "da2637184eb4503c38c78b2cca58be2bd04aaffd145180ec887d971c05c3c12f"},
+  {30841, "7ccdce282df8cfb148e676f7ed0af7277d34fd95a108e0ed131a3815c2a20822"},
+  {30834, "507a174f57567508615b09ce4c736bb4a4acc3af410e2dd79bb00db97c8416b6"},
+  {30845, "2d43a8435e232af10539c6d493591e90bfde6d9bc68c2c7bb327be5229db485f"},
+  {30839, "17f6b989e3ef2f4a912ec2960808f3cb995043c5c0179495a9779dd593ece31a"},
+  {30845, "7ac66c39b139d12d6831b13c429cc988d57ac76f795eda5a5e73e78a24b783d1"},
+};
+
+// 2026-11-25 vectors (1e356d8c: F1(b) fix only), retained as a
+// cross-version reference. They do NOT verify under the current
+// transcript.
+static const CompactProofVector compactProofVectorsHardenedNov25[] = {
   {23348, "6216f1ec587bdbc27afbbe7f73618ff27a71c2cb553586e396207b9de1e2d492"},
   {25660, "a42016697fdd868ed7afae2e58b2b14abef085f61a19a4475a4e3dc8e93aa637"},
   {23342, "01ab981406d17078eebfa95b8614c2b6fd43130bcd43ca772bb46ed5f8618303"},
