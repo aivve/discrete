@@ -1175,7 +1175,7 @@ The first full Core build with compact support was done on Linux: WSL Ubuntu
 24.04, gcc 13.3, Boost 1.83 with `DISCRETE_BOOST_PREFER_MODULE=ON` (the apt
 Boost config package mis-links, as `CMakeLists.txt` already notes), GMP/MPFR
 6.3/4.2 from the Ubuntu .debs unpacked into a user prefix. `ctest -R
-"compact-pq|Pq"` gives **39/39**: the six compact targets
+"compact-pq|Pq"` gives **39/39**: the seven compact targets
 (`compact-pq-native`, `-shape-contract`, `-bounded-encoder`, `-transaction`,
 `-payment-proof`, `-core`, `-chain`) and the 32 Pq tests. Windows still needs
 clang-cl for the compact module; MSVC Release with `BUILD_COMPACT_PQ` OFF builds
