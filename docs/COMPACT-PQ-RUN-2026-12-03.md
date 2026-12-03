@@ -7,7 +7,7 @@ Activation remains **OFF** throughout.
 ## 1. Full Core build — SUCCESS (the branch's formal gate, now closed on Linux)
 
 The Core edits on this branch had never been compiled into the node. On
-2026-12-03 the full project was built on Linux (Muse VM):
+2026-12-03 the full project was built on Linux:
 
 - The bundled `external/boost1_65_1` tree ships no headers; Boost **1.83.0**
   was built locally as static libs (coroutine, context, filesystem, thread,
@@ -17,7 +17,7 @@ The Core edits on this branch had never been compiled into the node. On
   `cmake -S . -B build-core -DCMAKE_BUILD_TYPE=Release -DBUILD_COMPACT_PQ=ON -DBOOST_ROOT=<local boost> -DDISCRETE_BOOST_PREFER_MODULE=ON -DCOMPACT_PQ_GMP_ROOT=<local deps> -DCOMPACT_PQ_MPFR_ROOT=<local deps>`
 - Result: **100% built, 0 errors** — `discreted`, `walletd`, `greenwallet`
   and all libraries link.
-- Caveat: this verifies the **Linux** build. The Windows/MSI build remains
+- Caveat: this verifies the **Linux** build. The Windows build remains
   unverified.
 
 ## 2. Security re-audit pass — no new flaws found in the areas covered
@@ -72,15 +72,15 @@ separate decision, not taken in this run. No open PRs exist on the repo.
 ## 4. F1 forgery proof-of-concept — not executed in this environment
 
 The executed PoC (patching a copy of the prover to forge `h` for a false
-witness) could not be produced in the Muse environment. The equation-level
+witness) has not been produced yet. The equation-level
 analysis stands in `docs/COMPACT-PQ-HARDENING.md` (124 free `h` coefficients
 vs 64 constraints at λ=4), together with the F1(b) lattice confirmation from
-the 2025-11-25 external review. Producing the executed PoC remains possible
-in the MSI session, which produced the F1(b) evidence.
+the 2025-11-25 external review. Producing the executed PoC remains an open
+follow-up item.
 
 ## 5. Lattice Estimator — running
 
-Per Aiwe's explicit go-ahead on 2026-12-03, the published Lattice Estimator
+The published Lattice Estimator
 (malb/lattice-estimator, under SageMath) is being run against the in-tree
 inputs in `tools/paramgen/estimator/`, unmodified. Results will land in
 `tools/paramgen/estimator/RESULTS-2026-12-03.md` (environment, estimator
