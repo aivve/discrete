@@ -52,18 +52,60 @@ struct FittingBuild {
   std::vector<std::optional<std::size_t>> recipientIndexes;
 };
 
-// Greedily append inputs (already sorted descending by amount) until the running
-// sum covers `target` or MAX_PQ_INPUTS_PER_TX is reached. `selected` is always a
-// prefix of `sortedDesc`, so resumption just continues from its current length.
+// Which spend key authorizes an input, as an opaque group id: inputs in one
+// group are signed by the same ML-DSA key. This mirrors the key choice in
+// authForSelection below: the wallet key for the primary and unattributed
+// buckets (and for every input under SingleKeyIndex), a per-deposit derived
+// key otherwise.
+uint32_t keyGroupOf(const PqSpendInput& in, PqDepositScheme scheme) {
+  if (scheme == PqDepositScheme::SingleKeyIndex ||
+      in.depositIndex == PQ_PRIMARY_DEPOSIT ||
+      in.depositIndex == PQ_UNATTRIBUTED_DEPOSIT) {
+    return PQ_PRIMARY_DEPOSIT;
+  }
+  return in.depositIndex;
+}
+
+// Consensus caps a transaction's inputs. The key cap bounds how many DISTINCT
+// spend keys (and so ML-DSA signatures) one transaction may carry; the total
+// cap bounds the inputs. Until grouped authorization activates
+// (parameters::PQ_GROUPED_AUTH_HEIGHT) every input carries its own key, so
+// the two are the same number and the key cap never binds first.
+struct InputCaps {
+  std::size_t totalInputs;
+  std::size_t keyInputs;
+};
+
+InputCaps capsFor(bool groupedAuth) {
+  // Under grouped authorization only the first input of each key carries a
+  // key and a signature; the rest are key references, so far more inputs fit.
+  const std::size_t total = groupedAuth
+                                ? static_cast<std::size_t>(P::MAX_PQ_GROUPED_INPUTS_PER_TX)
+                                : static_cast<std::size_t>(P::MAX_PQ_INPUTS_PER_TX);
+  return {total, static_cast<std::size_t>(P::MAX_PQ_INPUTS_PER_TX)};
+}
+
+// Greedily append inputs (already sorted descending by amount) until the
+// running sum covers `target` or a cap is reached. A candidate whose key the
+// selection does not carry yet is skipped once the key cap is full; the key
+// set only grows, so a skipped candidate stays inadmissible and resumption
+// just continues from `next`, the first unexamined candidate.
 uint64_t growSelection(const std::vector<PqSpendInput>& sortedDesc,
-                       std::vector<PqSpendInput>& selected, uint64_t sumIn, uint64_t target) {
-  for (std::size_t i = selected.size();
-       sumIn < target && selected.size() < P::MAX_PQ_INPUTS_PER_TX && i < sortedDesc.size();
+                       std::vector<PqSpendInput>& selected, uint64_t sumIn, uint64_t target,
+                       const InputCaps& caps, PqDepositScheme scheme, std::size_t& next) {
+  std::unordered_set<uint32_t> groups;
+  for (const auto& in : selected) groups.insert(keyGroupOf(in, scheme));
+  for (std::size_t i = next;
+       sumIn < target && selected.size() < caps.totalInputs && i < sortedDesc.size();
        ++i) {
+    next = i + 1;
+    const uint32_t group = keyGroupOf(sortedDesc[i], scheme);
+    if (groups.count(group) == 0 && groups.size() >= caps.keyInputs) continue;
     if (sumIn > std::numeric_limits<uint64_t>::max() - sortedDesc[i].amount) {
       throw PqSendError(PqSendErrorCode::TooLarge, "input amount overflow");
     }
     selected.push_back(sortedDesc[i]);
+    groups.insert(group);
     sumIn += sortedDesc[i].amount;
   }
   return sumIn;
@@ -251,8 +293,8 @@ PqSendResult buildPqSend(const std::vector<PqSpendInput>& available,
                                 ? req.changeDest
                                 : PqSendOutput{keys.viewPub, keys.spendPub, 0, 0, 0};
 
-  // Total spendable funds across all unlocked inputs. growSelection can only take up
-  // to MAX_PQ_INPUTS_PER_TX of them, so distinguish "no funds" from "funds exist but
+  // Total spendable funds across all unlocked inputs. growSelection can only take
+  // so many of them (see capsFor), so distinguish "no funds" from "funds exist but
   // need more inputs than one tx allows" — the latter is not an insufficient balance.
   uint64_t totalAvail = 0;
   for (const auto& si : sorted) {
@@ -262,11 +304,16 @@ PqSendResult buildPqSend(const std::vector<PqSpendInput>& available,
     }
     totalAvail += si.amount;
   }
-  auto shortfall = [&totalAvail](uint64_t need) -> PqSendError {
+  // The selection caps follow the signing rules at the height this send is
+  // built for: grouped authorization (PQ_GROUPED_AUTH_HEIGHT) raises the
+  // total input cap, never the distinct-key cap.
+  const InputCaps caps = capsFor(
+      pqSigningContextForHeight(req.signingHeight, req.genesisId).groupedAuth);
+  auto shortfall = [&totalAvail, &caps](uint64_t need) -> PqSendError {
     if (totalAvail >= need) {
       return PqSendError(PqSendErrorCode::TooLarge,
         "amount is too large to send in one transaction (it would need more than " +
-        std::to_string(P::MAX_PQ_INPUTS_PER_TX) +
+        std::to_string(caps.totalInputs) +
         " inputs); send a smaller amount, or consolidate your outputs first");
     }
     // `sorted` holds only spendable (unlocked) inputs, so a true shortfall means the
@@ -275,7 +322,8 @@ PqSendResult buildPqSend(const std::vector<PqSpendInput>& available,
   };
 
   std::vector<PqSpendInput> selected;
-  uint64_t sumIn = growSelection(sorted, selected, 0, sent);
+  std::size_t nextCandidate = 0;
+  uint64_t sumIn = growSelection(sorted, selected, 0, sent, caps, req.scheme, nextCandidate);
   if (sumIn < sent) {
     throw shortfall(sent);
   }
@@ -290,7 +338,7 @@ PqSendResult buildPqSend(const std::vector<PqSpendInput>& available,
   }
   const uint64_t required = sent + fee;
   if (sumIn < required) {
-    sumIn = growSelection(sorted, selected, sumIn, required);
+    sumIn = growSelection(sorted, selected, sumIn, required, caps, req.scheme, nextCandidate);
     if (sumIn < required) {
       throw shortfall(required);
     }
