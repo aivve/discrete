@@ -18,6 +18,7 @@
 
 #include "gtest/gtest.h"
 
+#include "CryptoNoteCore/CompactPqValidation.h"
 #include "CryptoNoteCore/CryptoNoteFormatUtils.h"
 #include "CryptoNoteCore/CryptoNoteSerialization.h"
 #include "CryptoNoteCore/CryptoNoteTools.h"
@@ -488,35 +489,42 @@ TEST(PqGroupedAuthBuilder, GroupsOnlyWhenActive) {
   }
 }
 
-TEST(PqGroupedAuthSender, OneTransactionMergesTwoHundredFiftySixOutputs) {
+// Adapted to this branch's sender (no separate consolidation entry point):
+// an ordinary send whose amount needs 256 same-key inputs is the merge case.
+TEST(PqGroupedAuthSender, OneTransactionSpendsTwoHundredFiftySixSameKeyInputs) {
   PqWalletKeys me = derivePqWalletKeys(seedBytes(17, 5));
   Owner key{me.spendPub, me.spendSk};
   std::vector<PqSpendInput> available;
   std::vector<Funded> funded;
   for (uint32_t n = 0; n < 300; ++n) {
-    funded.push_back(fundedBy(key, 100 + n, n));
+    funded.push_back(fundedBy(key, 100, n));
     available.push_back(funded.back().input);
   }
 
-  PqConsolidationRequest req;
+  PqSendRequest req;
   req.genesisId = chainId();
   req.scheme = PqDepositScheme::SingleKeyIndex;
+  req.recipients.push_back(payee(255 * 100));  // 25 500 + fee 1: needs 256 inputs of 100
 
-  // Today: 32 inputs per transaction.
-  PqConsolidationPlan today = planPqConsolidation(available, req);
-  EXPECT_EQ(today.selectedInputs, P::MAX_PQ_INPUTS_PER_TX);
+  // Today: the 32-input cap makes the payment impossible in one transaction.
+  try {
+    buildPqSend(available, me, req);
+    FAIL() << "expected PqSendError before activation";
+  } catch (const PqSendError& e) {
+    EXPECT_EQ(e.code, PqSendErrorCode::TooLarge);
+  }
 
-  // Grouped: 256 inputs, one key, one signature, one output.
+  // Grouped: 256 inputs, one key, one signature, ~23 KB on the wire.
   req.signingHeight = P::PQ_GROUPED_AUTH_HEIGHT;
-  PqConsolidationResult merged = buildPqConsolidation(available, me, req);
-  ASSERT_EQ(merged.plan.selectedInputs, P::MAX_PQ_GROUPED_INPUTS_PER_TX);
-  const Transaction& tx = merged.transaction.tx;
+  PqSendResult r = buildPqSend(available, me, req);
+  ASSERT_EQ(r.selected.size(), P::MAX_PQ_GROUPED_INPUTS_PER_TX);
+  const Transaction& tx = r.tx;
+  EXPECT_EQ(tx.inputs.size(), P::MAX_PQ_GROUPED_INPUTS_PER_TX);
   EXPECT_EQ(tx.pqSignatures.size(), 1u);
-  EXPECT_EQ(tx.outputs.size(), 1u);
   EXPECT_LT(toBinaryArray(tx).size(), 30u * 1024);
 
   std::vector<PqResolvedInput> resolved;
-  for (const auto& in : merged.transaction.selected) {
+  for (const auto& in : r.selected) {
     for (const auto& f : funded) {
       if (f.input.prevTxid == in.prevTxid && f.input.prevOutIndex == in.prevOutIndex) {
         resolved.push_back(f.resolved);
@@ -550,11 +558,79 @@ TEST(PqGroupedAuthSender, LargePaymentsStopNeedingConsolidation) {
 
   req.signingHeight = P::PQ_GROUPED_AUTH_HEIGHT;
   PqSendResult r = buildPqSend(available, me, req);
-  EXPECT_GE(r.selected.size(), 151u);
+  // 15 000 + fee 1 at 100 per input: exactly 151 inputs, one of them carrying
+  // the key, the other 150 references to it. (This branch's sender has no
+  // sweep step, so nothing beyond the covering inputs is selected.)
+  EXPECT_EQ(r.selected.size(), 151u);
   EXPECT_EQ(r.tx.pqSignatures.size(), 1u);
-  // The sweep folds up to PQ_SWEEP_MAX_EXTRA_KEY_REFERENCES more of the same key.
-  EXPECT_LE(r.selected.size(), 151u + PQ_SWEEP_MAX_EXTRA_KEY_REFERENCES);
-  EXPECT_GE(available.size() - r.selected.size(), PQ_SWEEP_KEEP_OUTPUTS);
+}
+
+// --- Compact (hidden-amount) transactions --------------------------------------
+//
+// Grouped authorization and compact transactions are separate, independently
+// gated features. A compact transaction always carries its inputs' own keys
+// and one signature per input; a key-reference input is outside its shape and
+// must be refused cleanly, in memory and on the wire.
+
+namespace {
+
+Transaction compactTxWith(const Owner& a) {
+  Transaction tx;
+  tx.version = TRANSACTION_VERSION_1;
+  tx.txType = TX_COMPACT_PQ;
+  tx.unlockHeight = 0;  // TransactionPrefix leaves this uninitialized
+  PqInput carrier;
+  carrier.authPub.assign(a.pub.begin(), a.pub.end());
+  carrier.rhoReveal.assign(PQ_RHO_SIZE, 7);
+  tx.inputs.push_back(carrier);
+  PqInput second = carrier;
+  second.prevOutIndex = 1;
+  tx.inputs.push_back(second);
+  TransactionOutput out;
+  out.amount = 0;
+  PqCompactOutput target;
+  target.kemCt.assign(PQ_KEM_CIPHERTEXT_SIZE, 3);
+  target.encPayload.assign(PQ_COMPACT_PAYLOAD_SIZE, 4);
+  out.target = target;
+  tx.outputs.push_back(out);
+  tx.compactProof = {0x01};
+  tx.pqSignatures.resize(tx.inputs.size());
+  return tx;
+}
+
+}  // namespace
+
+TEST(PqGroupedAuthCompact, KeyCarryingCompactTxPassesTheShapeCheck) {
+  Owner a = ownerOf(3, 1);
+  std::string why;
+  EXPECT_TRUE(checkCompactPqSemantic(compactTxWith(a), &why)) << why;
+}
+
+TEST(PqGroupedAuthCompact, KeyReferenceInputIsRefusedInMemory) {
+  Owner a = ownerOf(3, 1);
+  Transaction tx = compactTxWith(a);
+  // The key stays populated: only the reference marker makes it invalid, so
+  // this isolates the compact shape rule from the field-size checks.
+  boost::get<PqInput>(tx.inputs[1]).keyRef = 0;
+  std::string why;
+  EXPECT_FALSE(checkCompactPqSemantic(tx, &why));
+  EXPECT_NE(why.find("must carry its own key"), std::string::npos) << why;
+}
+
+TEST(PqGroupedAuthCompact, KeyReferenceInputIsRefusedOnTheWire) {
+  Owner a = ownerOf(3, 1);
+  Transaction tx = compactTxWith(a);
+  PqInput& ref = boost::get<PqInput>(tx.inputs[1]);
+  ref.keyRef = 0;
+  ref.authPub.clear();            // the reference form carries no key
+  tx.pqSignatures.resize(1);      // the serializer counts key-carrying inputs
+  Transaction parsed;
+  std::string why;
+  // Either the parser refuses the blob, or it parses into a transaction the
+  // compact semantic check refuses: there is no path to a valid compact
+  // transaction with a key-reference input.
+  EXPECT_TRUE(!fromBinaryArray(parsed, toBinaryArray(tx)) ||
+              !checkCompactPqSemantic(parsed, &why));
 }
 
 TEST(PqGroupedAuthSchedule, ActivationIsNotScheduledAndRidesOnTranscriptV2) {
