@@ -64,3 +64,8 @@ minimum becomes the proof MSIS. The weakest term overall is commitment hiding
 inflation, and is independent of B. End-to-end soundness stays ≈128-bit because
 of the 2^-127 knowledge error (HARDENING.md F-6). None of this covers QROM
 soundness or the hybrid/sieving variants the external reviewer may want to run.
+
+These are hardness numbers only. The 2^-127 knowledge error also needs the
+modular-lift condition (`tools/paramgen/lift_check.py`), which the tier sets
+failed until the 2026-11-29 regeneration. That regeneration moved only z4-side
+constants, so the instances above, and their results, are unchanged.

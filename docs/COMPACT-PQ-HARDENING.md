@@ -895,6 +895,9 @@ before the Core test suite means anything again.
   negative" below). Still owed: a z3 (over-norm mask) variant, a PoC
   for the original F1(a) `h`-before-`mu` ordering, and the
   bad-witness set (non-binary amount, nonzero carry, wrong opening).
+- Modular-lift condition for the tier sets — FIXED 2026-11-29 (see "Tier
+  regeneration: the modular-lift condition"); enforced in both generators
+  and in build.sh, executed forgery kept as a permanent negative.
 - Independent published-estimator run — DONE 2026-11-27 (see "Rebase onto
   master, compact-ON build, published estimator, DoS and fees"). Previously:
   Lattice Estimator against the
@@ -1256,4 +1259,90 @@ of 1. It covers: the template takes one of two pooled compact txs; a block with
 both is invalid; phase one runs at admission; a re-signed bad proof costs one
 verification and cools the outpoint; the honest tx for that outpoint is refused
 at admission at no cost; the same tx still enters a block kept-by-block.
+
+## Tier regeneration: the modular-lift condition (2026-11-29)
+
+### The defect (independent review F1, 2026-11-27, reproduced)
+
+The relation `A·w + t = 0` holds mod p = 12289. LaZer proves it mod q.
+The approximate-infinity (z4) proof shows that `s4 = pinv·(A·w + t) mod q`
+is short. That implies the mod-p relation only if `A·w + t ≡ p·s4 (mod q)`
+lifts to an integer equality, i.e. if
+
+    p·‖s4‖∞ + max|A·w + t| < q
+
+for every extractable s4. Nothing checked this. The tier generator
+extrapolated Bprime (the l2 bound on s4 that sizes stdev4 and Bz4) "affine
+in notes" from shape1/shape2, which made it about 6× too large at tier34
+(702,407). With q = 8,796,093,022,501 for every tier, the left side came to
+1.51 q at tier10/18 and 3.01 q at tier34.
+
+Executed: a cheating prover (z4 rejection and the `A·w+t ≡ 0 (mod p)`
+pre-check skipped, binary/carry and mask checks on) shifted one coefficient
+of one output commitment by q mod p = 2564 and proved with the original
+opening. The **stock verifier accepted** the 2-in/32-out proof, although
+the commitment is not `commit(amount, mask)`. The same shift at tier10/18
+was rejected, since `Bz4·p < q` there. Their soundness term was still only
+about 2^-106 per attempt, not the stated 2^-127.
+
+No inflation path was found. The balance and terminal rows are small
+enough to hold over ℤ regardless, and wallets and payment proofs
+recompute openings exactly. What failed was the commitment-opening
+relation, and with it the stated knowledge error for the tiers. Natives
+and tier6 always passed.
+
+### The fix
+
+- **`tools/paramgen/lift_check.py`.** This is the condition, with the
+  extracted ‖s4‖∞ taken as the larger of `2·Bz4 + 1` (the review's
+  coordinate argument) and `psi·Bprime` (the generator's own l2 statement).
+  The bound is `max|A·w+t| ≤ M = (p−1)(64 + 49·√768 + 1)`, using
+  representatives below p, a binary amount, and mask l2 ≤ 49.
+- **Bprime derived from the relation.** Honest s4 is nonzero only on the 3
+  commitment rows per note (the balance and terminal rows hold exactly over
+  ℤ), each coefficient at most M/p. So `Bprime = ⌈(M/p)·√(192·notes)⌉`,
+  which `gen_tiers.py` now uses.
+- **Enforcement.** Both `gen_tiers.py` and `gen_natives.py` refuse to emit
+  a set that fails the check. `build.sh` runs the check over every shipped
+  header.
+- **Regenerated all four tiers.** Tier6 also passed before; it is
+  regenerated for consistency with the new law. Only the z4 side moves:
+  Bprime, psi, stdev4 (log2 25→23 at tier34), Bz4, M4 and the proof-length
+  bound.
+  - q, the MSIS and MLWE instances and every other field are byte-identical,
+    so the published-estimator results stand unchanged.
+  - Tails and pinv are unchanged.
+  - The parameter-set digest changes, so pre-regeneration tier proofs no
+    longer verify.
+
+| set | Bprime old → new | Bz4 old → new | lift ratio old → new |
+|---|---|---|---|
+| tier6 | 131,702 → 48,292 | 254,792,834 → 63,698,208 | 0.753 → 0.188 |
+| tier10 | 213,231 → 62,345 | 509,585,669 → 127,396,417 | 1.506 → 0.377 |
+| tier18 | 376,290 → 83,644 | 509,585,669 → 127,396,417 | 1.506 → 0.377 |
+| tier34 | 702,407 → 114,958 | 1,019,171,338 → 254,792,834 | 3.012 → 0.753 |
+
+Natives are unchanged at 0.377. Proof sizes shrink by 64 B and are now
+pinned in `build.sh`: case 5 36,780, case 6 36,789, case 7 47,317,
+case 8 65,860, case 9 103,631.
+
+### Permanent negative
+
+`tests/CompactPQ/standalone/forgery/lift_forge.c` is run by `forgery.sh`.
+It uses the existing `CPQ_CHEAT` prover copy and checks three things:
+- the honest tier34 control must ACCEPT;
+- ±2564 on an output commitment must be REJECTED at tier34, tier18 and
+  tier10.
+
+Run against the pre-regeneration headers (with the build.sh lift check
+disabled for the experiment), it fails as intended:
+
+    FAIL: stock verifier ACCEPTED a wrong opening (2-in/32-out, delta 2564)
+
+`lift_check.py` fails on those headers too (tier10: 1.506 q).
+
+Still owed for the lift: a written proof of the extraction bound for
+LaZer's approximate-infinity proof, which the external reviewer should
+confirm. The check covers both candidate bounds, but the bound itself
+has not been proved here.
 
