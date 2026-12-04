@@ -20,6 +20,9 @@ g++ -O2 -c "$ROOT/tests/CompactPQ/standalone/hash_shim.cpp" -o "$B/hash_shim.o"
 gcc -O2 -I"$ROOT/src/CompactPQ" -c "$ROOT/tests/CompactPQ/standalone/cpq_harness.c" -o "$B/harness.o"
 g++ "$B"/*.o -L"$DEPS/lib" -Wl,-rpath,"$DEPS/lib" -lgmp -lmpfr -lcrypto -lm -lpthread -o "$B/cpq_harness"
 echo "built: $B/cpq_harness"
+# Every shipped parameter set must satisfy the modular-lift condition
+# (tools/paramgen/lift_check.py; independent review F1, 2026-11-27).
+python3 "$ROOT/tools/paramgen/lift_check.py"
 # prove_size <case> <file> <expected-size|0> : prove, verify plain, and (for
 # the native cases) assert the Stage-1 proof size is unchanged.
 prove_size(){
@@ -27,7 +30,7 @@ prove_size(){
   echo "case $1: $out"
   if [ "$3" != 0 ]; then
     sz=$(printf '%s' "$out" | sed -n 's/.*size=//p')
-    [ "$sz" = "$3" ] || { echo "FAIL: case $1 proof size $sz != Stage-1 $3"; exit 1; }
+    [ "$sz" = "$3" ] || { echo "FAIL: case $1 proof size $sz != pinned $3"; exit 1; }
   fi
   "$B/cpq_harness" verify "$1" "$2" plain
 }
@@ -52,12 +55,14 @@ prove_size 1 "$B/p1.bin" 30835
 prove_size 2 "$B/p2.bin" 23345
 prove_size 3 "$B/p3.bin" 25659
 prove_size 4 "$B/p4.bin" 28616
-# Tier case: 6 notes (2-in/4-out) on the tier6 parameter set.
-prove_size 5 "$B/p5.bin" 0
+# Tier case: 6 notes (2-in/4-out) on the tier6 parameter set. Tier sizes
+# are pinned from the 2026-11-29 regeneration (Bprime derived from the
+# relation, lift condition enforced): 36780 / 36789 / 47317 / 65860 / 103631.
+prove_size 5 "$B/p5.bin" 36780
 start=$(date +%s%N); "$B/cpq_harness" verify 5 "$B/p5.bin" plain >/dev/null; end=$(date +%s%N)
 echo "case 5 verify time: $(( (end-start)/1000000 )) ms"
 # Padded tier case: 5 active notes ride the 6-note tier (one dummy note).
-prove_size 6 "$B/p6.bin" 0
+prove_size 6 "$B/p6.bin" 36789
 reject 1 "$B/p1.bin" tamper
 reject 1 "$B/p1.bin" fee
 # F-5 negatives for the tier case: every mode must reject.
@@ -68,10 +73,10 @@ reject 1 "$B/p1.bin" cross5
 reject 6 "$B/p6.bin" cross5
 reject 5 "$B/p5.bin" cross6
 # Tier cases 7/8/9: tier10 (2-in/8-out), tier18 (2-in/16-out), tier34
-# (2-in/32-out -- the full multi-output target). Sizes are not pinned
-# here; the measured values are recorded in docs/COMPACT-PQ-HARDENING.md.
-for c in 7 8 9; do
-  prove_size $c "$B/p$c.bin" 0
+# (2-in/32-out -- the full multi-output target).
+for c in 7:47317 8:65860 9:103631; do
+  size=${c#*:}; c=${c%:*}
+  prove_size $c "$B/p$c.bin" $size
   start=$(date +%s%N); "$B/cpq_harness" verify $c "$B/p$c.bin" plain >/dev/null; end=$(date +%s%N)
   echo "case $c verify time: $(( (end-start)/1000000 )) ms"
   for mode in tamper fee trunc swap dup wamt; do reject $c "$B/p$c.bin" "$mode"; done
