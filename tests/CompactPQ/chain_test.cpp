@@ -261,7 +261,7 @@ TEST(CompactChain,V2AndHiddenTransfersShareBlocksAndRecover){
   CompactPqSpendInput funding;funding.source={inputs[0].prevTxid,0,sources[0].outputs[0],true,true};
   funding.opening.amount=inputs[0].amount;funding.opening.rho=inputs[0].rho;
   const auto deposit=buildCompactPqTransaction({funding},{{{owner.viewPub,owner.spendPub,hidden,44,17},true}},{minerAuth},chain,fee);
-  auto signing=pqSigningContextForHeight(15,chain);signing.txType=TX_PQ_V2;
+  auto signing=pqSigningContextForHeight(15,currency.pqUpgradeHeights(),chain);signing.txType=TX_PQ_V2;
   auto ordinary=buildPqTransactionWithProof({inputs[1]},{{owner.viewPub,owner.spendPub,400,44},
       {miner.pqViewPk(),miner.pqSpendPk(),inputs[1].amount-400-fee}},{minerAuth},0,{},signing);
   for(const auto& tx:{deposit,ordinary.tx}){
