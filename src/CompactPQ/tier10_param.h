@@ -26,7 +26,7 @@
 // Norm proofs
 // binary: yes (dimension: 24)
 // exact euclidean: yes (dimensions: [12, 12, 12, 12, 12, 12, 12, 12, 12, 12], bounds: [49.0, 49.0, 49.0, 49.0, 49.0, 49.0, 49.0, 49.0, 49.0, 49.0])
-// approximate infinity: yes (psi: 5055.3623, dimension: 32, bound: 213231.15)
+// approximate infinity: yes (psi: 4322.5627, dimension: 32, bound: 62345.0)
 // 
 // Challenge space
 // c uniform in [-omega,omega] = [-8,8], o(c)=c, sqrt(l1(o(c)*c)) <= eta = 140
@@ -35,14 +35,14 @@
 // stdev1 = 406323.2, log(stdev1/1.55) = 18.0
 // stdev2 = 6348.8, log(stdev2/1.55) = 12.0
 // stdev3 = 12697.6, log(stdev3/1.55) = 13.0
-// stdev4 = 26004685.0, log(stdev4/1.55) = 24.0
+// stdev4 = 6501171.2, log(stdev4/1.55) = 22.0
 // 
 // Repetition rate
 // M1 = 2.4955341
 // M2 = 3.6383095
 // M3 = 1.0277448
-// M4 = 1.0113936
-// total = 9.4377538
+// M4 = 1.0156167
+// total = 9.4771615
 // 
 // Security
 // MSIS dimension: 28
@@ -51,7 +51,7 @@
 // MLWE root hermite factor: 1.0028883
 // 
 // Proof size
-// ~ 48.21875 KiB
+// ~ 48.15625 KiB
 // 
 // 50 bit moduli for degree 64: [1125899906840833, 1125899906839937]
 // bit length of products: [49, 99]
@@ -82,7 +82,7 @@ static const limb_t _tier10_param_scM2_limbs[] = {11991370117609278036UL, 117747
 static const int_t _tier10_param_scM2 = {{(limb_t *)_tier10_param_scM2_limbs, 3, 0}};
 static const limb_t _tier10_param_scM3_limbs[] = {4067796464612387083UL, 511801682797127996UL, 1UL};
 static const int_t _tier10_param_scM3 = {{(limb_t *)_tier10_param_scM3_limbs, 3, 0}};
-static const limb_t _tier10_param_scM4_limbs[] = {6813991215978596915UL, 210174559803255950UL, 1UL};
+static const limb_t _tier10_param_scM4_limbs[] = {16920191044463845560UL, 288077236530595547UL, 1UL};
 static const int_t _tier10_param_scM4 = {{(limb_t *)_tier10_param_scM4_limbs, 3, 0}};
 static const limb_t _tier10_param_stdev1sq_limbs[] = {165098542858UL, 0UL};
 static const int_t _tier10_param_stdev1sq = {{(limb_t *)_tier10_param_stdev1sq_limbs, 2, 0}};
@@ -90,7 +90,7 @@ static const limb_t _tier10_param_stdev2sq_limbs[] = {40307261UL, 0UL};
 static const int_t _tier10_param_stdev2sq = {{(limb_t *)_tier10_param_stdev2sq_limbs, 2, 0}};
 static const limb_t _tier10_param_stdev3sq_limbs[] = {161229046UL, 0UL};
 static const int_t _tier10_param_stdev3sq = {{(limb_t *)_tier10_param_stdev3sq_limbs, 2, 0}};
-static const limb_t _tier10_param_stdev4sq_limbs[] = {676243631547351UL, 0UL};
+static const limb_t _tier10_param_stdev4sq_limbs[] = {42265226971709UL, 0UL};
 static const int_t _tier10_param_stdev4sq = {{(limb_t *)_tier10_param_stdev4sq_limbs, 2, 0}};
 static const limb_t _tier10_param_inv2_limbs[] = {4398046511250UL};
 static const int_t _tier10_param_inv2 = {{(limb_t *)_tier10_param_inv2_limbs, 1, 1}};
@@ -99,7 +99,7 @@ static const int_t _tier10_param_inv4 = {{(limb_t *)_tier10_param_inv4_limbs, 1,
 static const unsigned int _tier10_param_n[10] = {12, 12, 12, 12, 12, 12, 12, 12, 12, 12};
 static const limb_t _tier10_param_Bz3sqr_limbs[] = {111012260217UL, 0UL};
 static const int_t _tier10_param_Bz3sqr = {{(limb_t *)_tier10_param_Bz3sqr_limbs, 2, 0}};
-static const limb_t _tier10_param_Bz4_limbs[] = {509585669UL};
+static const limb_t _tier10_param_Bz4_limbs[] = {127396417UL};
 static const int_t _tier10_param_Bz4 = {{(limb_t *)_tier10_param_Bz4_limbs, 1, 0}};
 static const limb_t _tier10_param_Pmodq_limbs[] = {1579305345UL};
 static const int_t _tier10_param_Pmodq = {{(limb_t *)_tier10_param_Pmodq_limbs, 1, 0}};
@@ -135,7 +135,7 @@ static const abdlop_params_t _tier10_param_tbox = {{ _tier10_param_ring, _tier10
 static const abdlop_params_t _tier10_param_quad_eval_ = {{ _tier10_param_ring, _tier10_param_dcomp, 154, 83, 9, 4, 28, _tier10_param_Bsq, 1, 8, 5, 140, 1, 18, _tier10_param_scM1, _tier10_param_stdev1sq, 2, 12, _tier10_param_scM2, _tier10_param_stdev2sq}};
 static const abdlop_params_t _tier10_param_quad_many_ = {{ _tier10_param_ring, _tier10_param_dcomp, 154, 83, 12, 1, 28, _tier10_param_Bsq, 1, 8, 5, 140, 1, 18, _tier10_param_scM1, _tier10_param_stdev1sq, 2, 12, _tier10_param_scM2, _tier10_param_stdev2sq}};
 static const lnp_quad_eval_params_t _tier10_param_quad_eval = {{ _tier10_param_quad_eval_, _tier10_param_quad_many_, 6}};
-static const lnp_tbox_params_t _tier10_param = {{ _tier10_param_tbox, _tier10_param_quad_eval, 24, _tier10_param_n, 32, 10, 154, 2, 13, _tier10_param_scM3, _tier10_param_stdev3sq, 2, 24, _tier10_param_scM4, _tier10_param_stdev4sq, _tier10_param_Bz3sqr, _tier10_param_Bz4, &_tier10_param_l2Bsq[0], _tier10_param_inv4, 49376UL }};
+static const lnp_tbox_params_t _tier10_param = {{ _tier10_param_tbox, _tier10_param_quad_eval, 24, _tier10_param_n, 32, 10, 154, 2, 13, _tier10_param_scM3, _tier10_param_stdev3sq, 2, 22, _tier10_param_scM4, _tier10_param_stdev4sq, _tier10_param_Bz3sqr, _tier10_param_Bz4, &_tier10_param_l2Bsq[0], _tier10_param_inv4, 49312UL }};
 
 static const unsigned int tier10_param_Ps[24] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23};
 static const unsigned int tier10_param_Es0[12] = {24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35};

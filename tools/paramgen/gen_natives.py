@@ -42,6 +42,7 @@ import sys
 
 sys.path.insert(0, ".")
 import lnp_tbox  # noqa: E402
+from lift_check import check_body  # noqa: E402
 from lnp_tbox import SETS, generate  # noqa: E402
 from estimator_delta import delta_0f  # noqa: E402
 
@@ -110,6 +111,7 @@ def regen(which):
                       file=sys.stderr)
                 break
         sys.exit(1)
+    check_body(which, body)  # modular-lift condition (lift_check.py)
     m = re.search(r"// modulus q = (\d+)", body)
     q = int(m.group(1))
     tail = build_tail(prefix, name, q, params["m1"], params["nbin"],
