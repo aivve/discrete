@@ -26,7 +26,7 @@
 // Norm proofs
 // binary: yes (dimension: 48)
 // exact euclidean: yes (dimensions: [12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12], bounds: [49.0, 49.0, 49.0, 49.0, 49.0, 49.0, 49.0, 49.0, 49.0, 49.0, 49.0, 49.0, 49.0, 49.0, 49.0, 49.0, 49.0, 49.0, 49.0, 49.0, 49.0, 49.0, 49.0, 49.0, 49.0, 49.0, 49.0, 49.0, 49.0, 49.0, 49.0, 49.0, 49.0, 49.0])
-// approximate infinity: yes (psi: 3069.3321, dimension: 104, bound: 702407.34)
+// approximate infinity: yes (psi: 4688.498, dimension: 104, bound: 114958.0)
 // 
 // Challenge space
 // c uniform in [-omega,omega] = [-8,8], o(c)=c, sqrt(l1(o(c)*c)) <= eta = 140
@@ -35,14 +35,14 @@
 // stdev1 = 406323.2, log(stdev1/1.55) = 18.0
 // stdev2 = 6348.8, log(stdev2/1.55) = 12.0
 // stdev3 = 25395.2, log(stdev3/1.55) = 14.0
-// stdev4 = 52009370.0, log(stdev4/1.55) = 25.0
+// stdev4 = 13002342.0, log(stdev4/1.55) = 23.0
 // 
 // Repetition rate
 // M1 = 5.3214109
 // M2 = 3.7533174
 // M3 = 1.0229596
-// M4 = 1.0312109
-// total = 21.069201
+// M4 = 1.0132586
+// total = 20.70241
 // 
 // Security
 // MSIS dimension: 30
@@ -51,7 +51,7 @@
 // MLWE root hermite factor: 1.0028883
 // 
 // Proof size
-// ~ 106.12891 KiB
+// ~ 106.06641 KiB
 // 
 // 50 bit moduli for degree 64: [1125899906840833, 1125899906839937]
 // bit length of products: [49, 99]
@@ -82,7 +82,7 @@ static const limb_t _tier34_param_scM2_limbs[] = {15367205596145617272UL, 138962
 static const int_t _tier34_param_scM2 = {{(limb_t *)_tier34_param_scM2_limbs, 3, 0}};
 static const limb_t _tier34_param_scM3_limbs[] = {9634722581893531487UL, 423530543861563709UL, 1UL};
 static const int_t _tier34_param_scM3 = {{(limb_t *)_tier34_param_scM3_limbs, 3, 0}};
-static const limb_t _tier34_param_scM4_limbs[] = {10593811167078475794UL, 575738613760966400UL, 1UL};
+static const limb_t _tier34_param_scM4_limbs[] = {3180979613661220394UL, 244578413302997478UL, 1UL};
 static const int_t _tier34_param_scM4 = {{(limb_t *)_tier34_param_scM4_limbs, 3, 0}};
 static const limb_t _tier34_param_stdev1sq_limbs[] = {165098542858UL, 0UL};
 static const int_t _tier34_param_stdev1sq = {{(limb_t *)_tier34_param_stdev1sq_limbs, 2, 0}};
@@ -90,7 +90,7 @@ static const limb_t _tier34_param_stdev2sq_limbs[] = {40307261UL, 0UL};
 static const int_t _tier34_param_stdev2sq = {{(limb_t *)_tier34_param_stdev2sq_limbs, 2, 0}};
 static const limb_t _tier34_param_stdev3sq_limbs[] = {644916183UL, 0UL};
 static const int_t _tier34_param_stdev3sq = {{(limb_t *)_tier34_param_stdev3sq_limbs, 2, 0}};
-static const limb_t _tier34_param_stdev4sq_limbs[] = {2704974526189404UL, 0UL};
+static const limb_t _tier34_param_stdev4sq_limbs[] = {169060907886838UL, 0UL};
 static const int_t _tier34_param_stdev4sq = {{(limb_t *)_tier34_param_stdev4sq_limbs, 2, 0}};
 static const limb_t _tier34_param_inv2_limbs[] = {4398046511250UL};
 static const int_t _tier34_param_inv2 = {{(limb_t *)_tier34_param_inv2_limbs, 1, 1}};
@@ -99,7 +99,7 @@ static const int_t _tier34_param_inv4 = {{(limb_t *)_tier34_param_inv4_limbs, 1,
 static const unsigned int _tier34_param_n[34] = {12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12};
 static const limb_t _tier34_param_Bz3sqr_limbs[] = {444049040871UL, 0UL};
 static const int_t _tier34_param_Bz3sqr = {{(limb_t *)_tier34_param_Bz3sqr_limbs, 2, 0}};
-static const limb_t _tier34_param_Bz4_limbs[] = {1019171338UL};
+static const limb_t _tier34_param_Bz4_limbs[] = {254792834UL};
 static const int_t _tier34_param_Bz4 = {{(limb_t *)_tier34_param_Bz4_limbs, 1, 0}};
 static const limb_t _tier34_param_Pmodq_limbs[] = {1579305345UL};
 static const int_t _tier34_param_Pmodq = {{(limb_t *)_tier34_param_Pmodq_limbs, 1, 0}};
@@ -183,7 +183,7 @@ static const abdlop_params_t _tier34_param_tbox = {{ _tier34_param_ring, _tier34
 static const abdlop_params_t _tier34_param_quad_eval_ = {{ _tier34_param_ring, _tier34_param_dcomp, 490, 85, 9, 4, 30, _tier34_param_Bsq, 1, 8, 5, 140, 1, 18, _tier34_param_scM1, _tier34_param_stdev1sq, 2, 12, _tier34_param_scM2, _tier34_param_stdev2sq}};
 static const abdlop_params_t _tier34_param_quad_many_ = {{ _tier34_param_ring, _tier34_param_dcomp, 490, 85, 12, 1, 30, _tier34_param_Bsq, 1, 8, 5, 140, 1, 18, _tier34_param_scM1, _tier34_param_stdev1sq, 2, 12, _tier34_param_scM2, _tier34_param_stdev2sq}};
 static const lnp_quad_eval_params_t _tier34_param_quad_eval = {{ _tier34_param_quad_eval_, _tier34_param_quad_many_, 6}};
-static const lnp_tbox_params_t _tier34_param = {{ _tier34_param_tbox, _tier34_param_quad_eval, 48, _tier34_param_n, 104, 34, 490, 2, 14, _tier34_param_scM3, _tier34_param_stdev3sq, 2, 25, _tier34_param_scM4, _tier34_param_stdev4sq, _tier34_param_Bz3sqr, _tier34_param_Bz4, &_tier34_param_l2Bsq[0], _tier34_param_inv4, 108676UL }};
+static const lnp_tbox_params_t _tier34_param = {{ _tier34_param_tbox, _tier34_param_quad_eval, 48, _tier34_param_n, 104, 34, 490, 2, 14, _tier34_param_scM3, _tier34_param_stdev3sq, 2, 23, _tier34_param_scM4, _tier34_param_stdev4sq, _tier34_param_Bz3sqr, _tier34_param_Bz4, &_tier34_param_l2Bsq[0], _tier34_param_inv4, 108612UL }};
 
 static const unsigned int tier34_param_Ps[48] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47};
 static const unsigned int tier34_param_Es0[12] = {48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59};

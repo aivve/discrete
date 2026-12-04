@@ -24,7 +24,17 @@
 #                        nbin = notes + 6 and is wrong at tier nbin)
 #   n = [12]*notes, B = [49]*notes, nprime = 3*notes + 2,
 #   alpha = ceil(sqrt(2401*notes + 64*nbin))   (witness-layout l2 law),
-#   Bprime affine in notes (slope from the shipped shape1/shape2 values).
+#   Bprime = lift_check.honest_bprime(notes)   (2026-11-29, see below).
+#
+# Bprime (the l2 bound on s4 = pinv*(A*w + t) that sizes stdev4 and Bz4)
+# was first extrapolated affine in notes from shape1/shape2. That made it
+# 6x too large at tier34 (702,407 against a rigorous 114,958). Through Bz4
+# it broke the modular-lift condition that turns the mod-q statement into
+# the mod-12289 relation: tier10/18 at 1.51 q and tier34 at 3.01 q. A
+# cheating tier34 prover then got a commitment off by q mod p accepted
+# (independent review F1, reproduced). Bprime is now derived from the
+# relation (lift_check.py), and every generated set must pass the lift
+# check before it is written.
 #
 # pinv in each tail is redc(12289^-1 mod q) for THAT set's generated q --
 # the canonical derivation, matching shape3/mixed exactly.
@@ -42,6 +52,7 @@ import sys
 
 sys.path.insert(0, ".")
 import lnp_tbox  # noqa: E402
+from lift_check import check_body, honest_bprime  # noqa: E402
 from lnp_tbox import SETS, generate  # noqa: E402
 from estimator_delta import delta_0f  # noqa: E402
 
@@ -53,10 +64,6 @@ KAPPA = 192
 TARGET = delta_0f(620)
 TIERS = (6, 10, 18, 34)
 
-B1 = SETS["shape1"]["Bprime"]
-SLOPE = SETS["shape2"]["Bprime"] - B1
-
-
 def alpha_of(notes, nbin):
     return math.ceil(math.sqrt(2401 * notes + 64 * nbin))
 
@@ -67,7 +74,7 @@ def build_params(notes):
         name=f"_tier{notes}_param", log2q=43, d=64,
         m1=nbin + 12 * notes, alpha=alpha_of(notes, nbin), l=0,
         nbin=nbin, n=[12] * notes, B=[49] * notes,
-        nprime=3 * notes + 2, Bprime=B1 + (notes - 1) * SLOPE,
+        nprime=3 * notes + 2, Bprime=honest_bprime(notes),
     )
 
 
@@ -115,6 +122,7 @@ def gen_tier(notes):
     m = re.search(r"// modulus q = (\d+)", body)
     assert m, "generated header has no modulus line"
     q = int(m.group(1))
+    ratio = check_body(f"tier{notes}", body)  # exits if the lift fails
     tail = build_tail(notes, q)
     here = os.path.dirname(os.path.abspath(__file__))
     with open(os.path.join(here, "tails", f"tier{notes}.tail"), "w") as f:
@@ -124,7 +132,8 @@ def gen_tier(notes):
     with open(out, "w") as f:
         f.write(body + tail)
     print(f"--- tier{notes} (notes={notes}, nbin={notes + 14}, "
-          f"m1={notes + 14 + 12 * notes}, alpha={alpha_of(notes, notes + 14)})")
+          f"m1={notes + 14 + 12 * notes}, alpha={alpha_of(notes, notes + 14)}, "
+          f"Bprime={honest_bprime(notes)}, lift ratio {ratio:.3f})")
     for line in body.splitlines():
         if re.search(r"modulus q|MSIS dimension|root hermite|MLWE dimension|"
                      r"s1: m1|s2: m2|binary: yes|Proof size|~ .* KiB", line):
