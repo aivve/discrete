@@ -18,6 +18,7 @@
 
 #include "gtest/gtest.h"
 
+#include "CryptoNoteCore/CompactPqValidation.h"
 #include "CryptoNoteCore/CryptoNoteFormatUtils.h"
 #include "CryptoNoteCore/CryptoNoteSerialization.h"
 #include "CryptoNoteCore/CryptoNoteTools.h"
@@ -33,6 +34,7 @@
 #include "PqTxType.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <string>
@@ -601,6 +603,65 @@ TEST(PqGroupedAuthSchedule, ActivationIsNotScheduledAndRidesOnTranscriptV2) {
   EXPECT_FALSE(pqSigningContextForHeight(std::numeric_limits<uint32_t>::max() - 1, mainnet, genesis).groupedAuth);
   const PqSigningContext at = pqSigningContextForHeight(P::PQ_GROUPED_AUTH_HEIGHT, mainnet, genesis);
   EXPECT_TRUE(at.groupedAuth && at.useV2);
+}
+
+// Grouped authorization stays out of the compact family. The semantic check
+// needs the compact backend, so these skip on builds without
+// BUILD_COMPACT_PQ (where checkCompactPqSemantic refuses everything with
+// "compact backend not built"). The vendored googletest predates GTEST_SKIP.
+namespace {
+Transaction compactTxWith(const Owner& a) {
+  Transaction tx;
+  tx.version = TRANSACTION_VERSION_1;
+  tx.txType = TX_COMPACT_PQ;
+  tx.unlockHeight = 0;
+  PqInput carrier;
+  carrier.authPub.assign(a.pub.begin(), a.pub.end());
+  carrier.rhoReveal.assign(PQ_RHO_SIZE, 7);
+  tx.inputs.push_back(carrier);
+  PqInput second = carrier;
+  second.prevOutIndex = 1;
+  tx.inputs.push_back(second);
+  TransactionOutput out;
+  out.amount = 0;
+  PqCompactOutput target;
+  target.kemCt.assign(PQ_KEM_CIPHERTEXT_SIZE, 3);
+  target.encPayload.assign(PQ_COMPACT_PAYLOAD_SIZE, 4);
+  out.target = target;
+  tx.outputs.push_back(out);
+  tx.compactProof = {0x01};
+  tx.pqSignatures.resize(tx.inputs.size());
+  return tx;
+}
+}  // namespace
+
+TEST(PqGroupedAuthCompact, KeyCarryingCompactTxPassesTheShapeCheck) {
+  if (!compactPqSupported()) { std::printf("compact backend not built: skipped\n"); return; }
+  std::string why;
+  EXPECT_TRUE(checkCompactPqSemantic(compactTxWith(ownerOf(3, 1)), &why)) << why;
+}
+
+TEST(PqGroupedAuthCompact, KeyReferenceInputIsRefusedInMemory) {
+  if (!compactPqSupported()) { std::printf("compact backend not built: skipped\n"); return; }
+  Transaction tx = compactTxWith(ownerOf(3, 1));
+  // The key stays populated: only the reference marker makes it invalid.
+  boost::get<PqInput>(tx.inputs[1]).keyRef = 0;
+  std::string why;
+  EXPECT_FALSE(checkCompactPqSemantic(tx, &why));
+  EXPECT_NE(why.find("must carry its own key"), std::string::npos) << why;
+}
+
+TEST(PqGroupedAuthCompact, KeyReferenceInputIsRefusedOnTheWire) {
+  Transaction tx = compactTxWith(ownerOf(3, 1));
+  PqInput& ref = boost::get<PqInput>(tx.inputs[1]);
+  ref.keyRef = 0;
+  ref.authPub.clear();        // the reference form carries no key
+  tx.pqSignatures.resize(1);  // the serializer counts key-carrying inputs
+  Transaction parsed;
+  std::string why;
+  // Either the blob does not parse, or it parses into a transaction the
+  // compact semantic check refuses (on every build).
+  EXPECT_TRUE(!fromBinaryArray(parsed, toBinaryArray(tx)) || !checkCompactPqSemantic(parsed, &why));
 }
 
 int main(int argc, char** argv) {
