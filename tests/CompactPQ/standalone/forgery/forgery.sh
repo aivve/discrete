@@ -29,10 +29,12 @@ gcc $CFLAGS $CINC -c "$F/lazer/build-native/lazer_amount_only.c" -o "$F/lazer_ch
 gcc -O2 -I"$F/CompactPQ" $CINC -c "$F/CompactPQ/mixed_proof.c" -o "$F/mixed_cheat.o"
 gcc -O2 -I"$ROOT/src/CompactPQ" -c "$H/forge.c" -o "$F/forge.o"
 gcc -O2 -I"$ROOT/src/CompactPQ" -c "$H/verify_main.c" -o "$F/verify_main.o"
+gcc -O2 -I"$ROOT/src/CompactPQ" -c "$H/lift_forge.c" -o "$F/lift_forge.o"
 SHARED=$(ls "$B"/*.o | grep -v -e '/lazer.o$' -e '/mixed_proof.o$' -e '/harness.o$')
 LIBS="-L$DEPS/lib -Wl,-rpath,$DEPS/lib -lgmp -lmpfr -lcrypto -lm -lpthread"
 g++ "$F/forge.o" "$F/mixed_cheat.o" "$F/lazer_cheat.o" $SHARED $LIBS -o "$F/forge"
 g++ "$F/verify_main.o" "$B/mixed_proof.o" "$B/lazer.o" $SHARED $LIBS -o "$F/verify"
+g++ "$F/lift_forge.o" "$F/mixed_cheat.o" "$F/lazer_cheat.o" $SHARED $LIBS -o "$F/lift_forge"
 BZ4=$(sed -n 's/.*_shape2_param_Bz4_limbs\[\] = {\([0-9]*\)UL}.*/\1/p' "$ROOT/src/CompactPQ/shape2_param.h")
 cd "$F"
 # Pass 1: false witness, honest-but-huge z4; the prove itself fails (capacity), only the V/z4 dump is used.
@@ -50,3 +52,21 @@ case "$out" in
   *REJECT*) echo "forgery negative: $out (V changed after the z4 swap)";;
   *) echo "FAIL: forgery judge did not run cleanly: $out"; exit 1;;
 esac
+
+# Lift-gap negative (independent review F1, 2026-11-27). Shift one coefficient
+# of one output commitment by q mod p (2564 for every tier modulus) and prove
+# with the original opening. Before the derived Bprime (2026-11-29) the stock
+# verifier ACCEPTED this at tier34 (32 outputs). Control: delta 0 must accept,
+# so a REJECT below means the lift holds, not that the driver is broken.
+CPQ_CHEAT=1 ./lift_forge 0 0 2 32 ls0.bin lp0.bin | sed 's/^/forgery: /'
+out=$(./verify ls0.bin lp0.bin 2>&1) || { echo "FAIL: lift control (honest tier34) rejected: $out"; exit 1; }
+for outs in 32 16 8; do
+  for delta in 2564 -2564; do
+    rm -f ls.bin lp.bin
+    if CPQ_CHEAT=1 ./lift_forge $delta 0 2 $outs ls.bin lp.bin | sed 's/^/forgery: /'; [ -s lp.bin ]; then
+      out=$(./verify ls.bin lp.bin 2>&1) && { echo "FAIL: stock verifier ACCEPTED a wrong opening (2-in/$outs-out, delta $delta): $out"; exit 1; }
+      case "$out" in *REJECT*) :;; *) echo "FAIL: lift judge did not run cleanly: $out"; exit 1;; esac
+    fi
+  done
+done
+echo "lift negative: wrong commitment openings rejected at tier34/18/10 (control accepts)"
