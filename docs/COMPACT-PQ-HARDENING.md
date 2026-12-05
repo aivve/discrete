@@ -916,7 +916,8 @@ before the Core test suite means anything again.
   included in a follow-up once the team responds.
 - Byte-weighted fees — DONE 2026-11-27 as verification-weighted fees with a
   per-block budget (see the 2026-11-27 section); calibration on the generic
-  backend still owed. Wallet exact-amount rule still open. (Verify-once wiring
+  backend still owed. Wallet exact-amount rule still open. (Calibrated on
+  the generic backend and the exact-amount leak fixed, 2026-12-04.) (Verify-once wiring
   landed in the Stage-2 prep section above, awaiting the MSI build.
   Decoder fuzzing and the `abort()` reachability audit are closed —
   see the Stage 1 gates section above.)
@@ -1346,3 +1347,126 @@ LaZer's approximate-infinity proof, which the external reviewer should
 confirm. The check covers both candidate bounds, but the bound itself
 has not been proved here.
 
+## Remaining review findings fixed; weights calibrated (2026-12-04)
+
+Fixes for the open items from the 2026-11-27 independent review (F2–F5) and
+the older test-gap items. Activation stays unset on every network.
+
+### F3: native shapes whose carry cannot close now use tier6
+
+The native sets encode the balance-row carry with K = 2 (alphabet [−4, 3]).
+Enumerating every native public shape (hidden inputs, hidden outputs, and
+whether public in, public out and fee are nonzero) against that alphabet,
+with parity, finds one failure: 0 hidden inputs, 4 hidden outputs, a public
+output and a fee. The per-bit sum reaches −6 there, and honest proving
+returned `XDS_CPQ_WITNESS`.
+
+`layout_for` now runs the same closure check (`native_carry_closes`, public
+statement data only) and sends a non-closing native statement to the tier6
+set, whose K = 6 closes every shape. Prover and verifier pick the same
+layout. Consensus pricing already matches: such a transaction has at least
+6 wire records, so it carries tier6 weight.
+
+Harness case 16 is the reviewer's failing statement. It now proves on tier6
+(36,762 B, pinned), and tamper, fee and cross-shape replay all reject.
+
+### F2: a block that carries compact work proves its PoW first
+
+A peer block's transactions are admitted kept-by-block, and so verified,
+before the block itself. For a block that carries compact transactions and
+extends our tip, `CryptoNoteProtocolHandler::compactBlockPowFirst` now
+checks its proof of work first: one signature check and one memory-hard
+hash, against the tip difficulty. It covers both NOTIFY_NEW_BLOCK and lite
+blocks. A failing block drops the peer before any compact proof is
+verified.
+
+Blocks that do not extend the tip have no known target at that point. They
+stay bounded by the per-block weight pre-pass (below). Junk compact txs left
+in the pool from such a block are not re-verified at any real cost: the
+bad-proof cache answers byte-identical replays.
+
+### F4: a node that cannot validate compact proofs refuses to start
+
+`xds_cpq_environment_ok()` (thread-safe MPFR, backend initialised) is now
+part of the API. `compactPqNodeReady()` adds the build check. When the
+network has a compact activation height, `Core::init` refuses to start a
+node that is not ready, with the reason. Previously such a node would have
+rejected every compact block and forked off. With activation unset (every
+network today) the check never runs. The verdict cache already holds only
+`XDS_CPQ_INVALID_PROOF`, since 2026-11-27.
+
+### F5: no amount leaks from hidden spends; change position is random
+
+- A hidden input spent only to public outputs now always keeps a hidden
+  (possibly zero) change note. Before, an exact withdrawal revealed the
+  note's amount, and with it the payment that created it.
+- The change note is inserted at a uniformly random output position
+  (`CompactPqSendResult::changeIndex`), so it is no longer marked by being
+  last. Payment-proof records follow the moved indices.
+
+Tests: `CompactPaymentProof.HiddenSpendToPublicKeepsHiddenChange` and
+`.ChangePositionIsNotFixed`. The existing proof tests now read
+`changeIndex` instead of assuming positions.
+
+### New permanent negatives (`tests/CompactPQ/standalone/forgery/`)
+
+- **z3 variant of N1.** The cheat prover perturbs z3 after computing it. The
+  combiner V must change and the stock verifier must reject. Run against the
+  pre-fix `496c4c22` objects it fails as intended: "V unchanged after a z3
+  change — z3 is not bound into the transcript".
+- **Bad witnesses.** `bad_witness.c` uses the `CPQ_CHEAT` prover with its
+  witness checks skipped. The cheat copy also fills the whole witness past an
+  over-norm mask, so the norm proof itself is what has to fail. It proves:
+  - unbalanced amounts;
+  - an over-norm mask (l2² = 3072 > 2401), committed correctly;
+  - a commitment opened to amount + 1;
+
+  at 2-in/2-out (native) and 2-in/4-out (tier6). Every proof produced is
+  rejected, and the honest controls accept. Results: the unbalanced and
+  wrong-opening provers produce nothing (`XDS_CPQ_CAPACITY`); the over-norm
+  prover produces a proof and the verifier rejects it.
+- Not covered: non-binary amount bits, which the witness API cannot express,
+  and an executed forgery of the original F1(a) `h`-ordering. The latter
+  would need the pre-hardening September code, which is not in this tree.
+  The transcript change that fixed it is covered by the tamper modes and by
+  the z3/z4 negatives.
+
+### Weight calibration on the default backend
+
+Verify time per case, best of 3 (WSL, x86_64), on the generic LaZer backend
+Core builds by default (liboqs AES, no AVX2) and on AVX2:
+
+| set | generic | AVX2 | generic ÷ native | old weight | new weight |
+|---|---|---|---|---|---|
+| native (4 notes) | 191 ms | 104 ms | 1 | 1 | 1 |
+| tier6 | 291 | 168 | 1.5 | 2 | 2 |
+| tier10 | 456 | 306 | 2.4 | 4 | 3 |
+| tier18 | 942 | 704 | 4.9 | 10 | 7 |
+| tier34 | 2,293 | 1,896 | 12.0 | 34 | 18 |
+
+New weights take the larger of the two backends' ratios (AVX2: 1.6 / 2.9 /
+6.8 / 18.2), rounded up. The earlier "~80 ms per unit" was wrong for native
+proofs: a native proof is the most expensive per unit. The worst block under
+the old budget of 40 was 40 native proofs, about 7.6 s generic, not the
+3.2 s stated.
+
+- `PQ_COMPACT_BLOCK_VERIFY_BUDGET` 40 → **24** (about 4.6 s generic in the
+  worst case; still admits one tier34 transaction, per the static_assert).
+- `COMPACT_PQ_PEER_WORK_BUDGET` 68 → **48**.
+- The fee floor follows the weights: a tier34 transaction now pays 18×
+  `MINIMUM_FEE`, down from 34×.
+
+These are consensus constants. Activation is unset, so changing them costs
+nothing yet.
+
+### Still owed
+
+- A written proof of the approximate-infinity extraction bound behind the
+  lift check (both candidate bounds are enforced).
+- The external cryptographer review.
+- The LaZer disclosure follow-up (F1(b), the SZ reuse and the lift
+  condition).
+- Commitment hiding is the weakest term (2^169 core-SVP). Raising it means a
+  format change.
+- The verifier still uses MPFR and a float CRT step, and builds only with
+  clang-cl on Windows.
