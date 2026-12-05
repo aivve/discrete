@@ -107,6 +107,49 @@ jobs:
       - name: Verify returned PQ transaction fees across reorg and restart
         run: ctest --test-dir build/security -C Release --output-on-failure -R '^ReturnedPqFeeTests$'
 
+  compact-pq-linux:
+    name: Compact PQ (Linux)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@master
+        with:
+          fetch-depth: 0
+          ref: ${{ github.ref }}
+
+      - name: Build with BUILD_COMPACT_PQ=ON and run the compact suites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake git libboost-all-dev libssl-dev pkg-config libgmp-dev libmpfr-dev python3
+
+          # Confidential amounts (TX_COMPACT_PQ) are scheduled on the public
+          # testnet (PQ_COMPACT_ACTIVATION_HEIGHT_TESTNET), so the compact backend
+          # must build and pass here, not only on a developer machine. GMP and
+          # MPFR come from Ubuntu; its MPFR is built thread-safe, which the
+          # verifier requires (xds_cpq_environment_ok).
+          cmake -S . -B build/compact \
+            -D ARCH=default -D CMAKE_BUILD_TYPE=Release \
+            -D BUILD_TESTS=ON \
+            -D BUILD_COMPACT_PQ=ON \
+            -D OQS_BUILD_ONLY_LIB=ON \
+            -D BOOST_IGNORE_SYSTEM_PATHS_DEFAULT=ON \
+            -D BOOST_ROOT=/usr \
+            -D DISCRETE_BOOST_PREFER_MODULE=ON
+
+          cmake --build build/compact --config Release \
+            --target compact-pq-tests compact-pq-shape-contract-tests compact-pq-coder-tests \
+            compact-pq-transaction-tests CompactPqPaymentProofTests CompactPqCoreTests \
+            CompactPqChainTests Daemon SimpleWallet \
+            -- -j"$(nproc)"
+
+          ctest --test-dir build/compact -C Release --output-on-failure -R '^compact-pq-'
+
+      - name: Standalone harness and forgery negatives
+        run: |
+          # Proof sizes, the lift check over every parameter set, the tamper and
+          # cross-shape modes, production-mask runs, 1 MiB-stack verification, and
+          # the permanent forgery negatives (z4 N1, z3, tier lift, bad witnesses).
+          DEPS=/usr sh tests/CompactPQ/standalone/build.sh
+
   build-windows:
     name: Windows
     runs-on: windows-2022

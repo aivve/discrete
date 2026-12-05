@@ -234,7 +234,7 @@ jobs:
       - name: Build
         id: build
         run: |
-          sudo apt-get update && sudo apt-get install -y build-essential cmake git libboost-all-dev libssl-dev pkg-config
+          sudo apt-get update && sudo apt-get install -y build-essential cmake git libboost-all-dev libssl-dev pkg-config libgmp-dev libmpfr-dev
           build_folder="build/release"
           disc_ver=$(echo "$GITHUB_REF" | sed 's|refs/tags/||')
           release_name=discrete-cli-ubuntu24.04-"$disc_ver"
@@ -252,7 +252,11 @@ jobs:
             -D BOOST_ROOT=/usr \
             -D DISCRETE_BOOST_PREFER_MODULE=ON \
             -DOQS_BUILD_ONLY_LIB=ON \
+            -D BUILD_COMPACT_PQ=ON \
             ../..
+          # BUILD_COMPACT_PQ: confidential amounts are scheduled on the public testnet
+          # (PQ_COMPACT_ACTIVATION_HEIGHT_TESTNET); a node built without them stops
+          # following it at that height. Runtime needs libgmp10 and libmpfr6.
           cmake --build . --config Release --target Daemon SimpleWallet GreenWallet PaymentGateService AdminTools -- -j"$(nproc)"
 
           mkdir -p "$release_name"
@@ -301,7 +305,7 @@ jobs:
       - name: Build
         id: build
         run: |
-          sudo apt-get update && sudo apt-get install -y build-essential cmake git libboost-all-dev libssl-dev pkg-config
+          sudo apt-get update && sudo apt-get install -y build-essential cmake git libboost-all-dev libssl-dev pkg-config libgmp-dev libmpfr-dev
           build_folder="build/release"
           disc_ver=$(echo "$GITHUB_REF" | sed 's|refs/tags/||')
           release_name=discrete-cli-ubuntu26.04-"$disc_ver"
@@ -319,7 +323,11 @@ jobs:
             -D BOOST_ROOT=/usr \
             -D DISCRETE_BOOST_PREFER_MODULE=ON \
             -DOQS_BUILD_ONLY_LIB=ON \
+            -D BUILD_COMPACT_PQ=ON \
             ../..
+          # BUILD_COMPACT_PQ: confidential amounts are scheduled on the public testnet
+          # (PQ_COMPACT_ACTIVATION_HEIGHT_TESTNET); a node built without them stops
+          # following it at that height. Runtime needs libgmp10 and libmpfr6.
           cmake --build . --config Release --target Daemon SimpleWallet GreenWallet PaymentGateService AdminTools -- -j"$(nproc)"
 
           mkdir -p "$release_name"
