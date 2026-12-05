@@ -18,6 +18,11 @@ struct CompactPqDelta {
   std::vector<Crypto::Hash> nullifiers;
 };
 bool compactPqSupported();
+// Whether this node can validate compact proofs at all: the backend is built
+// in and its runtime requirements hold (thread-safe MPFR). A node on a network
+// with a compact activation height must not run without it: it would reject
+// every compact block and fork off.
+bool compactPqNodeReady(std::string* why=nullptr);
 // Proof-verification weight (CryptoNoteConfig.h compactPqVerifyWeight units)
 // this thread has actually spent, cache hits excluded. A meter for per-peer
 // wasted-work accounting, like freeRegPowEvaluationCount().

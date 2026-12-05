@@ -192,6 +192,15 @@ std::time_t Core::getStartTime() const {
 //-----------------------------------------------------------------------------------------------
 bool Core::init(const CoreConfig& config, const MinerConfig& minerConfig, bool load_existing) {
   m_config_folder = config.configFolder;
+  if (m_currency.compactPqScheduled()) {
+    std::string why;
+    if (!compactPqNodeReady(&why)) {
+      logger(ERROR, BRIGHT_RED) << "Confidential transactions activate at height "
+                                << m_currency.compactPqActivationHeight()
+                                << " on this network, but this node cannot validate them: " << why;
+      return false;
+    }
+  }
   bool r = m_mempool.init(m_config_folder);
   if (!(r)) { logger(ERROR, BRIGHT_RED) << "Failed to initialize memory pool"; return false; }
 

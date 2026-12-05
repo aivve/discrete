@@ -365,6 +365,9 @@ static int witness_bits(polyvec_t w,const xds_cpq_statement *s,
   polymat_t a;polyvec_t t;polymat_alloc(a,ring,l.rows,l.cols);polymat_set_zero(a); \
   polyvec_alloc(t,ring,l.rows);polyvec_set_zero(t);statement(a,t,ring,s,&l)
 
+int xds_cpq_environment_ok(void) {
+  return mpfr_buildopt_tls_p() && initialize_once();
+}
 xds_cpq_result xds_cpq_verify(const xds_cpq_statement *s,const uint8_t *proof,size_t size) {
   if(!proof || !size || size>XDS_CPQ_MAX_PROOF) return XDS_CPQ_ARGUMENT;
   if(!valid_statement(s)) return XDS_CPQ_STATEMENT;

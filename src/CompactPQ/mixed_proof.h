@@ -43,6 +43,11 @@ typedef struct {
 xds_cpq_result xds_cpq_prove(const xds_cpq_statement *, const xds_cpq_witness *,
   const uint8_t coins[32], uint8_t *proof, size_t capacity, size_t *proof_size);
 xds_cpq_result xds_cpq_verify(const xds_cpq_statement *, const uint8_t *proof, size_t proof_size);
+/* 1 when this process can prove and verify: MPFR built thread-safe and the
+ * backend initialized. Otherwise every prove/verify returns
+ * XDS_CPQ_UNSUPPORTED, so a node should refuse to start rather than reject
+ * every compact proof. */
+int xds_cpq_environment_ok(void);
 xds_cpq_result xds_cpq_commit(uint64_t amount, const int16_t *mask, size_t mask_count,
   uint8_t *commitment, size_t commitment_size);
 #ifdef __cplusplus

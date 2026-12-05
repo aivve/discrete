@@ -181,6 +181,14 @@ bool compactPqSupported(){
   return false;
 #endif
 }
+bool compactPqNodeReady(std::string* why){
+#ifdef DISCRETE_COMPACT_PQ
+  if(xds_cpq_environment_ok())return true;
+  return fail(why,"the compact backend's MPFR is not thread-safe or failed to initialize");
+#else
+  return fail(why,"this build has no compact backend (BUILD_COMPACT_PQ is off)");
+#endif
+}
 uint64_t compactPqVerifyWeightOf(const Transaction& tx){
   if(tx.version<TRANSACTION_VERSION_1 || tx.txType!=TX_COMPACT_PQ)return 0;
   return parameters::compactPqVerifyWeight(tx.inputs.size(),tx.outputs.size());

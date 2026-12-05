@@ -42,6 +42,8 @@ public:
     return m_compactPqActivationHeight != UINT32_MAX && height >= m_compactPqActivationHeight;
   }
   uint32_t compactPqBlockVerifyBudget() const { return m_compactPqBlockVerifyBudget; }
+  bool compactPqScheduled() const { return m_compactPqActivationHeight != UINT32_MAX; }
+  uint32_t compactPqActivationHeight() const { return m_compactPqActivationHeight; }
   uint64_t maxBlockHeight() const { return m_maxBlockHeight; }
   size_t maxBlockBlobSize() const { return m_maxBlockBlobSize; }
   size_t maxTxSize() const { return m_maxTxSize; }

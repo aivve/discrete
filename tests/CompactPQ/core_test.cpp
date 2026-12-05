@@ -105,6 +105,9 @@ TEST(CompactCore,VerifyWeightFeeFloorAndFailedProofReplay) {
   EXPECT_TRUE(checkCompactPqInputs(f.tx,f.resolved,chain,1,delta,&error,&proofRejected))<<error;
   EXPECT_FALSE(proofRejected);
 }
+TEST(CompactCore,NodeReadyInACompactBuild) {
+  std::string why;EXPECT_TRUE(compactPqNodeReady(&why))<<why;EXPECT_EQ(xds_cpq_environment_ok(),1);
+}
 TEST(CompactCore,ActivationDefaultAndBoundary) {
   Logging::ConsoleLogger logger(Logging::ERROR);
   auto disabled=CurrencyBuilder(logger).currency();EXPECT_FALSE(disabled.compactPqActive(0));EXPECT_FALSE(disabled.compactPqActive(UINT32_MAX));
