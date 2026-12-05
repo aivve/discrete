@@ -192,20 +192,31 @@ std::time_t Core::getStartTime() const {
 //-----------------------------------------------------------------------------------------------
 bool Core::init(const CoreConfig& config, const MinerConfig& minerConfig, bool load_existing) {
   m_config_folder = config.configFolder;
-  if (m_currency.compactPqScheduled()) {
-    std::string why;
-    if (!compactPqNodeReady(&why)) {
-      logger(ERROR, BRIGHT_RED) << "Confidential transactions activate at height "
-                                << m_currency.compactPqActivationHeight()
-                                << " on this network, but this node cannot validate them: " << why;
-      return false;
-    }
-  }
   bool r = m_mempool.init(m_config_folder);
   if (!(r)) { logger(ERROR, BRIGHT_RED) << "Failed to initialize memory pool"; return false; }
 
   r = m_blockchain.init(m_config_folder, load_existing);
   if (!(r)) { logger(ERROR, BRIGHT_RED) << "Failed to initialize blockchain storage"; return false; }
+
+  // A node that cannot validate confidential transactions follows the chain
+  // only up to their activation: from there it would reject every block that
+  // carries one. Refuse to start once the chain is at or past that height; until
+  // then, run and say so loudly (as with the earlier testnet upgrades).
+  if (m_currency.compactPqScheduled()) {
+    std::string why;
+    if (!compactPqNodeReady(&why)) {
+      const uint32_t activation = m_currency.compactPqActivationHeight();
+      if (m_blockchain.getCurrentBlockchainHeight() >= activation) {
+        logger(ERROR, BRIGHT_RED) << "Confidential transactions are active on this network since height "
+                                  << activation << ", and this node cannot validate them: " << why
+                                  << ". Run a build with BUILD_COMPACT_PQ=ON.";
+        return false;
+      }
+      logger(WARNING, BRIGHT_YELLOW) << "Confidential transactions activate at height " << activation
+                                     << " on this network, and this node cannot validate them: " << why
+                                     << ". It will stop following the chain there; upgrade to a build with BUILD_COMPACT_PQ=ON before then.";
+    }
+  }
 
   r = m_miner->init(minerConfig);
   if (!(r)) { logger(ERROR, BRIGHT_RED) << "Failed to initialize miner"; return false; }

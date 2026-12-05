@@ -250,6 +250,15 @@ const uint32_t PQ_GROUPED_AUTH_HEIGHT_TESTNET               = PQ_TRANSCRIPT_V2_H
 static_assert(PQ_GROUPED_AUTH_HEIGHT_TESTNET >= PQ_TRANSCRIPT_V2_HEIGHT_TESTNET,
               "grouped authorization requires the version-2 signing transcript");
 
+// Confidential amounts (TX_COMPACT_PQ) on the public testnet. Mainnet stays
+// unscheduled (Currency's default, UINT32_MAX). Chosen 2026-12-05, when the
+// testnet tip was 2792 (~960 blocks/day): about three days for seeds and
+// testers to move to a compact-capable build (BUILD_COMPACT_PQ=ON). A node
+// without one keeps running until this height and refuses to start once its
+// chain is at or past it (Core::init). Changing this value forks every testnet
+// chain already past it.
+const uint32_t PQ_COMPACT_ACTIVATION_HEIGHT_TESTNET         = 6000;
+
 // Node-local anti-DoS, not consensus. Verifying a registration proof costs a
 // memory-hard yespower evaluation, so a proof that has already failed is
 // remembered and replays of it are rejected without re-running the work. The

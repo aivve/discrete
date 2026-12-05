@@ -100,6 +100,10 @@ namespace CryptoNote {
         m_pqUpgradeHeights.transcriptV2 = parameters::PQ_TRANSCRIPT_V2_HEIGHT_TESTNET;
         m_pqUpgradeHeights.groupedAuth = parameters::PQ_GROUPED_AUTH_HEIGHT_TESTNET;
       }
+      // And for confidential amounts, unless a height was configured.
+      if (m_compactPqActivationHeight == UINT32_MAX) {
+        m_compactPqActivationHeight = parameters::PQ_COMPACT_ACTIVATION_HEIGHT_TESTNET;
+      }
     }
 
     // Key references are only defined under the version-2 digest (it is what

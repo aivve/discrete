@@ -111,6 +111,13 @@ TEST(CompactCore,NodeReadyInACompactBuild) {
 TEST(CompactCore,ActivationDefaultAndBoundary) {
   Logging::ConsoleLogger logger(Logging::ERROR);
   auto disabled=CurrencyBuilder(logger).currency();EXPECT_FALSE(disabled.compactPqActive(0));EXPECT_FALSE(disabled.compactPqActive(UINT32_MAX));
+  EXPECT_FALSE(disabled.compactPqScheduled());
+  // Public testnet: scheduled at its own height, unless a height is configured.
+  auto testnet=CurrencyBuilder(logger).testnet(true).currency();
+  EXPECT_EQ(testnet.compactPqActivationHeight(),parameters::PQ_COMPACT_ACTIVATION_HEIGHT_TESTNET);
+  EXPECT_FALSE(testnet.compactPqActive(parameters::PQ_COMPACT_ACTIVATION_HEIGHT_TESTNET-1));
+  EXPECT_TRUE(testnet.compactPqActive(parameters::PQ_COMPACT_ACTIVATION_HEIGHT_TESTNET));
+  EXPECT_EQ(CurrencyBuilder(logger).testnet(true).compactPqActivationHeight(15).currency().compactPqActivationHeight(),15u);
   auto enabled=CurrencyBuilder(logger).compactPqActivationHeight(100).currency();
   EXPECT_FALSE(enabled.compactPqActive(99));EXPECT_TRUE(enabled.compactPqActive(100));EXPECT_TRUE(enabled.compactPqActive(101));
 }

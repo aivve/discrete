@@ -13,6 +13,7 @@ need to patch any heights or pass extra flags.
 | Transcript v2 signing + canonical free-registration extra | from height **100** (`PQ_TRANSCRIPT_V2_HEIGHT_TESTNET`) | not scheduled |
 | Grouped input authorization (tag 0x13) | from height **100** (`PQ_GROUPED_AUTH_HEIGHT_TESTNET`) | not scheduled |
 | Delivery declaration `TX_PQ_V2` | not scheduled (`PQ_DELIVERY_V2_HEIGHT_TESTNET`) | not scheduled |
+| Confidential amounts `TX_COMPACT_PQ` | from height **6000** (`PQ_COMPACT_ACTIVATION_HEIGHT_TESTNET`) | not scheduled |
 | Minimum difficulty | 1, so a single CPU can start the chain | 100000 |
 | Checkpoints | none (built-in and DNS are both skipped) | built-in + DNS |
 | Seed nodes | `testnet-seed1/2.discrete.cash:19330` | `seed1/2.discrete.cash:9330` |
@@ -23,6 +24,26 @@ signature must be version 2, and a node without this schedule stops at the
 first such transaction. Wallets switch on their own: they sign by the height
 of the next block. The web wallet does the same, using
 `transcriptV2HeightTestnet` in its `config.ts`.
+
+### Confidential amounts (from height 6000)
+
+From block 6000, transactions may carry hidden amounts (`TX_COMPACT_PQ`). Only
+a node built with `-DBUILD_COMPACT_PQ=ON` can validate them:
+
+- **Linux:** the Ubuntu release archives are built with it. From source, install
+  `libgmp-dev libmpfr-dev` and add `-DBUILD_COMPACT_PQ=ON`. At runtime the
+  binaries need `libgmp10` and `libmpfr6`.
+- **Windows and macOS:** no compact-capable build yet. The compact module needs
+  clang-cl plus GMP/MPFR DLLs on Windows. These nodes run normally until
+  height 6000, log a warning at startup, and refuse to start once their chain
+  reaches 6000. Seed nodes and miners should run the Linux build.
+
+Sending: `simplewallet` `confidential_transfer <address> <amount>` (add `public`
+to withdraw to a public output). walletd, the GUI and the web wallet cannot
+send confidential transactions yet; they still receive ordinary transfers.
+Run before activation on a local two-node network (2026-12-04): a public to
+hidden deposit, a hidden-to-hidden transfer and an exact hidden-to-public
+withdrawal were all mined, with both nodes in sync.
 
 ## Ports
 
@@ -99,7 +120,10 @@ Checked on the saved chain:
 Still to check on the public testnet:
 
 - v2 transfers and registration from the web wallet and simplewallet;
-- a node that starts from scratch syncs across height 100.
+- a node that starts from scratch syncs across height 100;
+- at height 6000: a confidential deposit, transfer and withdrawal from
+  simplewallet, mined by a seed and seen by a second compact node; a
+  non-compact node refusing to start past 6000.
 
 ## Changing the testnet height
 
