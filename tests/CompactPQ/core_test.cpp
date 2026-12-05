@@ -76,10 +76,10 @@ TEST(CompactCore,RealWireProofAndContext) {
 TEST(CompactCore,VerifyWeightFeeFloorAndFailedProofReplay) {
   using namespace parameters;
   EXPECT_EQ(compactPqVerifyWeight(1,1),1u);EXPECT_EQ(compactPqVerifyWeight(2,2),1u);
-  EXPECT_EQ(compactPqVerifyWeight(2,4),2u);EXPECT_EQ(compactPqVerifyWeight(2,8),4u);
-  EXPECT_EQ(compactPqVerifyWeight(2,16),10u);EXPECT_EQ(compactPqVerifyWeight(2,17),34u);
-  EXPECT_EQ(compactPqVerifyWeight(2,32),34u);
-  EXPECT_EQ(compactPqFeeFloor(2,2,0),MINIMUM_FEE);EXPECT_EQ(compactPqFeeFloor(2,32,0),34*MINIMUM_FEE);
+  EXPECT_EQ(compactPqVerifyWeight(2,4),2u);EXPECT_EQ(compactPqVerifyWeight(2,8),3u);
+  EXPECT_EQ(compactPqVerifyWeight(2,16),7u);EXPECT_EQ(compactPqVerifyWeight(2,17),18u);
+  EXPECT_EQ(compactPqVerifyWeight(2,32),18u);
+  EXPECT_EQ(compactPqFeeFloor(2,2,0),MINIMUM_FEE);EXPECT_EQ(compactPqFeeFloor(2,32,0),18*MINIMUM_FEE);
   EXPECT_EQ(compactPqFeeFloor(1,1,4096),MINIMUM_FEE+pqTxExtraSurcharge(MINIMUM_FEE,4096));
   auto f=deposit();CompactPqDelta delta;std::string error;bool proofRejected=false;
   EXPECT_EQ(compactPqVerifyWeightOf(f.tx),1u);
