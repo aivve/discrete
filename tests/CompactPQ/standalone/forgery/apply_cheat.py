@@ -75,6 +75,21 @@ __cheat_dump (intmat_srcptr V, polyvec_t z4, int_srcptr q, unsigned int lambda)
   fprintf (f, "\n");
   fclose (f);
 }
+/* z3 variant: with CPQ_CHEAT_Z3 set, perturb one z3 coefficient after the
+ * response is computed. If z3 is bound into the transcript, the combiner V
+ * derived afterwards changes; if it is not (496c4c22), V is unchanged and a
+ * z3 chosen after V is known can be made to satisfy the SZ rows, as for z4. */
+static void
+__cheat_bump_z3 (polyvec_t z3)
+{
+  int_ptr c;
+  if (!__cheat_on () || getenv ("CPQ_CHEAT_Z3") == NULL)
+    return;
+  polyvec_fromcrt (z3);
+  c = poly_get_coeff (polyvec_get_elem (z3, 0), 0);
+  int_set_i64 (c, int_get_i64 (c) + 1);
+  fprintf (stderr, "cheat: z3[0][0] bumped\n");
+}
 /* ---- end cheat hooks ---- */
 '''
 
@@ -91,7 +106,7 @@ def patch_lin(src):
     src, _ = sub_once(src, "if (nprime > 0 && params->rej4)",
                       "if (nprime > 0 && params->rej4 && !__cheat_on ())")
     src, _ = sub_once(src, "STOPWATCH_STOP (stopwatch_lnp_tbox_prove_z34);",
-                      "STOPWATCH_STOP (stopwatch_lnp_tbox_prove_z34);\n  __cheat_load_z4 (z4); /* PoC */")
+                      "STOPWATCH_STOP (stopwatch_lnp_tbox_prove_z34);\n  __cheat_bump_z3 (z3); /* PoC */\n  __cheat_load_z4 (z4); /* PoC */")
     fdef = src.find("\n___schwartz_zippel_accumulate_z4 (")
     if fdef < 0:
         sys.exit("accumulate_z4 definition not found")
@@ -107,6 +122,10 @@ def patch_mixed(src):
                       'if(witness_bits(w,s,v,&l) || getenv("CPQ_CHEAT")) {')
     src, _ = sub_once(src, "if(polyvec_eq(aw,zero)) {",
                       'if(polyvec_eq(aw,zero) || getenv("CPQ_CHEAT")) {')
+    # Bad-witness negatives: keep filling the witness past an over-norm mask,
+    # so the norm proof (not a half-empty witness) is what has to fail.
+    src, _ = sub_once(src, "if(!mask_valid(v->masks[n])) return 0;",
+                      'if(!mask_valid(v->masks[n]) && !getenv("CPQ_CHEAT")) return 0;')
     return src
 
 

@@ -30,11 +30,13 @@ gcc -O2 -I"$F/CompactPQ" $CINC -c "$F/CompactPQ/mixed_proof.c" -o "$F/mixed_chea
 gcc -O2 -I"$ROOT/src/CompactPQ" -c "$H/forge.c" -o "$F/forge.o"
 gcc -O2 -I"$ROOT/src/CompactPQ" -c "$H/verify_main.c" -o "$F/verify_main.o"
 gcc -O2 -I"$ROOT/src/CompactPQ" -c "$H/lift_forge.c" -o "$F/lift_forge.o"
+gcc -O2 -I"$ROOT/src/CompactPQ" -c "$H/bad_witness.c" -o "$F/bad_witness.o"
 SHARED=$(ls "$B"/*.o | grep -v -e '/lazer.o$' -e '/mixed_proof.o$' -e '/harness.o$')
 LIBS="-L$DEPS/lib -Wl,-rpath,$DEPS/lib -lgmp -lmpfr -lcrypto -lm -lpthread"
 g++ "$F/forge.o" "$F/mixed_cheat.o" "$F/lazer_cheat.o" $SHARED $LIBS -o "$F/forge"
 g++ "$F/verify_main.o" "$B/mixed_proof.o" "$B/lazer.o" $SHARED $LIBS -o "$F/verify"
 g++ "$F/lift_forge.o" "$F/mixed_cheat.o" "$F/lazer_cheat.o" $SHARED $LIBS -o "$F/lift_forge"
+g++ "$F/bad_witness.o" "$F/mixed_cheat.o" "$F/lazer_cheat.o" $SHARED $LIBS -o "$F/bad_witness"
 BZ4=$(sed -n 's/.*_shape2_param_Bz4_limbs\[\] = {\([0-9]*\)UL}.*/\1/p' "$ROOT/src/CompactPQ/shape2_param.h")
 cd "$F"
 # Pass 1: false witness, honest-but-huge z4; the prove itself fails (capacity), only the V/z4 dump is used.
@@ -70,3 +72,31 @@ for outs in 32 16 8; do
   done
 done
 echo "lift negative: wrong commitment openings rejected at tier34/18/10 (control accepts)"
+
+# z3 variant of the N1 negative: perturbing z3 after it is computed must change
+# the combiner V (z3 bound into the transcript) and the proof must be rejected.
+CPQ_CHEAT=1 CPQ_CHEAT_DUMP=z3a.txt ./lift_forge 0 0 2 2 za.bin zpa.bin >/dev/null
+CPQ_CHEAT=1 CPQ_CHEAT_Z3=1 CPQ_CHEAT_DUMP=z3b.txt ./lift_forge 0 0 2 2 zb.bin zpb.bin 2>/dev/null >/dev/null
+[ -s z3a.txt ] && [ -s z3b.txt ] || { echo "FAIL: z3 negative produced no V dumps"; exit 1; }
+if [ "$(head -7 z3a.txt | cksum)" = "$(head -7 z3b.txt | cksum)" ]; then
+  echo "FAIL: V unchanged after a z3 change -- z3 is not bound into the transcript"; exit 1
+fi
+./verify za.bin zpa.bin >/dev/null || { echo "FAIL: z3 control (honest) rejected"; exit 1; }
+out=$(./verify zb.bin zpb.bin 2>&1) && { echo "FAIL: stock verifier ACCEPTED a proof with a perturbed z3: $out"; exit 1; }
+echo "z3 negative: V changed after the z3 change and the proof is rejected"
+
+# Bad-witness negatives: the cheating prover proves invalid witnesses; the
+# stock verifier must reject every proof it manages to produce.
+for outs in 2 4; do
+  rm -f bs.bin bp.bin
+  CPQ_CHEAT=1 ./bad_witness honest $outs bs.bin bp.bin | sed 's/^/forgery: /'
+  ./verify bs.bin bp.bin >/dev/null || { echo "FAIL: bad-witness control (honest, $outs outputs) rejected"; exit 1; }
+  for mode in unbalanced overnorm wrongopen; do
+    rm -f bs.bin bp.bin
+    if CPQ_CHEAT=1 ./bad_witness $mode $outs bs.bin bp.bin | sed 's/^/forgery: /'; [ -s bp.bin ]; then
+      out=$(./verify bs.bin bp.bin 2>&1) && { echo "FAIL: stock verifier ACCEPTED a $mode witness ($outs outputs): $out"; exit 1; }
+      case "$out" in *REJECT*) :;; *) echo "FAIL: bad-witness judge did not run cleanly: $out"; exit 1;; esac
+    fi
+  done
+done
+echo "bad-witness negatives: unbalanced, over-norm and wrong-opening witnesses rejected (native and tier6)"
