@@ -1459,6 +1459,22 @@ the old budget of 40 was 40 native proofs, about 7.6 s generic, not the
 These are consensus constants. Activation is unset, so changing them costs
 nothing yet.
 
+### Live two-node run (2026-12-04)
+
+This is a local testnet run of HEAD (`d4deb47a`) built with compact support
+on Linux. The only change was a scratch patch, not committed, setting testnet
+compact activation to height 20. Two nodes ran as exclusive peers; node A
+mined to alice. Both nodes stayed in sync throughout.
+
+| height | tx | what | result |
+|---|---|---|---|
+| 22 | `f678bd15…` | alice → bob 100.00, public coinbase input → hidden | mined; bob's wallet shows "received 100.00" |
+| 33 | `0de199fd…` | bob → alice 30.00, hidden → hidden | mined; two confidential outputs; bob −30.01, alice +30.00 |
+| ≤38 | `f2cfff0a…` | bob → alice 69.98 public, an exact spend of his last hidden note | mined; output 0 confidential (the F5 zero change, not last), output 1 public 69.98 |
+
+All three paid the native fee floor of 0.01 and carried amount and
+spend-authority proofs.
+
 ### Still owed
 
 - A written proof of the approximate-infinity extraction bound behind the
