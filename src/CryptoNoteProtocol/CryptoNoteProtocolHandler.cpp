@@ -40,6 +40,7 @@
 #include "CryptoNoteCore/CryptoNoteTools.h"
 #include "CryptoNoteCore/PqValidation.h"
 #include "CryptoNoteCore/CompactPqValidation.h"
+#include "CryptoNoteCore/Difficulty.h"
 #include "CryptoNoteCore/Currency.h"
 #include "CryptoNoteCore/VerificationContext.h"
 #include "CryptoNoteProtocol/SyncPowThreadCount.h"
@@ -365,6 +366,12 @@ int CryptoNoteProtocolHandler::handle_notify_new_block(int command, NOTIFY_NEW_B
     if (weight > m_currency.compactPqBlockVerifyBudget()) {
       logger(Logging::INFO) << context << "Block carries " << weight
                             << " compact verification units, over the per-block budget, dropping connection";
+      m_p2p->drop_connection(context, true);
+      return 1;
+    }
+    Block block;
+    if (weight != 0 && (!fromBinaryArray(block, asBinaryArray(arg.b.block)) || !compactBlockPowFirst(block, weight))) {
+      logger(Logging::INFO) << context << "Block carrying compact transactions failed its proof of work, dropping connection";
       m_p2p->drop_connection(context, true);
       return 1;
     }
@@ -924,6 +931,23 @@ bool CryptoNoteProtocolHandler::on_idle() {
   return true;
 }
 
+bool CryptoNoteProtocolHandler::compactBlockPowFirst(const Block& b, uint64_t compactWeight) {
+  if (compactWeight == 0) {
+    return true;
+  }
+  // Only a block that extends our tip has a known target here. Any other block
+  // stays bounded by the per-block compact budget alone.
+  const uint32_t height = m_core.getCurrentBlockchainHeight();
+  if (height == 0 || b.previousBlockHash != m_core.getBlockIdByHeight(height - 1)) {
+    return true;
+  }
+  // A signature check and one memory-hard hash, against up to the whole
+  // compact budget (seconds) of proof verification.
+  PrevalidatedBlockProof proof;
+  return m_core.prevalidateBlockProofOfWork(b, proof) &&
+         check_hash(proof.proofOfWork, m_core.getNextBlockDifficulty());
+}
+
 int CryptoNoteProtocolHandler::doPushLiteBlock(NOTIFY_NEW_LITE_BLOCK::request arg, CryptoNoteConnectionContext &context,
                                               std::vector<BinaryArray> missingTxs) {
   Block b;
@@ -983,8 +1007,14 @@ int CryptoNoteProtocolHandler::doPushLiteBlock(NOTIFY_NEW_LITE_BLOCK::request ar
   if (need_txs.empty()) {
     context.m_pending_lite_block = boost::none;
 
-    if (CryptoNote::compactPqBlobsVerifyWeight(have_txs) > m_currency.compactPqBlockVerifyBudget()) {
+    const uint64_t compactWeight = CryptoNote::compactPqBlobsVerifyWeight(have_txs);
+    if (compactWeight > m_currency.compactPqBlockVerifyBudget()) {
       logger(Logging::INFO) << context << "Lite block over the compact verification budget, dropping connection";
+      m_p2p->drop_connection(context, true);
+      return 1;
+    }
+    if (!compactBlockPowFirst(b, compactWeight)) {
+      logger(Logging::INFO) << context << "Lite block carrying compact transactions failed its proof of work, dropping connection";
       m_p2p->drop_connection(context, true);
       return 1;
     }
