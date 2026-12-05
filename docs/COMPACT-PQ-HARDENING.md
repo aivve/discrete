@@ -1486,3 +1486,28 @@ spend-authority proofs.
   format change.
 - The verifier still uses MPFR and a float CRT step, and builds only with
   clang-cl on Windows.
+
+## Testnet activation and compact-capable Linux builds (2026-12-05)
+
+- `PQ_COMPACT_ACTIVATION_HEIGHT_TESTNET = 6000`. The public testnet tip was
+  2792 at the time, at about 960 blocks a day. Every testnet `Currency`
+  defaults to it unless a height is configured, so tests and private nets keep
+  their own. Mainnet stays unscheduled.
+- The startup check changed. A node that cannot validate compact proofs
+  (no backend, or MPFR not thread-safe) now refuses to start only once its
+  chain is at or past activation. Before that it runs and logs a warning that
+  it will stop following the chain there. This matches how the earlier
+  testnet upgrades treated old nodes, and it keeps today's Windows and macOS
+  testnet nodes running until 6000.
+- CI (`check.yml`): a new "Compact PQ (Linux)" job builds with
+  `BUILD_COMPACT_PQ=ON` against Ubuntu's GMP/MPFR. It runs the `compact-pq-*`
+  CTest suite and the standalone harness: the lift check, size pins, tamper,
+  cross-shape and production-mask modes, 1 MiB-stack verification, and the
+  four forgery negatives.
+- Release (`release.yml`): the Ubuntu 24.04 and 26.04 archives are built with
+  `BUILD_COMPACT_PQ=ON`. The static Linux, Windows and macOS artifacts are not
+  yet: they need a static GMP/MPFR, clang-cl, and Homebrew GMP/MPFR
+  respectively.
+- `docs/TESTNET.md` documents the height, the build requirement and the
+  simplewallet commands.
+
