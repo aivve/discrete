@@ -220,7 +220,7 @@ TEST(CompactChain,DepositReceiveRespendWithdrawReopenAndRollback){
   // Reopen the real database before spending its hidden output.
   ASSERT_TRUE(core->deinit());core.reset();core=std::make_unique<Core>(currency,nullptr,logger,dispatcher);ASSERT_TRUE(core->init(config,minerConfig,false));gen.setBlockchain(&core->get_blockchain_storage());
   EXPECT_EQ(reserve(*core),amount-2*fee);EXPECT_EQ(core->getCurrentBlockchainHeight(),transferHeight+1);
-  auto received=receive(transfer,0,recipient,chain);
+  auto received=receive(transfer,sent.changeIndex==0?1:0,recipient,chain); // change position is random
   auto withdrawal=buildCompactPqTransaction({received},{{{recipient.viewPub,recipient.spendPub,amount-3*fee,0},false}},{auth},chain,fee);
   ASSERT_TRUE(admit(*core,withdrawal));ASSERT_TRUE(mine(*core,currency,gen,miner,timestamp,{withdrawal}));timestamp+=step;EXPECT_EQ(reserve(*core),0u);
   // Existing public wallet path receives the withdrawal and can spend it.

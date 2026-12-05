@@ -10,6 +10,9 @@ struct CompactPqSendResult {
   uint64_t fee=0,sent=0,change=0;
   std::vector<CompactPqSpendInput> selected;
   std::vector<CompactPqPaymentProof> proofs; // one per recipient, excludes change
+  // Output index of the hidden change note, chosen uniformly among the output
+  // positions so change is not identifiable by place; SIZE_MAX when there is none.
+  size_t changeIndex=SIZE_MAX;
 };
 // No denomination splitting: one output per recipient, plus optional hidden
 // change. The caller selects public recipients only for an explicit withdrawal.

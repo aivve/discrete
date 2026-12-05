@@ -7,6 +7,8 @@
 #include <limits>
 #include "CryptoNoteCore/CryptoNoteTools.h"
 #include "PqAddress.h"
+#include "crypto/random.h"
+#include <cstdint>
 
 namespace CryptoNote {
 CompactPqSendResult buildCompactPqSend(const std::vector<CompactPqSpendInput>& available,
@@ -41,14 +43,28 @@ CompactPqSendResult buildCompactPqSend(const std::vector<CompactPqSpendInput>& a
   }
   if(sum<target)throw std::runtime_error("insufficient funds within the compact two-input limit");
   result.change=sum-target;
-  // A public funding input followed by just one hidden output exposes its
-  // amount by subtraction. Keep the ordinary two-output shape for a single
-  // hidden recipient, including an encrypted zero change note on exact spends.
-  const bool changeOutput=result.change||(!publicRecipients&&request.recipients.size()==1);
+  // Amounts that subtraction would expose keep a hidden change note, even a
+  // zero one on an exact spend:
+  //  * a public funding input followed by one hidden output (its amount is
+  //    public input minus fee);
+  //  * a hidden input spent to public outputs only (independent review F5):
+  //    the hidden inputs' sum is then public outputs plus fee, which reveals
+  //    the note and, with it, the earlier payment that created it.
+  bool hiddenInput=false;
+  for(const auto& input:result.selected)
+    if(input.source.output.target.type()==typeid(PqCompactOutput))hiddenInput=true;
+  const bool changeOutput=result.change||(!publicRecipients&&request.recipients.size()==1)||(publicRecipients&&hiddenInput);
   if(request.recipients.size()+(changeOutput?1:0)>32)throw std::runtime_error("compact recipients plus change exceed 32 outputs");
   std::vector<CompactPqSendOutput> outputs;
   for(const auto& r:request.recipients)outputs.push_back({r,!publicRecipients});
-  if(changeOutput){auto r=request.hasChangeDest?request.changeDest:PqSendOutput{keys.viewPub,keys.spendPub,0};r.amount=result.change;outputs.push_back({r,true});}
+  if(changeOutput){
+    auto r=request.hasChangeDest?request.changeDest:PqSendOutput{keys.viewPub,keys.spendPub,0};r.amount=result.change;
+    // A uniformly random position, so the change note is not marked by being last.
+    uint32_t draw=0;Random::randomBytes(sizeof(draw),reinterpret_cast<uint8_t*>(&draw));
+    result.changeIndex=draw%(outputs.size()+1);
+    outputs.insert(outputs.begin()+static_cast<std::ptrdiff_t>(result.changeIndex),{r,true});
+  }
+  const auto outputIndexOf=[&](size_t recipient){return changeOutput&&recipient>=result.changeIndex?recipient+1:recipient;};
   std::vector<PqInputAuth> auth;
   for(const auto& input:result.selected){
     PqInputAuth a;
@@ -65,7 +81,8 @@ CompactPqSendResult buildCompactPqSend(const std::vector<CompactPqSpendInput>& a
     CompactPqPaymentProof proof;proof.genesisId=request.genesisId;
     std::copy(txid.data,txid.data+32,proof.txid.begin());
     proof.spendAuthorityHash=pqSpendAuthorityHash(r.recipientSpendPub);
-    proof.entries.push_back({static_cast<uint32_t>(i),openings.at(i)});
+    const size_t index=outputIndexOf(i);
+    proof.entries.push_back({static_cast<uint32_t>(index),openings.at(index)});
     if(verifyCompactPqPaymentProof(proof,request.genesisId,result.tx,
        ResolvedRecipient{r.recipientViewPub,r.recipientSpendPub,r.subaddrIndexT})!=r.amount)
       throw PqPaymentProofError("confidential payment proof final verification failed");
