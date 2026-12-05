@@ -63,6 +63,29 @@ typedef struct {
   unsigned index[XDS_CPQ_MAX_NOTES];
   lin_params_srcptr params;
 } proof_layout;
+/* Whether the native K = 2 carry alphabet [-4,3] closes for this public
+ * shape. Per bit the fresh sum ranges over
+ * [-(outputs + [public_out>0] + [fee>0]), inputs + [public_in>0]], and every
+ * carry reachable from 0 must stay inside the alphabet. Among native shapes
+ * only (0 hidden in, 4 hidden out, public out, fee) fails (independent review
+ * F3, 2026-11-27: honest proving returned XDS_CPQ_WITNESS). Such statements
+ * use the tier6 set, whose K = 6 closes every shape. Public data only, so
+ * prover and verifier pick the same layout. */
+static int native_carry_closes(const xds_cpq_statement *s) {
+  const int smin=-(int)s->output_count-(s->public_out!=0)-(s->fee!=0);
+  const int smax=(int)s->input_count+(s->public_in!=0);
+  int reach[8]={0},changed=1; reach[4]=1; /* reach[c+4] for c in [-4,3] */
+  while(changed) {
+    changed=0;
+    for(int c=-4;c<=3;c++) if(reach[c+4]) for(int x=smin;x<=smax;x++) {
+      if((c+x)&1) continue;
+      const int n=(c+x)/2; /* exact: c+x is even */
+      if(n<-4 || n>3) return 0;
+      if(!reach[n+4]) { reach[n+4]=1; changed=1; }
+    }
+  }
+  return 1;
+}
 static proof_layout layout_for(const xds_cpq_statement *s) {
   proof_layout l={0};
   unsigned j=0;
@@ -71,7 +94,7 @@ static proof_layout layout_for(const xds_cpq_statement *s) {
     if(active(s,n)) l.index[n]=j++;
   }
   l.notes=j;
-  if(l.notes<=4) {
+  if(l.notes<=4 && native_carry_closes(s)) {
     l.rnotes=l.notes; l.carry_k=2; l.wslots=4;
     l.nbin=l.notes+6;
     switch(l.notes) {
@@ -282,9 +305,9 @@ static void statement(polymat_t a,polyvec_t t,polyring_t ring,
   /* Carry alphabet [-2^K, 2^K-1] encoded as sum_{k<K} 2^k*b_k - 2^K*b_K
      over K+1 binary polys plus their X-shifted copies (the (X-2)c term);
      the terminal row pins the final carry to zero with the unsigned
-     weights 2^k. Native shapes keep K = 2 ([-4,3]) for EVERY native
-     shape -- no narrowed carry assumption is made for mixed public
-     funding or withdrawals. Tiers use K = 6 ([-64,63]): with at most 2
+     weights 2^k. Native shapes keep K = 2 ([-4,3]) wherever that closes
+     the recursion; the one native shape it does not close is routed to
+     tier6 by layout_for (native_carry_closes). Tiers use K = 6 ([-64,63]): with at most 2
      inputs and 32 outputs the per-bit fresh sum ranges over [-34,3], and
      K = 6 is the smallest member of this encoding family whose alphabet
      closes the carry recursion over that range (design spike). */

@@ -66,7 +66,7 @@ static void build_case(int caseno, xds_cpq_statement *st, xds_cpq_witness *w){
      agree. Default 0 reproduces the historical seeds exactly. */
   const char *run_env=getenv("CPQ_RUN");
   uint64_t run_off=(run_env?strtoull(run_env,NULL,10):0)*0x1000003ULL;
-  int prod = caseno>=10;
+  int prod = caseno>=10 && caseno<=15;
   int base = prod ? (caseno==10 ? 10 : caseno==11 ? 2 : caseno==12 ? 3 :
                      caseno==13 ? 4 : caseno==14 ? 1 : caseno==15 ? 5 : -1)
                   : caseno;
@@ -85,6 +85,11 @@ static void build_case(int caseno, xds_cpq_statement *st, xds_cpq_witness *w){
     amts[0]=5000; amts[1]=3000; amts[2]=4000; amts[3]=2000; amts[4]=1500; amts[5]=400; }
   else if(base==6){ st->input_count=2; st->output_count=3; st->fee=100;
     amts[0]=5000; amts[1]=3000; amts[2]=4000; amts[3]=2500; amts[4]=1400; }
+  else if(base==16){ /* 0 hidden in / 4 hidden out with a public output and a
+       fee: the K = 2 carry does not close (independent review F3), so the
+       layout routes it to tier6. Pre-fix the prover returned XDS_CPQ_WITNESS. */
+    st->input_count=0; st->output_count=4; st->public_in=656002; st->public_out=7; st->fee=127;
+    amts[2]=524287; amts[3]=511; amts[4]=65535; amts[5]=65535; }
   else if(base>=7 && base<=9){
     /* Tier cases: 7 = tier10 (2-in/8-out), 8 = tier18 (2-in/16-out),
        9 = tier34 (2-in/32-out, the full multi-output target). Output

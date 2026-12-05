@@ -63,6 +63,11 @@ start=$(date +%s%N); "$B/cpq_harness" verify 5 "$B/p5.bin" plain >/dev/null; end
 echo "case 5 verify time: $(( (end-start)/1000000 )) ms"
 # Padded tier case: 5 active notes ride the 6-note tier (one dummy note).
 prove_size 6 "$B/p6.bin" 36789
+# Native-count shape whose K = 2 carry cannot close (0-in/4-out, public out,
+# fee): routed to tier6. Before 2026-12-04 honest proving failed here.
+prove_size 16 "$B/p16.bin" 36762
+for mode in tamper fee; do reject 16 "$B/p16.bin" "$mode"; done
+reject 16 "$B/p16.bin" cross1
 reject 1 "$B/p1.bin" tamper
 reject 1 "$B/p1.bin" fee
 # F-5 negatives for the tier case: every mode must reject.
