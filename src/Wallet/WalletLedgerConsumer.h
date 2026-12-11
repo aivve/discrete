@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -46,6 +47,13 @@ struct CompactPqReservation {};
 using CompactPqReservationToken = std::shared_ptr<const CompactPqReservation>;
 #endif
 
+struct PqBalanceSnapshot {
+  uint64_t available;
+  uint64_t pending;
+  uint64_t confirmedLocked;
+  uint32_t height;
+};
+
 class WalletLedgerConsumer : public IObservableImpl<IBlockchainConsumerObserver, IBlockchainConsumer> {
 public:
   WalletLedgerConsumer(const PqWalletKeys& keys, const SynchronizationStart& syncStart,
@@ -55,6 +63,7 @@ public:
 
   WalletLedger& state() { return m_state; }
   const WalletLedger& state() const { return m_state; }
+  PqBalanceSnapshot balanceSnapshot() const;
 
 #ifdef DISCRETE_COMPACT_PQ
   std::vector<CompactPqSpendInput> compactSpendableInputs() const;

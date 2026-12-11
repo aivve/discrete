@@ -106,6 +106,13 @@ SynchronizationStart WalletLedgerConsumer::getSyncStart() {
   return m_syncStart;
 }
 
+PqBalanceSnapshot WalletLedgerConsumer::balanceSnapshot() const {
+  std::lock_guard<std::mutex> lock(m_mutex);
+  const auto available = m_state.spendableBalance();
+  const auto pending = m_state.pendingBalance();
+  return {available, pending, m_state.balance() - available - pending, m_state.lastScannedHeight()};
+}
+
 void WalletLedgerConsumer::restoreKnownPoolTxIdsFromState() {
   std::lock_guard<std::mutex> lock(m_mutex);
   m_poolTxs.clear();
