@@ -22,6 +22,7 @@
 #include "Rpc/RpcServer.h"
 #include "Rpc/RpcServerConfig.h"
 #include "P2p/NetNode.h"
+#include "P2p/LevinProtocol.h"
 #include "CryptoNoteProtocol/CryptoNoteProtocolHandler.h"
 #include "PqAddress.h"
 #include "Common/StringTools.h"
@@ -29,6 +30,7 @@
 #include <chrono>
 #include <ctime>
 #include <filesystem>
+#include <future>
 #include <list>
 #include <iostream>
 #ifdef ERROR
@@ -48,17 +50,24 @@ struct CompactPqRpcTestAccess {
 };
 }
 namespace {
-bool mine(Core& core,const Currency& currency,test_generator& gen,const AccountBase& miner,
-          uint64_t timestamp,const std::list<Transaction>& txs={}){
+bool prepareBlock(Core& core,const Currency& currency,test_generator& gen,const AccountBase& miner,
+                  uint64_t timestamp,const std::list<Transaction>& txs,Block& block){
   auto height=core.getCurrentBlockchainHeight();auto tail=core.get_tail_id();uint64_t generated=0;
   if(!core.getAlreadyGeneratedCoins(tail,generated))return false;
   std::vector<size_t> sizes;if(!core.getBackwardBlocksSizes(height-1,sizes,currency.rewardBlocksWindow()))return false;
-  gen.defaultMajorVersion=core.getBlockMajorVersionForHeight(height);Block block;
+  gen.defaultMajorVersion=core.getBlockMajorVersionForHeight(height);
   for(const auto& tx:txs){uint64_t fee=0;if(!core.get_blockchain_storage().getPqTransactionFee(tx,fee))return false;gen.setTxFee(getObjectHash(tx),fee);}
   if(!gen.constructBlock(block,height,tail,miner,timestamp,generated,sizes,txs))return false;
   const auto difficulty=core.getNextBlockDifficulty();
   if(difficulty>1)fillNonce(block,difficulty,&core.get_blockchain_storage(),miner);
-  gen.addBlock(block,0,0,sizes,generated);block_verification_context context{};
+  gen.addBlock(block,0,0,sizes,generated);
+  return true;
+}
+bool mine(Core& core,const Currency& currency,test_generator& gen,const AccountBase& miner,
+          uint64_t timestamp,const std::list<Transaction>& txs={}){
+  Block block;
+  if (!prepareBlock(core,currency,gen,miner,timestamp,txs,block)) return false;
+  block_verification_context context{};
   core.handle_incoming_block(block,context,false,false);return context.m_added_to_main_chain&&!context.m_verification_failed;
 }
 bool admit(Core& core,const Transaction& tx){
@@ -139,6 +148,22 @@ TEST(CompactChain,DepositReceiveRespendWithdrawReopenAndRollback){
   CompleteBlock confirmed;confirmed.block=Block();confirmed.blockHash=core->getBlockIdByHeight(15);
   confirmed.transactions.push_back(std::shared_ptr<ITransactionReader>(createTransactionPrefix(deposit).release()));
   ASSERT_EQ(consumer.onNewBlocks(&confirmed,15,1),1u);EXPECT_EQ(consumer.state().pendingBalance(),0u);
+  WalletLedgerConsumer reorgConsumer(pqTrackingKeys(recipient), SynchronizationStart{0,0}, logger);
+  reorgConsumer.state().setCompactChainId(chain);
+  reorgConsumer.state().setDepositConfig(PqDepositScheme::SingleKeyIndex,0);
+  ASSERT_FALSE(reorgConsumer.onPoolUpdated(pending,{}));
+  ASSERT_EQ(reorgConsumer.state().pendingBalance(),amount-fee);
+  ASSERT_EQ(reorgConsumer.onNewBlocks(&confirmed,15,1),1u);
+  EXPECT_EQ(reorgConsumer.getKnownPoolTxIds().count(getObjectHash(deposit)),0u);
+  reorgConsumer.onBlockchainDetach(15);
+  ASSERT_FALSE(reorgConsumer.onPoolUpdated(pending,{}));
+  ASSERT_FALSE(reorgConsumer.onPoolUpdated(pending,{}));
+  EXPECT_EQ(reorgConsumer.state().pendingBalance(),amount-fee);
+  EXPECT_EQ(reorgConsumer.state().historyCount(),1u);
+  EXPECT_TRUE(reorgConsumer.compactSpendableInputs().empty());
+  ASSERT_EQ(reorgConsumer.onNewBlocks(&confirmed,15,1),1u);
+  EXPECT_EQ(reorgConsumer.state().pendingBalance(),0u);
+  EXPECT_EQ(reorgConsumer.state().balance(),amount-fee);
   // A mined tx leaves the pool, and the synchronizer reports it as deleted;
   // the ledger keeps its confirmed effects and stops tracking it as pooled.
   ASSERT_FALSE(consumer.onPoolUpdated({}, {getObjectHash(deposit)}));EXPECT_EQ(consumer.state().pendingBalance(),0u);
@@ -178,8 +203,29 @@ TEST(CompactChain,DepositReceiveRespendWithdrawReopenAndRollback){
   EXPECT_EQ(sent.fee,fee);EXPECT_EQ(sent.change,0u);EXPECT_EQ(sent.selected.size(),2u);
   auto notEnough=request;notEnough.recipients[0].amount=amount;EXPECT_THROW(buildCompactPqSend(restored.compactSpendableInputs(),recipient,notEnough),std::runtime_error);
   auto filtered=request;filtered.sourceBuckets={44};EXPECT_THROW(buildCompactPqSend(restored.compactSpendableInputs(),recipient,filtered),std::runtime_error);
-  const auto reserveSend=[&]{reserveCompactPqTransaction(consumer,transfer);};
-  const auto releaseSend=[&]{consumer.removeUnconfirmedTransaction(getObjectHash(transfer));};
+  const auto transferId=getObjectHash(transfer);
+  std::promise<void> startReservation;
+  const auto ready=startReservation.get_future().share();
+  const auto tryReserve=[&]() -> CompactPqReservationToken {
+    ready.wait();
+    try {
+      return consumer.reserveCompactPqTransaction(transfer);
+    } catch (const std::runtime_error&) {
+      return {};
+    }
+  };
+  auto firstReservation=std::async(std::launch::async,tryReserve);
+  auto secondReservation=std::async(std::launch::async,tryReserve);
+  startReservation.set_value();
+  const auto firstToken=firstReservation.get();
+  const auto secondToken=secondReservation.get();
+  ASSERT_NE(static_cast<bool>(firstToken),static_cast<bool>(secondToken));
+  EXPECT_TRUE(consumer.compactSpendableInputs().empty());
+  consumer.finishCompactPqReservation(transferId, firstToken ? firstToken : secondToken, false);
+  EXPECT_EQ(consumer.compactSpendableInputs().size(),2u);
+  CompactPqReservationToken reservation;
+  const auto reserveSend=[&]{reservation=consumer.reserveCompactPqTransaction(transfer);};
+  const auto releaseSend=[&]{consumer.finishCompactPqReservation(transferId,reservation,false);};
   unsigned relayCalls=0;
   EXPECT_THROW(relayCompactPqTransaction(transfer,reserveSend,releaseSend,[&](const Transaction&,const CompactPqRelayCallback& callback){
     ++relayCalls;EXPECT_TRUE(consumer.state().compactSpendableInputs().empty());
@@ -194,7 +240,7 @@ TEST(CompactChain,DepositReceiveRespendWithdrawReopenAndRollback){
     ++relayCalls;
     // A second sender cannot reserve the same inputs while the first relay is
     // in flight, and must not release the first transaction's reservation.
-    EXPECT_THROW(reserveCompactPqTransaction(consumer,tx),std::runtime_error);
+    EXPECT_THROW(consumer.reserveCompactPqTransaction(tx),std::runtime_error);
     EXPECT_TRUE(consumer.state().compactSpendableInputs().empty());
     callback(admit(*core,tx)?std::error_code{}:std::make_error_code(std::errc::invalid_argument));
   });
@@ -207,6 +253,14 @@ TEST(CompactChain,DepositReceiveRespendWithdrawReopenAndRollback){
   EXPECT_EQ(consumer.state().pendingBalance(),0u);EXPECT_EQ(consumer.state().balance(),amount-2*fee);
   releaseSend(); // A late relay failure/pool deletion cannot undo mined effects.
   EXPECT_EQ(consumer.state().balance(),amount-2*fee);
+  consumer.onBlockchainDetach(transferHeight);
+  std::vector<std::unique_ptr<ITransactionReader>> returnedTransfer;
+  returnedTransfer.push_back(createTransactionPrefix(transfer));
+  ASSERT_FALSE(consumer.onPoolUpdated(returnedTransfer,{}));
+  releaseSend();
+  EXPECT_EQ(consumer.getKnownPoolTxIds().count(transferId),1u);
+  EXPECT_TRUE(consumer.compactSpendableInputs().empty());
+  ASSERT_EQ(consumer.onNewBlocks(&confirmedTransfer,transferHeight,1),1u);
   TransactionDetails transferDetails;ASSERT_TRUE(explorer.fillTransactionDetails(transfer,transferDetails));
   EXPECT_EQ(transferDetails.totalInputsAmount,0u);EXPECT_EQ(transferDetails.totalOutputsAmount,0u);EXPECT_EQ(transferDetails.fee,fee);
   ASSERT_EQ(transferDetails.inputs.size(),2u);EXPECT_TRUE(boost::get<PqInputDetails>(transferDetails.inputs[0]).amountHidden);
@@ -350,7 +404,70 @@ TEST(CompactChain,BlockVerifyBudgetTemplateAndAdmissionCooldown){
   // Consensus: a block carrying both exceeds the budget and is invalid.
   const auto tip=core->get_tail_id();
   EXPECT_FALSE(mine(*core,currency,gen,miner,timestamp,{a,b}));EXPECT_EQ(core->get_tail_id(),tip);
-  ASSERT_TRUE(mine(*core,currency,gen,miner,timestamp,{a}));timestamp+=step;
+  Block syncBlock;
+  ASSERT_TRUE(prepareBlock(*core,currency,gen,miner,timestamp,{a},syncBlock));
+  Checkpoints checkpoints(logger);
+  ASSERT_TRUE(checkpoints.add_checkpoint(core->getCurrentBlockchainHeight(),
+      Common::podToHex(get_block_hash(syncBlock))));
+  core->set_checkpoints(std::move(checkpoints));
+  std::optional<PrevalidatedBlockProof> checkpointProof;
+  EXPECT_EQ(core->checkCompactBlockPow(syncBlock,checkpointProof),CompactBlockPowStatus::Valid);
+  EXPECT_FALSE(checkpointProof);
+  core->set_checkpoints(Checkpoints(logger));
+  CryptoNoteProtocolHandler handler(currency,dispatcher,*core,nullptr,logger,1);
+  NOTIFY_RESPONSE_GET_OBJECTS::request syncResponse{};
+  syncResponse.current_blockchain_height=core->getCurrentBlockchainHeight()+1;
+  syncResponse.blocks.push_back({Common::asString(toBinaryArray(syncBlock)),{Common::asString(toBinaryArray(a))}});
+  CryptoNoteConnectionContext syncContext{};
+  syncContext.m_state=CryptoNoteConnectionContext::state_synchronizing;
+  syncContext.m_requested_objects.insert(get_block_hash(syncBlock));
+  syncContext.m_last_response_height=syncResponse.current_blockchain_height-1;
+  BinaryArray response;
+  bool handled=false;
+  handler.handleCommand(true,NOTIFY_RESPONSE_GET_OBJECTS::ID,LevinProtocol::encode(syncResponse),
+      response,syncContext,handled);
+  ASSERT_TRUE(handled);
+  ASSERT_EQ(core->get_tail_id(),get_block_hash(syncBlock));
+  timestamp+=step;
+
+  // Replay the same compact block and its valid child through the parallel sync path.
+  const auto syncHeight=core->getCurrentBlockchainHeight()-1;
+  ASSERT_TRUE(mine(*core,currency,gen,miner,timestamp));
+  Block syncChild;
+  ASSERT_TRUE(core->getBlockByHash(core->get_tail_id(),syncChild));
+  core->get_blockchain_storage().rollbackBlockchainTo(syncHeight-1);
+  ASSERT_EQ(core->get_tail_id(),tip);
+  std::optional<PrevalidatedBlockProof> unknownParentProof;
+  EXPECT_EQ(core->checkCompactBlockPow(syncChild,unknownParentProof),CompactBlockPowStatus::MissingParent);
+  EXPECT_FALSE(unknownParentProof);
+  syncResponse.blocks.push_back({Common::asString(toBinaryArray(syncChild)),{}});
+  ++syncResponse.current_blockchain_height;
+  CryptoNoteProtocolHandler parallelHandler(currency,dispatcher,*core,nullptr,logger,2);
+  CryptoNoteConnectionContext replayContext{};
+  replayContext.m_state=CryptoNoteConnectionContext::state_synchronizing;
+  replayContext.m_requested_objects.insert(get_block_hash(syncBlock));
+  replayContext.m_requested_objects.insert(get_block_hash(syncChild));
+  replayContext.m_last_response_height=syncResponse.current_blockchain_height-1;
+  handled=false;
+  parallelHandler.handleCommand(true,NOTIFY_RESPONSE_GET_OBJECTS::ID,LevinProtocol::encode(syncResponse),
+      response,replayContext,handled);
+  ASSERT_TRUE(handled);
+  ASSERT_EQ(core->get_tail_id(),get_block_hash(syncChild));
+  timestamp+=step;
+
+  Block liteBlock;
+  ASSERT_TRUE(prepareBlock(*core,currency,gen,miner,timestamp,{b},liteBlock));
+  NOTIFY_NEW_LITE_BLOCK::request liteResponse{};
+  liteResponse.current_blockchain_height=core->getCurrentBlockchainHeight()+1;
+  liteResponse.block=Common::asString(toBinaryArray(liteBlock));
+  CryptoNoteConnectionContext announcementContext{};
+  announcementContext.m_state=CryptoNoteConnectionContext::state_normal;
+  handled=false;
+  handler.handleCommand(true,NOTIFY_NEW_LITE_BLOCK::ID,LevinProtocol::encode(liteResponse),
+      response,announcementContext,handled);
+  ASSERT_TRUE(handled);
+  ASSERT_EQ(core->get_tail_id(),get_block_hash(liteBlock));
+  timestamp+=step;
   // A proof that fails behind valid signatures is rejected at admission, and the
   // spent outpoint is then refused at admission even with an honest proof ...
   auto bad=c;bad.compactProof[bad.compactProof.size()/2]^=1;
@@ -363,7 +480,16 @@ TEST(CompactChain,BlockVerifyBudgetTemplateAndAdmissionCooldown){
   // transactions arrive kept-by-block (the P2P NOTIFY_NEW_BLOCK path), skip
   // phase one, and are fully verified by block validation instead.
   {tx_verification_context tvc{};ASSERT_TRUE(core->handle_incoming_tx(toBinaryArray(c),tvc,true));EXPECT_FALSE(tvc.m_verification_failed);}
-  ASSERT_TRUE(mine(*core,currency,gen,miner,timestamp,{c}));timestamp+=step;
+  Block fullBlock;
+  ASSERT_TRUE(prepareBlock(*core,currency,gen,miner,timestamp,{c},fullBlock));
+  NOTIFY_NEW_BLOCK::request fullResponse{};
+  fullResponse.current_blockchain_height=core->getCurrentBlockchainHeight()+1;
+  fullResponse.b={Common::asString(toBinaryArray(fullBlock)),{Common::asString(toBinaryArray(c))}};
+  handled=false;
+  handler.handleCommand(true,NOTIFY_NEW_BLOCK::ID,LevinProtocol::encode(fullResponse),
+      response,announcementContext,handled);
+  ASSERT_TRUE(handled);
+  ASSERT_EQ(core->get_tail_id(),get_block_hash(fullBlock));
   ASSERT_TRUE(core->deinit());
 }
 TEST(CompactChain,CompetingForkRestoresReserveAndHiddenInputs){
@@ -410,6 +536,10 @@ TEST(CompactChain,CompetingForkRestoresReserveAndHiddenInputs){
   for(;branchBlocks<6&&!switched;++branchBlocks){
     gen.setBlockchain(&right->get_blockchain_storage());ASSERT_TRUE(mine(*right,currency,gen,miner,timestamp+7));timestamp+=step;
     Block block;ASSERT_TRUE(right->getBlockByHash(right->get_tail_id(),block));block_verification_context context{};
+    PrevalidatedBlockProof precomputed;
+    ASSERT_TRUE(left->prevalidateBlockProofOfWork(block,precomputed));
+    std::optional<PrevalidatedBlockProof> proof=precomputed;
+    EXPECT_EQ(left->checkCompactBlockPow(block,proof),CompactBlockPowStatus::Valid);
     left->handle_incoming_block(block,context,false,false);ASSERT_FALSE(context.m_verification_failed);
     switched=left->get_tail_id()==right->get_tail_id();
   }

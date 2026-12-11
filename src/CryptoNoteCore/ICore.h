@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <list>
 #include <memory>
+#include <optional>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -68,6 +69,8 @@ struct PrevalidatedBlockProof {
   Crypto::Hash proofOfWork{};
 };
 
+enum class CompactBlockPowStatus { Valid, Invalid, MissingParent };
+
 class ICore {
 public:
   virtual ~ICore() {}
@@ -93,6 +96,9 @@ public:
   // difficulty. Success is prevalidation, not block acceptance; ordered chain
   // application still performs every context-dependent check.
   virtual bool prevalidateBlockProofOfWork(const Block&, PrevalidatedBlockProof&) const { return false; }
+  virtual CompactBlockPowStatus checkCompactBlockPow(const Block&, std::optional<PrevalidatedBlockProof>&) {
+    return CompactBlockPowStatus::Invalid;
+  }
   // Release any PoW scratch owned by the calling thread. The default is a no-op
   // for cores that do not support parallel PoW prevalidation.
   virtual void cleanupBlockPowPrevalidationThread() noexcept {}

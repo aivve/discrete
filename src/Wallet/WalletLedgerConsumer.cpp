@@ -17,13 +17,82 @@
 
 #include "WalletLedgerConsumer.h"
 
+#include <algorithm>
+
 #include "CryptoNote.h"
 #include "CryptoNoteConfig.h"
 #include "Common/StringTools.h"
 #include "CryptoNoteCore/CryptoNoteTools.h"
+#include "CryptoNoteCore/TransactionApi.h"
+#include "PqTxType.h"
 #include "Transfers/CommonTypes.h"
 
 namespace CryptoNote {
+
+#ifdef DISCRETE_COMPACT_PQ
+std::vector<CompactPqSpendInput> WalletLedgerConsumer::compactSpendableInputs() const {
+  std::lock_guard<std::mutex> lock(m_mutex);
+  return m_state.compactSpendableInputs();
+}
+
+CompactPqReservationToken WalletLedgerConsumer::reserveCompactPqTransaction(const Transaction& tx) {
+  if (tx.txType != TX_COMPACT_PQ || tx.inputs.empty() || tx.inputs.size() > 2) {
+    throw std::runtime_error("invalid compact reservation");
+  }
+  auto reader = createTransactionPrefix(tx);
+  const auto txid = reader->getTransactionHash();
+  std::lock_guard<std::mutex> lock(m_mutex);
+  if (m_poolTxs.count(txid) != 0 || m_compactReservations.count(txid) != 0) {
+    throw std::runtime_error("compact transaction already pending");
+  }
+  const auto available = m_state.compactSpendableInputs();
+  std::vector<std::pair<Crypto::Hash, uint32_t>> selected;
+  for (const auto& variant : tx.inputs) {
+    const auto* input = boost::get<PqInput>(&variant);
+    if (input == nullptr) {
+      throw std::runtime_error("invalid compact input selection");
+    }
+    const auto reference = std::make_pair(input->prevTxid, input->prevOutIndex);
+    if (std::find(selected.begin(), selected.end(), reference) != selected.end()) {
+      throw std::runtime_error("duplicate compact input selection");
+    }
+    selected.push_back(reference);
+    if (!std::any_of(available.begin(), available.end(), [&](const auto& source) {
+          return source.source.prevTxid == input->prevTxid &&
+              source.source.prevOutIndex == input->prevOutIndex;
+        })) {
+      throw std::runtime_error("selected compact input is no longer available; prepare again");
+    }
+  }
+  const auto reservation = std::make_shared<const CompactPqReservation>();
+  m_compactReservations.emplace(txid, reservation);
+  try {
+    if (!addUnconfirmedIfNew(*reader)) {
+      throw std::runtime_error("compact input reservation was not recorded");
+    }
+  } catch (...) {
+    m_compactReservations.erase(txid);
+    m_poolTxs.erase(txid);
+    removeUnconfirmedFromState(txid);
+    throw;
+  }
+  return reservation;
+}
+
+void WalletLedgerConsumer::finishCompactPqReservation(const Crypto::Hash& txid,
+    const CompactPqReservationToken& reservation, bool keepPending) {
+  std::lock_guard<std::mutex> lock(m_mutex);
+  const auto entry = m_compactReservations.find(txid);
+  if (entry == m_compactReservations.end() || entry->second != reservation) {
+    return;
+  }
+  m_compactReservations.erase(entry);
+  if (!keepPending) {
+    m_poolTxs.erase(txid);
+    removeUnconfirmedFromState(txid);
+  }
+}
+#endif
 
 WalletLedgerConsumer::WalletLedgerConsumer(const PqWalletKeys& keys, const SynchronizationStart& syncStart,
                        Logging::ILogger& logger)
@@ -40,6 +109,9 @@ SynchronizationStart WalletLedgerConsumer::getSyncStart() {
 void WalletLedgerConsumer::restoreKnownPoolTxIdsFromState() {
   std::lock_guard<std::mutex> lock(m_mutex);
   m_poolTxs.clear();
+#ifdef DISCRETE_COMPACT_PQ
+  m_compactReservations.clear();
+#endif
   for (const auto& row : m_state.history()) {
     if (row.height == WalletLedger::UNCONFIRMED_HEIGHT) {
       m_poolTxs.insert(row.txid);
@@ -77,6 +149,12 @@ bool WalletLedgerConsumer::scanReader(const ITransactionReader& reader, uint32_t
   }
   Crypto::Hash txid = reader.getTransactionHash();
   bool affected = m_state.processTransaction(prefix, txid, height, timestamp);
+  if (affected && height != WalletLedger::UNCONFIRMED_HEIGHT && prefix.txType == TX_COMPACT_PQ) {
+    m_poolTxs.erase(txid);
+#ifdef DISCRETE_COMPACT_PQ
+    m_compactReservations.erase(txid);
+#endif
+  }
   if (affected) {
     const PqWalletTransaction* row = m_state.historyByTxid(txid);
     m_logger(Logging::INFO) << "Ledger transaction " << Common::podToHex(txid)
@@ -171,9 +249,15 @@ std::error_code WalletLedgerConsumer::onPoolUpdated(
   for (const auto& tx : addedTransactions) {
     if (!tx) continue;
     addUnconfirmedIfNew(*tx);
+#ifdef DISCRETE_COMPACT_PQ
+    m_compactReservations.erase(tx->getTransactionHash());
+#endif
   }
   for (const auto& h : deletedTransactions) {
     m_poolTxs.erase(h);
+#ifdef DISCRETE_COMPACT_PQ
+    m_compactReservations.erase(h);
+#endif
     // A tx that left the pool without being mined: undo its unconfirmed effects.
     // (If it was mined, its outputs/spends already carry a real height and are kept.)
     removeUnconfirmedFromState(h);
@@ -200,6 +284,9 @@ std::error_code WalletLedgerConsumer::addUnconfirmedTransaction(const ITransacti
 void WalletLedgerConsumer::removeUnconfirmedTransaction(const Crypto::Hash& transactionHash) {
   std::lock_guard<std::mutex> lock(m_mutex);
   m_poolTxs.erase(transactionHash);
+#ifdef DISCRETE_COMPACT_PQ
+  m_compactReservations.erase(transactionHash);
+#endif
   removeUnconfirmedFromState(transactionHash);
 }
 

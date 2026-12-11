@@ -772,6 +772,10 @@ bool Core::prevalidateBlockProofOfWork(const Block& b, PrevalidatedBlockProof& p
   return m_blockchain.prevalidateBlockProofOfWork(b, proof.proofOfWork);
 }
 
+CompactBlockPowStatus Core::checkCompactBlockPow(const Block& b, std::optional<PrevalidatedBlockProof>& proof) {
+  return m_blockchain.checkCompactBlockPow(b, proof);
+}
+
 void Core::cleanupBlockPowPrevalidationThread() noexcept {
   (void)yespower_discrete_tls_free();
 }
