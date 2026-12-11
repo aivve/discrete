@@ -42,6 +42,7 @@
 #include <sstream>
 #include <locale>
 #include <limits>
+#include <optional>
 
 #include <functional>
 #include <iostream>
@@ -2039,20 +2040,19 @@ bool simple_wallet::pq_address(const std::vector<std::string> &args) {
 //----------------------------------------------------------------------------------------------------
 bool simple_wallet::pq_balance(const std::vector<std::string> &args) {
   auto* wl = dynamic_cast<CryptoNote::WalletLegacy*>(m_wallet.get());
-  if (!wl || !wl->pqEnabled()) {
+  const auto balance = wl ? wl->pqBalanceSnapshot() : std::nullopt;
+  if (!balance) {
     fail_msg_writer() << "Balance is unavailable for this wallet.";
     return true;
   }
-  uint64_t total = wl->pqActualBalance();
-  uint64_t unlocked = wl->pqUnlockedBalance();
-  // "Available" is what can be spent right now. Freshly mined coinbase is counted in
-  // the total but stays locked until it matures, so show the locked remainder too —
-  // otherwise a send up to the displayed balance fails as "insufficient".
-  success_msg_writer() << "Available balance: " << m_currency.formatAmount(unlocked);
-  if (total > unlocked) {
-    success_msg_writer() << "Locked (immature):  " << m_currency.formatAmount(total - unlocked);
+  success_msg_writer() << "Available balance: " << m_currency.formatAmount(balance->available);
+  if (balance->pending != 0) {
+    success_msg_writer() << "Pending confirmation: " << m_currency.formatAmount(balance->pending);
   }
-  success_msg_writer() << "Scanned to height: " << wl->pqSyncedHeight();
+  if (balance->confirmedLocked != 0) {
+    success_msg_writer() << "Locked (confirmed): " << m_currency.formatAmount(balance->confirmedLocked);
+  }
+  success_msg_writer() << "Scanned to height: " << balance->height;
   return true;
 }
 //----------------------------------------------------------------------------------------------------

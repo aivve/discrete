@@ -1028,6 +1028,14 @@ uint64_t WalletLegacy::pqUnlockedBalance() const {
   return m_pqConsumer->state().spendableBalance();
 }
 
+std::optional<PqBalanceSnapshot> WalletLegacy::pqBalanceSnapshot() const {
+  std::lock_guard<std::mutex> lock(m_cacheMutex);
+  if (!m_pqConsumer) {
+    return std::nullopt;
+  }
+  return m_pqConsumer->balanceSnapshot();
+}
+
 std::vector<PqSpendInput> WalletLegacy::pqSpendableInputs() const {
   std::unique_lock<std::mutex> lock(m_cacheMutex);
   if (!m_pqConsumer) {
