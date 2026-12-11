@@ -57,6 +57,8 @@ namespace CryptoNote {
      bool handle_incoming_block(const Block& b, block_verification_context& bvc, bool control_miner, bool relay_block) override;
      bool supportsBlockPowPrevalidation() const override { return true; }
      bool prevalidateBlockProofOfWork(const Block& b, PrevalidatedBlockProof& proof) const override;
+     CompactBlockPowStatus checkCompactBlockPow(const Block& b,
+         std::optional<PrevalidatedBlockProof>& proof) override;
      void cleanupBlockPowPrevalidationThread() noexcept override;
      bool handle_incoming_block_prevalidated(const Block& b, const PrevalidatedBlockProof& proof,
        block_verification_context& bvc, bool control_miner, bool relay_block) override;

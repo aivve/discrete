@@ -918,6 +918,46 @@ bool Blockchain::prevalidateBlockProofOfWork(const Block& block, Crypto::Hash& p
   return true;
 }
 
+CompactBlockPowStatus Blockchain::checkCompactBlockPow(const Block& block,
+    std::optional<PrevalidatedBlockProof>& proof) {
+  Difficulty difficulty = 0;
+  Crypto::Hash id;
+  if (!get_block_hash(block, id) || (proof && proof->blockHash != id)) {
+    return CompactBlockPowStatus::Invalid;
+  }
+  {
+    std::lock_guard<decltype(m_blockchain_lock)> lock(m_blockchain_lock);
+    uint32_t parentHeight = 0;
+    if (!m_db.getHashHeight(block.previousBlockHash, parentHeight)) {
+      const auto parent = m_alternative_chains.find(block.previousBlockHash);
+      if (parent == m_alternative_chains.end()) {
+        return CompactBlockPowStatus::MissingParent;
+      }
+      parentHeight = parent->second.height;
+    }
+    const uint32_t height = parentHeight + 1;
+    if (!m_checkpoints.check_block(height, id)) {
+      return CompactBlockPowStatus::Invalid;
+    }
+    if (block.previousBlockHash == getTailId() && m_checkpoints.is_in_checkpoint_zone(height)) {
+      return CompactBlockPowStatus::Valid;
+    }
+    difficulty = getDifficultyForNextBlock(block.previousBlockHash);
+  }
+  if (difficulty == 0) {
+    return CompactBlockPowStatus::Invalid;
+  }
+  if (proof) {
+    return check_hash(proof->proofOfWork, difficulty) ? CompactBlockPowStatus::Valid : CompactBlockPowStatus::Invalid;
+  }
+  Crypto::Hash hash;
+  if (!prevalidateBlockProofOfWork(block, hash) || !check_hash(hash, difficulty)) {
+    return CompactBlockPowStatus::Invalid;
+  }
+  proof = PrevalidatedBlockProof{id, hash};
+  return CompactBlockPowStatus::Valid;
+}
+
 bool Blockchain::checkProofOfWork(Crypto::cn_context& context, const Block& block,
                                    Difficulty currentDiffic, Crypto::Hash& proofOfWork) {
   (void)context;

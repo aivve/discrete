@@ -1491,15 +1491,23 @@ CompactPqSendResult WalletLegacy::sendCompactPqTransferWithSeed(const CryptoPQ::
   CryptoPQ::Hash256 genesis;std::copy(m_currency.genesisBlockHash().data,m_currency.genesisBlockHash().data+32,genesis.begin());
   const auto record=makeCompactPqSentRecord(result,requested.recipients,genesis,m_currency.isTestnet(),recipientAddresses);
   const auto txid=getObjectHash(result.tx);
+  CompactPqReservationToken reservation;
+  const auto finishReservation = [&](bool keepPending) {
+    std::unique_lock<std::mutex> lock(m_cacheMutex);
+    if (m_pqConsumer) {
+      m_pqConsumer->finishCompactPqReservation(txid, reservation, keepPending);
+    }
+  };
   relayCompactPqTransaction(result.tx,[&]{
     std::unique_lock<std::mutex> lock(m_cacheMutex);
     if(!pqEnabled()||!m_currency.compactPqActive(pqSigningHeight()))throw std::runtime_error("confidential transfers are not active");
-    reserveCompactPqTransaction(*m_pqConsumer,result.tx);
+    reservation = m_pqConsumer->reserveCompactPqTransaction(result.tx);
     try {
       if(!m_sentPayments.recordChecked(txid,record))throw PqPaymentProofError("conflicting in-wallet payment-proof record");
-    } catch(...) {m_pqConsumer->removeUnconfirmedTransaction(txid);throw;}
-  },[&]{std::unique_lock<std::mutex> lock(m_cacheMutex);m_pqConsumer->removeUnconfirmedTransaction(txid);},
+    } catch(...) {m_pqConsumer->finishCompactPqReservation(txid, reservation, false);throw;}
+  },[&]{finishReservation(false);},
   [&](const Transaction& tx,const CompactPqRelayCallback& callback){m_node.relayTransaction(tx,callback);});
+  finishReservation(true);
   return result;
 }
 CompactPqSendResult WalletLegacy::prepareCompactPqTransfer(const PqSendRequest& request,bool publicRecipients) {
@@ -1563,7 +1571,7 @@ CompactPqSendResult WalletLegacy::prepareCompactPqTransferWithSeed(const CryptoP
   auto request=requested;request.scheme=PqDepositScheme::SingleKeyIndex;request.signingHeight=pqSigningHeight();
   std::copy(m_currency.genesisBlockHash().data,m_currency.genesisBlockHash().data+32,request.genesisId.begin());
   std::vector<CompactPqSpendInput> available;
-  {std::unique_lock<std::mutex> lock(m_cacheMutex);available=m_pqConsumer->state().compactSpendableInputs();}
+  {std::unique_lock<std::mutex> lock(m_cacheMutex);available=m_pqConsumer->compactSpendableInputs();}
   return buildCompactPqSend(available,keys,request,publicRecipients);
 }
 #endif

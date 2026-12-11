@@ -302,6 +302,7 @@ namespace CryptoNote {
     // chain state so callers may execute it concurrently and apply its result
     // later in canonical order.
     bool prevalidateBlockProofOfWork(const Block& block, Crypto::Hash& proofOfWork) const;
+    CompactBlockPowStatus checkCompactBlockPow(const Block& block, std::optional<PrevalidatedBlockProof>& proof);
 
   private:
     struct TransactionEntry {

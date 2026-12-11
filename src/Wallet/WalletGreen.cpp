@@ -2777,16 +2777,24 @@ CompactPqSendResult WalletGreen::sendCompactPqTransfer(const PqSendRequest& requ
   CryptoPQ::Hash256 genesis;std::copy(m_currency.genesisBlockHash().data,m_currency.genesisBlockHash().data+32,genesis.begin());
   const auto record=makeCompactPqSentRecord(result,requested.recipients,genesis,m_currency.isTestnet(),recipientAddresses);
   const auto txid=getObjectHash(result.tx);
+  CompactPqReservationToken reservation;
+  const auto finishReservation = [&](bool keepPending) {
+    System::EventLock lock(m_readyEvent);
+    if (m_pqConsumer) {
+      m_pqConsumer->finishCompactPqReservation(txid, reservation, keepPending);
+    }
+  };
   relayCompactPqTransaction(result.tx,[&]{
     System::EventLock lock(m_readyEvent);
     throwIfNotInitialized();throwIfStopped();
     if(!pqEnabled()||!m_currency.compactPqActive(pqSigningHeight()))throw std::runtime_error("confidential transfers are not active");
-    reserveCompactPqTransaction(*m_pqConsumer,result.tx);
+    reservation = m_pqConsumer->reserveCompactPqTransaction(result.tx);
     try {
       if(!m_sentPayments.recordChecked(txid,record))throw PqPaymentProofError("conflicting in-wallet payment-proof record");
-    } catch(...) {m_pqConsumer->removeUnconfirmedTransaction(txid);throw;}
-  },[&]{System::EventLock lock(m_readyEvent);m_pqConsumer->removeUnconfirmedTransaction(txid);},
+    } catch(...) {m_pqConsumer->finishCompactPqReservation(txid, reservation, false);throw;}
+  },[&]{finishReservation(false);},
   [&](const Transaction& tx,const CompactPqRelayCallback& callback){m_node.relayTransaction(tx,callback);});
+  finishReservation(true);
   return result;
 }
 CompactPqSendResult WalletGreen::prepareCompactPqTransfer(const PqSendRequest& requested,bool publicRecipients) {
@@ -2798,7 +2806,7 @@ CompactPqSendResult WalletGreen::prepareCompactPqTransfer(const PqSendRequest& r
   auto request=requested;request.scheme=m_pqDepositScheme;request.signingHeight=pqSigningHeight();
   std::copy(m_currency.genesisBlockHash().data,m_currency.genesisBlockHash().data+32,request.genesisId.begin());
   std::vector<CompactPqSpendInput> available;
-  {System::EventLock lock(m_readyEvent);available=m_pqConsumer->state().compactSpendableInputs();}
+  {System::EventLock lock(m_readyEvent);available=m_pqConsumer->compactSpendableInputs();}
   return buildCompactPqSend(available,keys,request,publicRecipients);
 }
 #endif

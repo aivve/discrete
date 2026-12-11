@@ -17,7 +17,9 @@
 
 #pragma once
 
+#include <memory>
 #include <mutex>
+#include <unordered_map>
 #include <unordered_set>
 
 #include "Transfers/IBlockchainSynchronizer.h"
@@ -39,6 +41,11 @@
 
 namespace CryptoNote {
 
+#ifdef DISCRETE_COMPACT_PQ
+struct CompactPqReservation {};
+using CompactPqReservationToken = std::shared_ptr<const CompactPqReservation>;
+#endif
+
 class WalletLedgerConsumer : public IObservableImpl<IBlockchainConsumerObserver, IBlockchainConsumer> {
 public:
   WalletLedgerConsumer(const PqWalletKeys& keys, const SynchronizationStart& syncStart,
@@ -48,6 +55,13 @@ public:
 
   WalletLedger& state() { return m_state; }
   const WalletLedger& state() const { return m_state; }
+
+#ifdef DISCRETE_COMPACT_PQ
+  std::vector<CompactPqSpendInput> compactSpendableInputs() const;
+  CompactPqReservationToken reserveCompactPqTransaction(const Transaction& tx);
+  void finishCompactPqReservation(const Crypto::Hash& txid, const CompactPqReservationToken& reservation,
+                                 bool keepPending);
+#endif
 
   // Rebuild the synchronizer's pool identity set after WalletLedger::load().
   // Without this, an unconfirmed spend survives restart in the ledger but its
@@ -79,6 +93,9 @@ private:
   WalletLedger        m_state;
   SynchronizationStart m_syncStart;
   std::unordered_set<Crypto::Hash> m_poolTxs;
+#ifdef DISCRETE_COMPACT_PQ
+  std::unordered_map<Crypto::Hash, CompactPqReservationToken> m_compactReservations;
+#endif
   Logging::LoggerRef   m_logger;
 };
 
