@@ -9,6 +9,7 @@
 #include "gtest/gtest.h"
 
 #include "Wallet/WalletLedger.h"
+#include "Wallet/WalletLedgerConsumer.h"
 #include "Wallet/PqTransactionBuilder.h"
 #include "Wallet/PqWallet.h"
 #include "CryptoNoteCore/Account.h"
@@ -19,6 +20,7 @@
 #include "crypto_pq/PqDerive.h"
 #include "crypto_pq/PqSeed.h"
 #include "CryptoNote.h"
+#include "Logging/LoggerGroup.h"
 
 #include <cstring>
 #include <sstream>
@@ -44,7 +46,7 @@ struct Funded {
 
 // Build a TX_PQ from `from` paying `amount` to `to`; returns the tx + txid.
 Funded payTo(const PqWalletKeys& from, const PqWalletKeys& to, uint64_t inAmount,
-             uint64_t payAmount, uint8_t seed) {
+             uint64_t payAmount, uint8_t seed, uint32_t unlockHeight = 0) {
     // Give `from` a synthetic owned output to spend.
     std::vector<CryptoPQ::InputRef> refs(1);
     for (auto& b : refs[0].prevTxid) b = seed;
@@ -60,6 +62,7 @@ Funded payTo(const PqWalletKeys& from, const PqWalletKeys& to, uint64_t inAmount
     in.rho = src.rho;
 
     PqSendOutput out{to.viewPub, to.spendPub, payAmount};
+    out.unlockHeight = unlockHeight;
 
     Funded f;
     f.tx = buildPqTransaction({in}, {out}, from.spendPub, from.spendSk);
@@ -485,6 +488,41 @@ TEST(WalletLedger, RespectsPerOutputUnlockHeight) {
     EXPECT_EQ(st.depositSpendableBalance(PQ_PRIMARY_DEPOSIT), 800000u);
     ASSERT_EQ(st.spendableInputs().size(), 1u);
     EXPECT_EQ(st.spendableInputs()[0].amount, 800000u);
+}
+
+TEST(WalletLedgerConsumer, BalanceSeparatesPendingFromConfirmedLocks) {
+    const auto owner = derivePqWalletKeys(spendSecret(9, 1));
+    const auto sender = derivePqWalletKeys(spendSecret(7, 3));
+    Logging::LoggerGroup logger;
+    WalletLedgerConsumer consumer(owner, SynchronizationStart{0, 0}, logger);
+    auto& ledger = consumer.state();
+    const auto available = payTo(sender, owner, 1000000, 100000, 0x31);
+    const auto locked = payTo(sender, owner, 1000000, 200000, 0x32, 1000);
+    const auto pending = payTo(sender, owner, 1000000, 300000, 0x33, 1001);
+    ASSERT_TRUE(ledger.processTransaction(available.tx, available.txid, 997));
+    ASSERT_TRUE(ledger.processTransaction(locked.tx, locked.txid, 998));
+    ASSERT_TRUE(ledger.processTransaction(pending.tx, pending.txid, WalletLedger::UNCONFIRMED_HEIGHT));
+    ledger.setLastScannedHeight(999);
+
+    auto balance = consumer.balanceSnapshot();
+    EXPECT_EQ(balance.available, 100000u);
+    EXPECT_EQ(balance.pending, 300000u);
+    EXPECT_EQ(balance.confirmedLocked, 200000u);
+    EXPECT_EQ(balance.height, 999u);
+
+    ASSERT_TRUE(ledger.processTransaction(pending.tx, pending.txid, 1000));
+    ledger.setLastScannedHeight(1000);
+    balance = consumer.balanceSnapshot();
+    EXPECT_EQ(balance.available, 300000u);
+    EXPECT_EQ(balance.pending, 0u);
+    EXPECT_EQ(balance.confirmedLocked, 300000u);
+    EXPECT_EQ(balance.height, 1000u);
+
+    ledger.setLastScannedHeight(1001);
+    balance = consumer.balanceSnapshot();
+    EXPECT_EQ(balance.available, 600000u);
+    EXPECT_EQ(balance.pending, 0u);
+    EXPECT_EQ(balance.confirmedLocked, 0u);
 }
 
 TEST(WalletLedger, SaveLoadRoundTrip) {

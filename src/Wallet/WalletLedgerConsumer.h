@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <mutex>
 #include <unordered_set>
 
@@ -39,6 +40,13 @@
 
 namespace CryptoNote {
 
+struct PqBalanceSnapshot {
+  uint64_t available;
+  uint64_t pending;
+  uint64_t confirmedLocked;
+  uint32_t height;
+};
+
 class WalletLedgerConsumer : public IObservableImpl<IBlockchainConsumerObserver, IBlockchainConsumer> {
 public:
   WalletLedgerConsumer(const PqWalletKeys& keys, const SynchronizationStart& syncStart,
@@ -48,6 +56,7 @@ public:
 
   WalletLedger& state() { return m_state; }
   const WalletLedger& state() const { return m_state; }
+  PqBalanceSnapshot balanceSnapshot() const;
 
   // Rebuild the synchronizer's pool identity set after WalletLedger::load().
   // Without this, an unconfirmed spend survives restart in the ledger but its
