@@ -183,18 +183,18 @@ constexpr bool kUnauthenticated = false;
 
 }  // namespace
 
-TEST(DaemonTrust, LocalDaemonsAreTrusted) {
-  // Loopback needs no transport evidence: there is no network in between.
+TEST(DaemonTrust, LocalDaemonsRequireVerifiedTls) {
+  // The transport must identify the local daemon serving the account mapping.
   for (const bool tls : {kVerifiedTls, kUnauthenticated}) {
-    EXPECT_TRUE(Common::isTrustedByDefault("127.0.0.1", tls));
-    EXPECT_TRUE(Common::isTrustedByDefault("127.1.2.3", tls));
-    EXPECT_TRUE(Common::isTrustedByDefault("127.0.0.0", tls));
-    EXPECT_TRUE(Common::isTrustedByDefault("127.255.255.255", tls));
-    EXPECT_TRUE(Common::isTrustedByDefault("localhost", tls));
-    EXPECT_TRUE(Common::isTrustedByDefault("LocalHost", tls));
-    EXPECT_TRUE(Common::isTrustedByDefault("::1", tls));
-    EXPECT_TRUE(Common::isTrustedByDefault("[::1]", tls));
-    EXPECT_TRUE(Common::isTrustedByDefault("0:0:0:0:0:0:0:1", tls));
+    EXPECT_EQ(tls, Common::isTrustedByDefault("127.0.0.1", tls));
+    EXPECT_EQ(tls, Common::isTrustedByDefault("127.1.2.3", tls));
+    EXPECT_EQ(tls, Common::isTrustedByDefault("127.0.0.0", tls));
+    EXPECT_EQ(tls, Common::isTrustedByDefault("127.255.255.255", tls));
+    EXPECT_EQ(tls, Common::isTrustedByDefault("localhost", tls));
+    EXPECT_EQ(tls, Common::isTrustedByDefault("LocalHost", tls));
+    EXPECT_EQ(tls, Common::isTrustedByDefault("::1", tls));
+    EXPECT_EQ(tls, Common::isTrustedByDefault("[::1]", tls));
+    EXPECT_EQ(tls, Common::isTrustedByDefault("0:0:0:0:0:0:0:1", tls));
   }
 }
 
@@ -314,9 +314,11 @@ std::unique_ptr<CryptoNote::NodeRpcProxy> makeProxy(const std::string& host, boo
 
 }  // namespace
 
-TEST(ProxyTrust, LoopbackOverPlainHttpIsAutomaticallyTrusted) {
+TEST(ProxyTrust, LoopbackOverPlainHttpRequiresFullAddresses) {
   auto proxy = makeProxy("127.0.0.1", false);
-  EXPECT_TRUE(proxy->isTrustedResolver());
+  EXPECT_FALSE(proxy->isTrustedResolver());
+  proxy->setTrustedResolver(true);
+  EXPECT_FALSE(proxy->isTrustedResolver());
 }
 
 TEST(ProxyTrust, LoopbackLookalikeIsNotTrusted) {
@@ -461,8 +463,8 @@ TEST(ProxyTrust, ExplicitTrustCanBeWithdrawn) {
 
 // Withdrawing explicit trust must not take automatic trust with it: a local
 // daemon stays trusted because of where it is, not because anyone said so.
-TEST(ProxyTrust, WithdrawingExplicitTrustLeavesLoopbackTrusted) {
-  auto proxy = makeProxy("127.0.0.1", false);
+TEST(ProxyTrust, WithdrawingExplicitTrustLeavesVerifiedLoopbackTrusted) {
+  auto proxy = makeProxy("127.0.0.1", true);
   proxy->setTrustedResolver(true);
   proxy->setTrustedResolver(false);
   EXPECT_TRUE(proxy->isTrustedResolver());

@@ -51,16 +51,27 @@ std::array<uint8_t,400> aad(const Output& o,const CryptoPQ::Hash256& ctx){
   std::copy(o.spendCommit.begin(),o.spendCommit.end(),b.begin()+32);std::copy(o.commitment.begin(),o.commitment.end(),b.begin()+64);return b;
 }
 bool recover(const Output& o,const CryptoPQ::KemShared& ss,const CryptoPQ::DsaPublicKey& pub,
- const CryptoPQ::Hash256& ctx,Opening& out){
+ const CryptoPQ::Hash256& ctx,Opening& out,DepositScan* deposits = nullptr){
   if(o.kind!=AmountKind::Hidden || o.amount || o.payload.size()!=64)return false;
   auto key=derive(ss,ctx,false);Clean clearKey{key.data(),key.size()};auto ad=aad(o,ctx);
   auto plain=CryptoPQ::aead_decrypt(key,CryptoPQ::AeadNonce{},ad.data(),ad.size(),o.payload.data(),o.payload.size());
   if(!plain)return false;Clean clearPlain{plain->data(),plain->size()};if(plain->size()!=48)return false;
   Opening result;std::copy_n(plain->begin(),32,result.rho.begin());result.subaddress=get(plain->data()+32);result.amount=get(plain->data()+40);
-  if(CryptoPQ::spendCommit(pub,result.rho)!=o.spendCommit)return false;
+  std::optional<size_t> matchedIndex;
+  if (CryptoPQ::spendCommit(pub, result.rho) != o.spendCommit) {
+    if (!deposits) return false;
+    const auto& keys = deposits->keys;
+    const auto match = std::find_if(keys.begin(), keys.end(), [&](const auto& key) {
+      return CryptoPQ::spendCommit(key, result.rho) == o.spendCommit;
+    });
+    if (match == keys.end()) return false;
+    matchedIndex = static_cast<size_t>(match - keys.begin());
+  }
   auto seed=derive(ss,ctx,true);Clean clearSeed{seed.data(),seed.size()};if(!sample(seed,result.mask))return false;
   Commitment expected{};if(xds_cpq_commit(result.amount,result.mask.data(),result.mask.size(),expected.data(),expected.size())!=XDS_CPQ_OK || expected!=o.commitment)return false;
-  out=result;return true;
+  out = result;
+  if (deposits) deposits->matchedIndex = matchedIndex;
+  return true;
 }
 } // namespace
 Opening::~Opening(){sodium_memzero(&amount,sizeof(amount));sodium_memzero(&subaddress,sizeof(subaddress));sodium_memzero(rho.data(),rho.size());sodium_memzero(mask.data(),sizeof(mask));}
@@ -80,7 +91,11 @@ Output makeHiddenOutput(const CryptoPQ::KemPublicKey& view,const CryptoPQ::DsaPu
 }
 bool scanHiddenOutput(const Output& o,const CryptoPQ::KemSecretKey& view,const CryptoPQ::DsaPublicKey& spend,
  const CryptoPQ::Hash256& chain,const std::vector<CryptoPQ::InputRef>& inputs,uint32_t index,Opening& out){
+  return scanHiddenOutput(o, view, spend, chain, inputs, index, out, nullptr);
+}
+bool scanHiddenOutput(const Output& o,const CryptoPQ::KemSecretKey& view,const CryptoPQ::DsaPublicKey& spend,
+ const CryptoPQ::Hash256& chain,const std::vector<CryptoPQ::InputRef>& inputs,uint32_t index,Opening& out,DepositScan* deposits){
   if(inputs.empty() || inputs.size()>2 || index>=32 || o.kind!=AmountKind::Hidden || o.amount || o.payload.size()!=64)return false;
-  auto ss=CryptoPQ::kem_decaps(view,o.kemCt);Clean clear{ss.data(),ss.size()};return recover(o,ss,spend,context(o,chain,inputs,index),out);
+  auto ss=CryptoPQ::kem_decaps(view,o.kemCt);Clean clear{ss.data(),ss.size()};return recover(o,ss,spend,context(o,chain,inputs,index),out,deposits);
 }
 } // namespace CompactPQ

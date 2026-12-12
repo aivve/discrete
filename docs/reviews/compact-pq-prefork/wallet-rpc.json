@@ -1,0 +1,33 @@
+{
+  "checks": {
+    "only_loopback_and_no_default_route": true,
+    "generate_without_rpc_credentials": true,
+    "print_addresses_without_rpc_credentials": true,
+    "missing_rpc_credentials_rejected": true,
+    "external_walletd_bind_rejected": true,
+    "walletd_rejects_argument_secret": true,
+    "authenticated_walletd_getStatus": {
+      "http": 200,
+      "blockCountPresent": true
+    },
+    "unauthenticated_status_denied": 401,
+    "new_export_created_and_existing_bytes_preserved_on_retry": true,
+    "export_reopened_and_authenticated_status_succeeded": true,
+    "greenwallet_rejects_argv_and_unprotected_password_file": true,
+    "simplewallet_rejects_argument_secret": true,
+    "simplewallet_generated_from_private_config": true,
+    "synthetic_simplewallet_seed_and_key_backup_mode_0600": true,
+    "simplewallet_external_plaintext_rejected": true,
+    "simplewallet_loopback_authenticated_read": true,
+    "simplewallet_explicit_tls_with_credentials_and_no_plaintext_listener": true,
+    "all_children_exited": true,
+    "completed": true
+  },
+  "executables": {
+    "walletd": "66265e689ad77113a720d662af5f364a813a6ed8e12324ddabf27b51c0560e3a",
+    "simplewallet": "e5657bf231dbda20e50c6504d655de7a0ef76b60abb10b922a0182a9b0aa1bfa",
+    "discreted": "765cfa60a15f35c5587385fbfca3f7c1fc515025eec82953e3c439241b6d3c25",
+    "greenwallet": "551a635917eb5a9bdfe56bbcb5e7dac98fce27a511424a7d4d324a1973a224b9"
+  },
+  "source_revision": "92f07dbc"
+}

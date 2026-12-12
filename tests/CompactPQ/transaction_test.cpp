@@ -40,6 +40,14 @@ static Built transfer(const std::vector<Coin>& inputs,const std::vector<uint64_t
       Opening sender;uint64_t subaddress=j?std::numeric_limits<uint64_t>::max():44;
       b.tx.outputs.push_back(makeHiddenOutput(view.first,keys.first,chain,refs,j,0,amounts[j],subaddress,sender));
       CHECK(scanHiddenOutput(b.tx.outputs.back(),view.second,keys.first,chain,refs,j,recovered[j]));
+      static const auto other = CryptoPQ::dsa_keygen_from_seed(CryptoPQ::DsaKeypairSeed{{17}}).first;
+      const std::vector<CryptoPQ::DsaPublicKey> issued{other, keys.first};
+      DepositScan deposits{issued, std::nullopt};
+      Opening aggregate;
+      CHECK(scanHiddenOutput(b.tx.outputs.back(), view.second, other, chain, refs, j, aggregate, &deposits));
+      CHECK(deposits.matchedIndex == 1 && aggregate.rho == recovered[j].rho && aggregate.mask == recovered[j].mask);
+      CHECK(scanHiddenOutput(b.tx.outputs.back(), view.second, keys.first, chain, refs, j, aggregate, &deposits));
+      CHECK(!deposits.matchedIndex && aggregate.amount == recovered[j].amount);
       CHECK(recovered[j].amount==amounts[j]);CHECK(recovered[j].subaddress==subaddress);
       CHECK(recovered[j].mask==sender.mask && recovered[j].rho==sender.rho);
       w.amounts[outSlot]=amounts[j];std::copy(sender.mask.begin(),sender.mask.end(),w.masks[outSlot++]);

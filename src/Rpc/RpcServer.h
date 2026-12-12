@@ -34,6 +34,7 @@
 #include "CryptoNoteCore/Core.h"
 #include "Common/Math.h"
 #include "Rpc/RpcServerConfig.h"
+#include "Rpc/CompactPqWorkBudget.h"
 #include "Rpc/JsonRpc.h"
 #include "System/Dispatcher.h"
 #include "System/ContextGroup.h"
@@ -173,6 +174,7 @@ private:
   std::unique_ptr<CryptoNote::HttpServer> m_httpsServer;
   System::ContextGroup m_workingContextGroup;
 
+  CompactPqWorkBudget m_compactProofBudget;
   bool m_restricted_rpc;
   std::string m_cors_domain;
   std::string m_contact_info;

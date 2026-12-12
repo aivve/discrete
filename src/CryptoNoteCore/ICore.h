@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <list>
 #include <memory>
+#include <optional>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -68,6 +69,8 @@ struct PrevalidatedBlockProof {
   Crypto::Hash proofOfWork{};
 };
 
+enum class CompactBlockPowStatus { Valid, Invalid, MissingParent };
+
 class ICore {
 public:
   virtual ~ICore() {}
@@ -86,6 +89,8 @@ public:
   virtual void update_block_template_and_resume_mining() = 0;
   virtual bool handle_incoming_block_blob(const CryptoNote::BinaryArray& block_blob, CryptoNote::block_verification_context& bvc, bool control_miner, bool relay_block) = 0;
   virtual bool handle_incoming_block(const Block& b, block_verification_context& bvc, bool control_miner, bool relay_block) = 0;
+  virtual void acceptNetworkBlock(const Block& block, const std::vector<BinaryArray>& transactions,
+      const PrevalidatedBlockProof* proof, block_verification_context& result, bool controlMiner) = 0;
   virtual bool supportsBlockPowPrevalidation() const { return false; }
   // Thread-pool contract: this function must remain thread-safe and strictly
   // state-free. It may depend only on the exact serialized block bytes and must
@@ -93,6 +98,9 @@ public:
   // difficulty. Success is prevalidation, not block acceptance; ordered chain
   // application still performs every context-dependent check.
   virtual bool prevalidateBlockProofOfWork(const Block&, PrevalidatedBlockProof&) const { return false; }
+  virtual CompactBlockPowStatus checkCompactBlockPow(const Block&, std::optional<PrevalidatedBlockProof>&) {
+    return CompactBlockPowStatus::Invalid;
+  }
   // Release any PoW scratch owned by the calling thread. The default is a no-op
   // for cores that do not support parallel PoW prevalidation.
   virtual void cleanupBlockPowPrevalidationThread() noexcept {}
@@ -177,6 +185,7 @@ public:
   virtual bool getBlockLongHash(Crypto::cn_context &context, const Block& b, Crypto::Hash& res) = 0;
 
   virtual bool isInCheckpointZone(uint32_t height) const = 0;
+  virtual bool tryGetCheckpoint(uint32_t, Crypto::Hash&) const { return false; }
   virtual uint32_t getFinalityDepth() const = 0;
   virtual FinalityForkState getFinalityForkState() = 0;
   // Operator-confirmed recovery: pop to just below the detected divergence height

@@ -145,6 +145,7 @@ bool CryptoNoteProtocolHandler::get_dandelion_stem_peer(CryptoNoteConnectionCont
 }
 
 void CryptoNoteProtocolHandler::onConnectionOpened(CryptoNoteConnectionContext& context) {
+  if (context.m_peer_counted) refreshSynchronization();
 }
 
 void CryptoNoteProtocolHandler::onConnectionClosed(CryptoNoteConnectionContext& context) {
@@ -165,10 +166,14 @@ void CryptoNoteProtocolHandler::onConnectionClosed(CryptoNoteConnectionContext& 
 
   if (context.m_peer_counted) {
     context.m_peer_counted = false;
+    context.m_last_confirmed_tip.reset();
     const size_t peersCount = m_peersCount > 0 ? --m_peersCount : 0;
     m_observerManager.notify(&ICryptoNoteProtocolObserver::peerCountUpdated, peersCount);
     if (peersCount == 0) {
+      m_synchronized = false;
       m_core.stop_mining_for_no_peers();
+    } else {
+      refreshSynchronization();
     }
   }
 }
@@ -251,10 +256,11 @@ bool CryptoNoteProtocolHandler::process_payload_sync_data(const CORE_SYNC_DATA& 
   if (context.m_state == CryptoNoteConnectionContext::state_befor_handshake && !is_initial)
     return true;
 
+  if (hshd.current_height == 0) return false;
   if (context.m_state == CryptoNoteConnectionContext::state_synchronizing) {
-  } else if (m_core.have_block(hshd.top_id)) {
+  } else if (hshd.current_height <= m_core.getCurrentBlockchainHeight() &&
+             m_core.getBlockIdByHeight(hshd.current_height - 1) == hshd.top_id) {
     if (is_initial) {
-      on_connection_synchronized();
       context.m_state = CryptoNoteConnectionContext::state_pool_sync_required;
     } else {
       context.m_state = CryptoNoteConnectionContext::state_normal;
@@ -287,6 +293,7 @@ bool CryptoNoteProtocolHandler::process_payload_sync_data(const CORE_SYNC_DATA& 
 
   updateObservedHeight(hshd.current_height, context);
   context.m_remote_blockchain_height = hshd.current_height;
+  context.m_remote_tip = hshd.top_id;
 
   if (is_initial && !context.m_peer_counted) {
     context.m_peer_counted = true;
@@ -294,6 +301,7 @@ bool CryptoNoteProtocolHandler::process_payload_sync_data(const CORE_SYNC_DATA& 
     m_observerManager.notify(&ICryptoNoteProtocolObserver::peerCountUpdated, peersCount);
   }
 
+  refreshSynchronization();
   return true;
 }
 
@@ -359,41 +367,30 @@ int CryptoNoteProtocolHandler::handle_notify_new_block(int command, NOTIFY_NEW_B
   // A block's own transactions are verified (kept-by-block) BEFORE the block,
   // its proof of work and its compact budget are checked. Bound the compact
   // proof work a block can make us do up front, from the wire shapes alone.
-  {
-    std::vector<BinaryArray> blobs;
-    for (const auto& blob : arg.b.txs) blobs.push_back(asBinaryArray(blob));
-    const uint64_t weight = CryptoNote::compactPqBlobsVerifyWeight(blobs);
-    if (weight > m_currency.compactPqBlockVerifyBudget()) {
-      logger(Logging::INFO) << context << "Block carries " << weight
-                            << " compact verification units, over the per-block budget, dropping connection";
+  const auto blockBlob = asBinaryArray(arg.b.block);
+  Block block;
+  std::optional<PrevalidatedBlockProof> proof;
+  std::vector<BinaryArray> blobs;
+  blobs.reserve(arg.b.txs.size());
+  for (const auto& blob : arg.b.txs) blobs.push_back(asBinaryArray(blob));
+  const uint64_t weight = CryptoNote::compactPqBlobsVerifyWeight(blobs);
+  if (weight > m_currency.compactPqBlockVerifyBudget() ||
+      blockBlob.size() > m_currency.maxBlockBlobSize() || !fromBinaryArray(block, blockBlob) ||
+      block.transactionHashes.size() != blobs.size()) {
+    m_p2p->drop_connection(context, true);
+    return 1;
+  }
+  if (weight != 0) {
+    if (!std::equal(blobs.begin(), blobs.end(), block.transactionHashes.begin(),
+        [](const BinaryArray& blob, const Crypto::Hash& id) { return getBinaryArrayHash(blob) == id; })) {
       m_p2p->drop_connection(context, true);
       return 1;
     }
-    Block block;
-    if (weight != 0 && (!fromBinaryArray(block, asBinaryArray(arg.b.block)) || !compactBlockPowFirst(block, weight))) {
-      logger(Logging::INFO) << context << "Block carrying compact transactions failed its proof of work, dropping connection";
-      m_p2p->drop_connection(context, true);
-      return 1;
-    }
+    if (!compactBlockPowFirst(block, context, proof)) return 1;
   }
 
-  for (auto tx_blob_it = arg.b.txs.begin(); tx_blob_it != arg.b.txs.end(); tx_blob_it++) {
-    CryptoNote::tx_verification_context tvc = boost::value_initialized<decltype(tvc)>();
-
-    auto transactionBinary = asBinaryArray(*tx_blob_it);
-    //Crypto::Hash transactionHash = Crypto::cn_fast_hash(transactionBinary.data(), transactionBinary.size());
-    //logger(DEBUGGING) << "transaction " << transactionHash << " came in NOTIFY_NEW_BLOCK";
-
-    m_core.handle_incoming_tx(transactionBinary, tvc, true);
-    if (tvc.m_verification_failed) {
-      logger(Logging::INFO) << context << "Block verification failed: transaction verification failed, dropping connection";
-      m_p2p->drop_connection(context, true);
-      return 1;
-    }
-  }
-
-  block_verification_context bvc = boost::value_initialized<block_verification_context>();
-  m_core.handle_incoming_block_blob(asBinaryArray(arg.b.block), bvc, true, false);
+  block_verification_context bvc{};
+  m_core.acceptNetworkBlock(block, blobs, proof ? &*proof : nullptr, bvc, true);
   if (bvc.m_finality_fork) {
     logFinalityFork(context);
   }
@@ -403,6 +400,8 @@ int CryptoNoteProtocolHandler::handle_notify_new_block(int command, NOTIFY_NEW_B
     return 1;
   }
   if (bvc.m_added_to_main_chain) {
+    context.m_remote_tip = get_block_hash(block);
+    refreshSynchronization();
     ++arg.hop;
     //TODO: Add here announce protocol usage
     //relay_post_notify<NOTIFY_NEW_BLOCK>(*m_p2p, arg, &context.m_connection_id);
@@ -413,11 +412,7 @@ int CryptoNoteProtocolHandler::handle_notify_new_block(int command, NOTIFY_NEW_B
       requestMissingPoolTransactions(context);
     }
   } else if (bvc.m_marked_as_orphaned) {
-    context.m_state = CryptoNoteConnectionContext::state_synchronizing;
-    NOTIFY_REQUEST_CHAIN::request r = boost::value_initialized<NOTIFY_REQUEST_CHAIN::request>();
-    r.block_ids = m_core.buildSparseChain();
-    logger(Logging::TRACE) << context << "-->>NOTIFY_REQUEST_CHAIN: m_block_ids.size()=" << r.block_ids.size();
-    post_notify<NOTIFY_REQUEST_CHAIN>(*m_p2p, r, context);
+    requestChainForOrphan(context);
   }
 
   return 1;
@@ -747,7 +742,9 @@ int CryptoNoteProtocolHandler::processObjects(CryptoNoteConnectionContext& conte
       const size_t index = nextToSubmit++;
       const Block& sourceBlock = blocks[index].block;
       const uint32_t declaredHeight = get_block_height(sourceBlock);
-      if (declaredHeight == 0 || m_core.isInCheckpointZone(declaredHeight)) {
+      Crypto::Hash checkpoint;
+      if (declaredHeight == 0 || (m_core.tryGetCheckpoint(declaredHeight, checkpoint) &&
+                                  get_block_hash(sourceBlock) == checkpoint)) {
         continue;
       }
 
@@ -791,37 +788,22 @@ int CryptoNoteProtocolHandler::processObjects(CryptoNoteConnectionContext& conte
       fillPipeline();
     }
 
-    // Process transactions in canonical order. Only the context-free block
-    // proof above is parallel; transaction state and LMDB writes stay ordered.
-    for (size_t i = 0; i < block_entry.txs.size(); ++i) {
-      const BinaryArray& transactionBinary = block_entry.txs[i];
-      Crypto::Hash transactionHash = Crypto::cn_fast_hash(transactionBinary.data(), transactionBinary.size());
-      logger(DEBUGGING) << "transaction " << transactionHash << " came in processObjects";
-
-      if (transactionHash != block_entry.block.transactionHashes[i]) {
-        logger(Logging::DEBUGGING) << context << "transaction mismatch on NOTIFY_RESPONSE_GET_OBJECTS, \r\ntx_id = "
-          << Common::podToHex(transactionHash) << ", dropping connection";
-        context.m_state = CryptoNoteConnectionContext::state_shutdown;
-        return 1;
-      }
-
-      tx_verification_context tvc = boost::value_initialized<decltype(tvc)>();
-      m_core.handle_incoming_tx(transactionBinary, tvc, true);
-      if (tvc.m_verification_failed) {
-        logger(Logging::DEBUGGING) << context << "transaction verification failed on NOTIFY_RESPONSE_GET_OBJECTS, \r\ntx_id = "
-          << Common::podToHex(transactionHash) << ", dropping connection";
-        context.m_state = CryptoNoteConnectionContext::state_shutdown;
-        return 1;
-      }
+    const uint64_t compactWeight = CryptoNote::compactPqBlobsVerifyWeight(block_entry.txs);
+    if (compactWeight > m_currency.compactPqBlockVerifyBudget()) {
+      logger(Logging::INFO) << context << "Sync block over the compact verification budget, dropping connection";
+      m_p2p->drop_connection(context, true);
+      return 1;
     }
-
-    block_verification_context bvc = boost::value_initialized<block_verification_context>();
+    std::optional<PrevalidatedBlockProof> proof;
     if (result.attempted) {
-      m_core.handle_incoming_block_prevalidated(block_entry.block, result.proof, bvc, false, false);
-    } else {
-      m_core.handle_incoming_block(block_entry.block, bvc, false, false);
+      proof = result.proof;
+    }
+    if (compactWeight != 0 && !compactBlockPowFirst(block_entry.block, context, proof)) {
+      return 1;
     }
 
+    block_verification_context bvc{};
+    m_core.acceptNetworkBlock(block_entry.block, block_entry.txs, proof ? &*proof : nullptr, bvc, false);
     if (bvc.m_finality_fork) {
       logFinalityFork(context);
     }
@@ -841,6 +823,15 @@ int CryptoNoteProtocolHandler::processObjects(CryptoNoteConnectionContext& conte
       return 1;
     }
 
+    if (bvc.m_added_to_main_chain && m_synchronized.load()) {
+      // An accepted block is evidence of actual catch-up. Height and inventory
+      // announcements from other peers cannot veto an independently confirmed tip.
+      if (blockIndex + 1 < blocks.size()) {
+        m_synchronized = false;
+      } else {
+        refreshSynchronization(true);
+      }
+    }
     m_dispatcher.yield();
   }
 
@@ -918,6 +909,7 @@ bool CryptoNoteProtocolHandler::fluffStemPool() {
 
 bool CryptoNoteProtocolHandler::on_idle() {
   try {
+    refreshSynchronization();
     m_core.on_idle();
     // We don't have peers yet to select dandelion stems
     if (m_init_select_dandelion_called) {
@@ -931,27 +923,39 @@ bool CryptoNoteProtocolHandler::on_idle() {
   return true;
 }
 
-bool CryptoNoteProtocolHandler::compactBlockPowFirst(const Block& b, uint64_t compactWeight) {
-  if (compactWeight == 0) {
+void CryptoNoteProtocolHandler::requestChainForOrphan(CryptoNoteConnectionContext& context) {
+  context.m_state = CryptoNoteConnectionContext::state_synchronizing;
+  refreshSynchronization();
+  NOTIFY_REQUEST_CHAIN::request r = boost::value_initialized<NOTIFY_REQUEST_CHAIN::request>();
+  r.block_ids = m_core.buildSparseChain();
+  logger(Logging::TRACE) << context << "-->>NOTIFY_REQUEST_CHAIN: m_block_ids.size()=" << r.block_ids.size();
+  post_notify<NOTIFY_REQUEST_CHAIN>(*m_p2p, r, context);
+}
+
+bool CryptoNoteProtocolHandler::compactBlockPowFirst(const Block& block, CryptoNoteConnectionContext& context,
+    std::optional<PrevalidatedBlockProof>& proof) {
+  const auto status = m_core.checkCompactBlockPow(block, proof);
+  if (status == CompactBlockPowStatus::Valid) {
     return true;
   }
-  // Only a block that extends our tip has a known target here. Any other block
-  // stays bounded by the per-block compact budget alone.
-  const uint32_t height = m_core.getCurrentBlockchainHeight();
-  if (height == 0 || b.previousBlockHash != m_core.getBlockIdByHeight(height - 1)) {
-    return true;
+  if (status == CompactBlockPowStatus::MissingParent) {
+    if (context.m_state == CryptoNoteConnectionContext::state_synchronizing) {
+      context.m_state = CryptoNoteConnectionContext::state_shutdown;
+    } else {
+      requestChainForOrphan(context);
+    }
+  } else {
+    logger(Logging::INFO) << context << "Block carrying compact transactions failed its proof of work";
+    m_p2p->drop_connection(context, true);
   }
-  // A signature check and one memory-hard hash, against up to the whole
-  // compact budget (seconds) of proof verification.
-  PrevalidatedBlockProof proof;
-  return m_core.prevalidateBlockProofOfWork(b, proof) &&
-         check_hash(proof.proofOfWork, m_core.getNextBlockDifficulty());
+  return false;
 }
 
 int CryptoNoteProtocolHandler::doPushLiteBlock(NOTIFY_NEW_LITE_BLOCK::request arg, CryptoNoteConnectionContext &context,
                                               std::vector<BinaryArray> missingTxs) {
   Block b;
-  if (!fromBinaryArray(b, asBinaryArray(arg.block))) {
+  const auto blockBlob = asBinaryArray(arg.block);
+  if (blockBlob.size() > m_currency.maxBlockBlobSize() || !fromBinaryArray(b, blockBlob)) {
     logger(Logging::WARNING) << context << "Deserialization of Block Template failed, dropping connection";
     context.m_state = CryptoNoteConnectionContext::state_shutdown;
     return 1;
@@ -1013,25 +1017,15 @@ int CryptoNoteProtocolHandler::doPushLiteBlock(NOTIFY_NEW_LITE_BLOCK::request ar
       m_p2p->drop_connection(context, true);
       return 1;
     }
-    if (!compactBlockPowFirst(b, compactWeight)) {
-      logger(Logging::INFO) << context << "Lite block carrying compact transactions failed its proof of work, dropping connection";
-      m_p2p->drop_connection(context, true);
-      return 1;
-    }
-
-    for (auto transactionBinary : have_txs) {
-      CryptoNote::tx_verification_context tvc = boost::value_initialized<decltype(tvc)>();
-
-      m_core.handle_incoming_tx(transactionBinary, tvc, true);
-      if (tvc.m_verification_failed) {
-        logger(Logging::INFO) << context << "Lite block verification failed: transaction verification failed, dropping connection";
-        m_p2p->drop_connection(context, true);
+    std::optional<PrevalidatedBlockProof> proof;
+    if (compactWeight != 0) {
+      if (!compactBlockPowFirst(b, context, proof)) {
         return 1;
       }
     }
 
-    block_verification_context bvc = boost::value_initialized<block_verification_context>();
-    m_core.handle_incoming_block_blob(asBinaryArray(arg.block), bvc, true, false);
+    block_verification_context bvc{};
+    m_core.acceptNetworkBlock(b, have_txs, proof ? &*proof : nullptr, bvc, true);
     if (bvc.m_finality_fork) {
       logFinalityFork(context);
     }
@@ -1041,6 +1035,8 @@ int CryptoNoteProtocolHandler::doPushLiteBlock(NOTIFY_NEW_LITE_BLOCK::request ar
       return 1;
     }
     if (bvc.m_added_to_main_chain) {
+      context.m_remote_tip = get_block_hash(b);
+      refreshSynchronization();
       ++arg.hop;
       //TODO: Add here announce protocol usage
       relay_post_notify<NOTIFY_NEW_LITE_BLOCK>(*m_p2p, arg, &context.m_connection_id);
@@ -1050,11 +1046,7 @@ int CryptoNoteProtocolHandler::doPushLiteBlock(NOTIFY_NEW_LITE_BLOCK::request ar
       }
     }
     else if (bvc.m_marked_as_orphaned) {
-      context.m_state = CryptoNoteConnectionContext::state_synchronizing;
-      NOTIFY_REQUEST_CHAIN::request r = boost::value_initialized<NOTIFY_REQUEST_CHAIN::request>();
-      r.block_ids = m_core.buildSparseChain();
-      logger(Logging::TRACE) << context << "-->>NOTIFY_REQUEST_CHAIN: m_block_ids.size()=" << r.block_ids.size();
-      post_notify<NOTIFY_REQUEST_CHAIN>(*m_p2p, r, context);
+      requestChainForOrphan(context);
     }
   } else {
     if (context.m_pending_lite_block) {
@@ -1146,34 +1138,47 @@ bool CryptoNoteProtocolHandler::request_missing_objects(CryptoNoteConnectionCont
     requestMissingPoolTransactions(context);
 
     context.m_state = CryptoNoteConnectionContext::state_normal;
-    logger(Logging::INFO, Logging::BRIGHT_GREEN) << context << "SYNCHRONIZED OK";
-    on_connection_synchronized();
+    refreshSynchronization();
   }
   return true;
 }
 
-bool CryptoNoteProtocolHandler::on_connection_synchronized() {
-  System::EventLock syncLock(m_syncEvent);
-  // Drain/release sync workers and their memory-hard TLS scratch before the
-  // core starts or resumes configured mining threads.
-  releasePowValidationPool();
+void CryptoNoteProtocolHandler::refreshSynchronization(bool requireCurrentTip) {
+  if (m_stop) return;
+  uint32_t height;
+  Crypto::Hash tip;
+  m_core.get_blockchain_top(height, tip);
+  const uint64_t length = static_cast<uint64_t>(height) + 1;
+  bool tipConfirmed = false;
+  const bool wasReady = m_synchronized.load();
+  m_p2p->for_each_connection([&](CryptoNoteConnectionContext& peer, PeerIdType) {
+    if (!peer.m_peer_counted || !peer.m_remote_tip) return;
+    if (peer.m_state != CryptoNoteConnectionContext::state_normal &&
+        peer.m_state != CryptoNoteConnectionContext::state_pool_sync_required &&
+        peer.m_state != CryptoNoteConnectionContext::state_synchronizing) return;
 
-  bool val_expected = false;
-  if (m_synchronized.compare_exchange_strong(val_expected, true)) {
-    std::cout << ENDL << "**********************************************************************" << ENDL
-      << "You are now synchronized with the network. You may now start simplewallet." << ENDL
-      << "Use \"help\" command to see the list of available commands." << ENDL
-      << "**********************************************************************" << ENDL;
-    m_core.on_synchronized();
-
-    uint32_t height;
-    Crypto::Hash hash;
-    m_core.get_blockchain_top(height, hash);
-    m_observerManager.notify(&ICryptoNoteProtocolObserver::blockchainSynchronized, height);
-  } else {
-    m_core.on_synchronized();
+    const uint32_t remote = peer.m_remote_blockchain_height;
+    if (remote == length && *peer.m_remote_tip == tip) {
+      peer.m_last_confirmed_tip = tip;
+      tipConfirmed = true;
+    } else if (!requireCurrentTip && wasReady && remote > 0 && remote < length &&
+               peer.m_last_confirmed_tip == peer.m_remote_tip &&
+               m_core.getBlockIdByHeight(remote - 1) == *peer.m_remote_tip) {
+      // This same connected peer confirmed our former tip before local mining.
+      tipConfirmed = true;
+    }
+  });
+  if (!tipConfirmed || (height < UINT32_MAX && m_core.isInCheckpointZone(height + 1))) {
+    m_synchronized = false;
+    return;
   }
-  return true;
+  if (wasReady || !m_syncEvent.get()) return;
+  System::EventLock syncLock(m_syncEvent);
+  if (m_synchronized.exchange(true)) return;
+  releasePowValidationPool();
+  logger(INFO, BRIGHT_GREEN) << "Synchronized at height " << height;
+  m_core.on_synchronized();
+  m_observerManager.notify(&ICryptoNoteProtocolObserver::blockchainSynchronized, height);
 }
 
 int CryptoNoteProtocolHandler::handle_response_chain_entry(int command, NOTIFY_RESPONSE_CHAIN_ENTRY::request& arg, CryptoNoteConnectionContext& context) {
@@ -1195,17 +1200,20 @@ int CryptoNoteProtocolHandler::handle_response_chain_entry(int command, NOTIFY_R
     return 1;
   }
 
-  context.m_remote_blockchain_height = arg.total_height;
-  context.m_last_response_height = arg.start_height + static_cast<uint32_t>(arg.m_block_ids.size()) - 1;
-
-  if (context.m_last_response_height > context.m_remote_blockchain_height) {
+  if (arg.total_height == 0 || arg.start_height >= arg.total_height ||
+      arg.m_block_ids.size() > arg.total_height - arg.start_height) {
     logger(Logging::ERROR)
       << context
       << "sent wrong NOTIFY_RESPONSE_CHAIN_ENTRY, with \r\nm_total_height="
       << arg.total_height << "\r\nm_start_height=" << arg.start_height
       << "\r\nm_block_ids.size()=" << arg.m_block_ids.size();
     context.m_state = CryptoNoteConnectionContext::state_shutdown;
+    return 1;
   }
+  updateObservedHeight(arg.total_height, context);
+  context.m_remote_blockchain_height = arg.total_height;
+  context.m_last_response_height = arg.start_height + static_cast<uint32_t>(arg.m_block_ids.size()) - 1;
+  if (context.m_last_response_height == arg.total_height - 1) context.m_remote_tip = arg.m_block_ids.back();
 
   for (auto& bl_id : arg.m_block_ids) {
     if (!m_core.have_block(bl_id))
@@ -1402,6 +1410,7 @@ void CryptoNoteProtocolHandler::updateObservedHeight(uint32_t peerHeight, const 
     } else if (peerHeight != context.m_remote_blockchain_height && context.m_remote_blockchain_height == m_observedHeight) {
       //the client switched to alternative chain and had maximum observed height. need to recalculate max height
       recalculateMaxObservedHeight(context);
+      m_observedHeight = std::max(m_observedHeight, peerHeight);
       if (m_observedHeight != height) {
         updated = true;
       }

@@ -46,6 +46,9 @@
 #include "CryptoNoteCore/CryptoNoteFormatUtils.h"
 #include "PqAddress.h"
 #include "CryptoNoteCore/Core.h"
+#include "CryptoNoteCore/CompactPqValidation.h"
+#include "CryptoNoteCore/CryptoNoteSerialization.h"
+#include "Serialization/BinaryInputStreamSerializer.h"
 #include "CryptoNoteCore/IBlock.h"
 #include "CryptoNoteCore/Miner.h"
 #include "CryptoNoteCore/TransactionExtra.h"
@@ -1109,9 +1112,14 @@ bool RpcServer::on_get_transactions_details_by_heights(const COMMAND_RPC_GET_TRA
         throw JsonRpc::JsonRpcError{ CORE_RPC_ERROR_CODE_WRONG_PARAM,
           std::string("The range is set to true but heights size is not equal to 2") };
       }
-      uint32_t upperBound = std::min(req.heights[1], m_core.getCurrentBlockchainHeight());
-      for (uint32_t i = 0; i < (upperBound - req.heights[0]); i++) {
-        heights.push_back(req.heights[0] + i);
+      const uint32_t first = req.heights[0];
+      const uint32_t end = std::min(req.heights[1], m_core.getCurrentBlockchainHeight());
+      if (first > end || end - first > BLOCK_LIST_MAX_COUNT) {
+        throw JsonRpc::JsonRpcError{ CORE_RPC_ERROR_CODE_WRONG_PARAM, "Invalid or oversized block height range" };
+      }
+      heights.reserve(end - first);
+      for (uint32_t height = first; height < end; ++height) {
+        heights.push_back(height);
       }
     }
     else {
@@ -1171,6 +1179,9 @@ bool RpcServer::on_get_transactions_details_by_heights(const COMMAND_RPC_GET_TRA
       }
     }
     rsp.transactions = std::move(transactions);
+  }
+  catch (const JsonRpc::JsonRpcError&) {
+    throw;
   }
   catch (std::system_error& e) {
     throw JsonRpc::JsonRpcError{ CORE_RPC_ERROR_CODE_INTERNAL_ERROR, e.what() };
@@ -1519,7 +1530,42 @@ bool RpcServer::on_send_raw_transaction(const COMMAND_RPC_SEND_RAW_TRANSACTION::
   logger(Logging::DEBUGGING) << "transaction " << transactionHash << " came in on_send_raw_tx";
 
   tx_verification_context tvc = boost::value_initialized<tx_verification_context>();
-  if (!m_core.handle_incoming_tx(tx_blob, tvc, false))
+  auto submit = [&] { return m_core.handle_incoming_tx(tx_blob, tvc, false); };
+  bool accepted;
+  // The canonical version and subtype are both single-byte varints. Core rejects
+  // oversized blobs and non-canonical encodings before proof verification.
+  static_assert(TRANSACTION_VERSION_1 < 128 && TX_COMPACT_PQ < 128, "Update compact transaction prefix check");
+  if (compactPqSupported() && tx_blob.size() >= 2 && tx_blob.size() <= m_core.currency().maxTransactionSizeLimit() &&
+      tx_blob[0] == TRANSACTION_VERSION_1 && tx_blob[1] == TX_COMPACT_PQ) {
+    TransactionPrefix prefix{};
+    try {
+      Common::MemoryInputStream stream(tx_blob.data(), tx_blob.size());
+      BinaryInputStreamSerializer reader(stream);
+      serialize(prefix, reader);
+    } catch (const std::runtime_error&) {
+      throw JsonRpc::JsonRpcError{ CORE_RPC_ERROR_CODE_WRONG_PARAM, "Invalid compact transaction prefix" };
+    }
+    const auto weight = parameters::compactPqVerifyWeight(prefix.inputs.size(), prefix.outputs.size());
+    if (!m_compactProofBudget.reserve(weight)) {
+      res.status = CORE_RPC_STATUS_BUSY;
+      return true;
+    }
+    const auto before = compactPqVerificationWork();
+    auto settle = [&] {
+      const uint64_t wasted = tvc.m_added_to_pool ? 0 : compactPqVerificationWork() - before;
+      m_compactProofBudget.finish(weight, wasted);
+    };
+    try {
+      accepted = submit();
+    } catch (...) {
+      settle();
+      throw;
+    }
+    settle();
+  } else {
+    accepted = submit();
+  }
+  if (!accepted)
   {
     logger(Logging::INFO) << "[on_send_raw_tx]: Failed to process tx";
     throw JsonRpc::JsonRpcError{ CORE_RPC_ERROR_CODE_INTERNAL_ERROR, "Failed to process tx" };
@@ -1557,6 +1603,10 @@ bool RpcServer::on_start_mining(const COMMAND_RPC_START_MINING::request& req, CO
   if (m_restricted_rpc) {
     res.status = "Method disabled";
     return false;
+  }
+
+  if (!miner::validThreadCount(req.threads_count)) {
+    throw JsonRpc::JsonRpcError{ CORE_RPC_ERROR_CODE_WRONG_PARAM, "Mining thread count outside the local worker limit" };
   }
 
   if (m_protocolQuery.getPeerCount() == 0) {

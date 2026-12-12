@@ -50,7 +50,7 @@ public:
   NodeRpcProxy(const std::string& nodeHost, unsigned short nodePort, const std::string &daemon_path, const bool &daemon_ssl);
 
   // Compact Account Number resolution is only as honest as the daemon answering
-  // it. Loopback is trusted locally. Every remote resolver requires an
+  // it. Loopback requires verified TLS. Every remote resolver requires an
   // authenticated transport plus either project ownership or explicit user
   // authorization.
   //

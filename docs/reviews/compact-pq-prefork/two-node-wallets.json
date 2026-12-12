@@ -1,0 +1,106 @@
+{
+  "candidate": "92f07dbc",
+  "activation_height": 6000,
+  "daemon_sha256": "765cfa60a15f35c5587385fbfca3f7c1fc515025eec82953e3c439241b6d3c25",
+  "wallet_sha256": "e5657bf231dbda20e50c6504d655de7a0ef76b60abb10b922a0182a9b0aa1bfa",
+  "fixture_reader_sha256": "7a986a975276dbac36bdf421098be35064094659892ea376a3bbbbeaf193b598",
+  "loopback": [
+    "127.0.0.1",
+    "::1"
+  ],
+  "stages": {
+    "activation": {
+      "height": 6000,
+      "tip_hash": "58e5def882b89a4f505da738fee49f341de43eacc5bec1e8b91eedf4a7d4533d",
+      "reserve_atoms": 7560,
+      "pool_count": [
+        0,
+        0
+      ],
+      "wallets": [
+        {
+          "available_atoms": 3780,
+          "pending_atoms": 0,
+          "confirmed_locked_atoms": 0,
+          "height": 6000
+        },
+        {
+          "available_atoms": 3780,
+          "pending_atoms": 0,
+          "confirmed_locked_atoms": 0,
+          "height": 6000
+        }
+      ]
+    },
+    "reorganization": {
+      "height": 6003,
+      "tip_hash": "250493919a1c76f233dfaff0b5a825fd82f1c996f95199adb63fa3d3e596d109",
+      "reserve_atoms": 0,
+      "pool_count": [
+        1,
+        1
+      ],
+      "wallets": [
+        {
+          "available_atoms": 0,
+          "pending_atoms": 3780,
+          "confirmed_locked_atoms": 0,
+          "height": 6003
+        },
+        {
+          "available_atoms": 0,
+          "pending_atoms": 3780,
+          "confirmed_locked_atoms": 0,
+          "height": 6003
+        }
+      ]
+    },
+    "restart": {
+      "height": 6003,
+      "tip_hash": "250493919a1c76f233dfaff0b5a825fd82f1c996f95199adb63fa3d3e596d109",
+      "reserve_atoms": 0,
+      "pool_count": [
+        1,
+        1
+      ],
+      "wallets": [
+        {
+          "available_atoms": 0,
+          "pending_atoms": 3780,
+          "confirmed_locked_atoms": 0,
+          "height": 6003
+        },
+        {
+          "available_atoms": 0,
+          "pending_atoms": 3780,
+          "confirmed_locked_atoms": 0,
+          "height": 6003
+        }
+      ]
+    },
+    "reconfirmation": {
+      "height": 6004,
+      "tip_hash": "993e96790bc0884c6807ae52493547c6c9ebc20e7fb7a611204034ee0c651efa",
+      "reserve_atoms": 7560,
+      "pool_count": [
+        0,
+        0
+      ],
+      "wallets": [
+        {
+          "available_atoms": 3780,
+          "pending_atoms": 0,
+          "confirmed_locked_atoms": 0,
+          "height": 6004
+        },
+        {
+          "available_atoms": 3780,
+          "pending_atoms": 0,
+          "confirmed_locked_atoms": 0,
+          "height": 6004
+        }
+      ]
+    }
+  },
+  "source_revision": "92f07dbc51ea5b9dca9c2e6700bbb4a8592995a0"
+}

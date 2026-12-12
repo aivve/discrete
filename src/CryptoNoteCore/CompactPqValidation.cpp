@@ -5,12 +5,12 @@
 #include "crypto_pq/PqDerive.h"
 #include <algorithm>
 #include <cstring>
+#include <future>
 #include <list>
 #include <mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
-#include <deque>
 #ifdef DISCRETE_COMPACT_PQ
 #include "CompactPQ/transaction.h"
 #endif
@@ -58,36 +58,27 @@ CryptoPQ::Hash256 prefixHash(const Transaction& tx,const Crypto::Hash& chain){
   return CryptoPQ::sha3_256(bytes.data(),bytes.size());
 }
 #ifdef DISCRETE_COMPACT_PQ
-// Verify-once cache (F-4). A compact tx is fully proof-verified at mempool
-// admission and again during block processing, all under m_blockchain_lock;
-// at tier sizes a single verify costs seconds of CPU. xds_cpq_verify is a
-// pure function of (statement, proof), so a previous OK for the byte-identical
-// pair is reused. The key is SHA3-256 over a domain tag and the complete
+// Mempool, block and wallet validation share the pure (statement, proof)
+// verdict. The key is SHA3-256 over a domain tag and the complete
 // statement serialization (counts, public aggregates, fee, the Core
 // prefix_hash -- which binds version, inputs, outputs and extra -- and every
 // commitment slot, active and inactive) plus the proof length and bytes; the
 // parameter set is a function of the counts inside the key and the proof's
 // own domain binds the parameter-set digest, so no distinct statement or
-// proof can alias a cached entry. Only successes are cached: a hit can skip
-// a verification that previously returned XDS_CPQ_OK for the identical pair,
-// and nothing else. Signatures, nullifiers and the reserve delta are NOT
-// cached; they are recomputed on every call. Bounded LRU, 1024 entries,
-// mutex-guarded (the wallet builder reaches this path without the blockchain
-// lock). No consensus-visible behaviour change.
+// proof can alias a cached entry. Signatures, nullifiers and the reserve
+// delta are recomputed on every call.
 thread_local uint64_t g_compactVerificationWork=0;
-// Failures, keyed exactly like successes. A byte-identical replay of a proof
-// that already failed costs one hash instead of a verification. FIFO-bounded.
-std::mutex badMutex;
-std::unordered_set<std::string> badIndex;
-std::deque<std::string> badOrder;
 // Returns the verifier's verdict. Only XDS_CPQ_INVALID_PROOF is a fact about
 // the proof; anything else (an unsupported environment, an init failure) is a
 // fact about this node, so it is neither cached nor held against the sender.
 xds_cpq_result compactProofVerifiedOnce(const xds_cpq_statement& s,const std::vector<uint8_t>& proof){
   static constexpr size_t cacheCapacity=1024;
   static std::mutex cacheMutex;
-  static std::list<std::array<uint8_t,32>> cacheOrder;
-  static std::unordered_map<std::string,std::list<std::array<uint8_t,32>>::iterator> cacheIndex;
+  static std::list<std::string> cacheOrder;
+  static std::unordered_map<std::string,std::list<std::string>::iterator> cacheIndex;
+  static std::unordered_set<std::string> badIndex;
+  static std::list<std::string> badOrder;
+  static std::unordered_map<std::string,std::shared_future<xds_cpq_result>> inFlight;
   std::vector<uint8_t> keyMaterial;
   keyMaterial.reserve(64+XDS_CPQ_MAX_NOTES*XDS_CPQ_COMMIT_BYTES+proof.size());
   static constexpr char keyTag[]="discrete-compact-pq-verify-once-v1";
@@ -102,6 +93,8 @@ xds_cpq_result compactProofVerifiedOnce(const xds_cpq_statement& s,const std::ve
   keyMaterial.insert(keyMaterial.end(),proof.begin(),proof.end());
   const auto digest=CryptoPQ::sha3_256(keyMaterial.data(),keyMaterial.size());
   const std::string key(reinterpret_cast<const char*>(digest.data()),digest.size());
+  std::packaged_task<xds_cpq_result()> verify;
+  std::shared_future<xds_cpq_result> result;
   {
     std::lock_guard<std::mutex> lock(cacheMutex);
     const auto it=cacheIndex.find(key);
@@ -109,32 +102,45 @@ xds_cpq_result compactProofVerifiedOnce(const xds_cpq_statement& s,const std::ve
       cacheOrder.splice(cacheOrder.begin(),cacheOrder,it->second);
       return XDS_CPQ_OK;
     }
-  }
-  {
-    std::lock_guard<std::mutex> lock(badMutex);
     if(badIndex.count(key))return XDS_CPQ_INVALID_PROOF;
-  }
-  g_compactVerificationWork+=parameters::compactPqVerifyWeight(s.input_count,s.output_count);
-  const xds_cpq_result verdict=xds_cpq_verify(&s,proof.data(),proof.size());
-  if(verdict!=XDS_CPQ_OK){
-    if(verdict!=XDS_CPQ_INVALID_PROOF)return verdict;
-    std::lock_guard<std::mutex> lock(badMutex);
-    if(badIndex.insert(key).second){
-      badOrder.push_back(key);
-      if(badOrder.size()>parameters::COMPACT_PQ_BAD_PROOF_CACHE_SIZE){badIndex.erase(badOrder.front());badOrder.pop_front();}
+    const auto active = inFlight.find(key);
+    if (active != inFlight.end()) {
+      result = active->second;
+    } else {
+      verify = std::packaged_task<xds_cpq_result()>([&] {
+        g_compactVerificationWork += parameters::compactPqVerifyWeight(s.input_count, s.output_count);
+        return xds_cpq_verify(&s, proof.data(), proof.size());
+      });
+      result = verify.get_future().share();
+      inFlight.emplace(key, result);
     }
-    return XDS_CPQ_INVALID_PROOF;
   }
+  // Both verification and waiting run outside the cache mutex. Only the
+  // thread doing the verification is charged for its work.
+  if (!verify.valid()) return result.get();
+  verify();
+
   std::lock_guard<std::mutex> lock(cacheMutex);
-  if(cacheIndex.find(key)==cacheIndex.end()){
-    if(cacheOrder.size()>=cacheCapacity){
-      cacheIndex.erase(std::string(reinterpret_cast<const char*>(cacheOrder.back().data()),cacheOrder.back().size()));
+  inFlight.erase(key);
+  const auto verdict = result.get(); // also propagates backend exceptions after unregistering
+  if (verdict == XDS_CPQ_OK) {
+    std::list<std::string> entry{key};
+    cacheIndex.emplace(key, entry.begin());
+    cacheOrder.splice(cacheOrder.begin(), entry);
+    if (cacheOrder.size() > cacheCapacity) {
+      cacheIndex.erase(cacheOrder.back());
       cacheOrder.pop_back();
     }
-    cacheOrder.push_front(digest);
-    cacheIndex.emplace(key,cacheOrder.begin());
+  } else if (verdict == XDS_CPQ_INVALID_PROOF) {
+    std::list<std::string> entry{key};
+    badIndex.insert(key);
+    badOrder.splice(badOrder.end(), entry);
+    if (badOrder.size() > parameters::COMPACT_PQ_BAD_PROOF_CACHE_SIZE) {
+      badIndex.erase(badOrder.front());
+      badOrder.pop_front();
+    }
   }
-  return XDS_CPQ_OK;
+  return verdict;
 }
 bool statement(const Transaction& tx,const std::vector<CompactPqResolvedInput>& resolved,
                const Crypto::Hash& chain,xds_cpq_statement& result,std::string* e){

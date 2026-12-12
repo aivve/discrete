@@ -531,10 +531,8 @@ void WalletLegacy::initSync() {
     // derivation, defeating runtime seed detachment.
     const PqTrackingKeys tracking = pqTrackingKeys(pqKeys);
     m_pqConsumer.reset(new WalletLedgerConsumer(tracking, syncStart, m_logger.getLogger()));
-    m_blockchainSync.addConsumer(m_pqConsumer.get());
   } else if (m_pqTrackingKeys) {
     m_pqConsumer.reset(new WalletLedgerConsumer(*m_pqTrackingKeys, syncStart, m_logger.getLogger()));
-    m_blockchainSync.addConsumer(m_pqConsumer.get());
   }
 
   // This wallet holds one key pair, so the SingleKeyIndex scheme applies: the
@@ -550,11 +548,13 @@ void WalletLegacy::initSync() {
   if (m_pqConsumer) {
     // SingleKeyIndex ignores the deposit count (T is read out of the decrypted
     // payload), so this only selects the scheme.
-    m_pqConsumer->state().setDepositConfig(PqDepositScheme::SingleKeyIndex, 0);
+    m_pqConsumer->lockLedger()->setDepositConfig(PqDepositScheme::SingleKeyIndex, 0);
 #ifdef DISCRETE_COMPACT_PQ
-    m_pqConsumer->state().setCompactChainId(m_currency.genesisBlockHash());
+    m_pqConsumer->lockLedger()->setCompactChainId(m_currency.genesisBlockHash());
 #endif
-    m_pqConsumer->state().setLegacyTWindowRescan(m_pqLegacyScanWindow);
+    m_pqConsumer->lockLedger()->setLegacyTWindowRescan(m_pqLegacyScanWindow);
+    m_pqConsumer->lockLedger()->setMaturityPolicy(m_currency);
+    m_blockchainSync.addConsumer(m_pqConsumer.get());
   }
 
   m_logger(INFO) << "PQ ledger initialized: mode "
@@ -618,14 +618,11 @@ void WalletLegacy::doLoad(std::istream& source) {
       // Only the PQ sections are loaded now; the legacy transfers-cache section (if
       // present in an older file) is ignored. The classical sync stack is gone.
       if (!cache.empty() && pqSections.framed) {
-        if (m_pqConsumer && !pqSections.consumerState.empty()) {
-          std::stringstream cs(pqSections.consumerState);
-          m_blockchainSync.getConsumerState(m_pqConsumer.get())->load(cs);
-        }
-        if (m_pqConsumer && !pqSections.pqState.empty()) {
-          std::stringstream ps(pqSections.pqState);
-          m_pqConsumer->state().load(ps);
-          m_pqConsumer->restoreKnownPoolTxIdsFromState();
+        if (m_pqConsumer) {
+          auto* cursor = m_blockchainSync.getConsumerState(m_pqConsumer.get());
+          if (!cursor || !m_pqConsumer->restoreScanCache(*cursor, pqSections.consumerState, pqSections.pqState)) {
+            m_logger(WARNING) << "Discarded incomplete PQ scan checkpoint; wallet will rescan.";
+          }
         }
       }
     } catch (const std::exception& e) {
@@ -642,12 +639,13 @@ void WalletLegacy::doLoad(std::istream& source) {
     // cursor to them so reloading does not re-announce every old transaction. New
     // rows discovered during this session's sync grow past the baseline and fire.
     if (m_pqConsumer) {
-      m_lastNotifiedTransactionCount.store(m_pqConsumer->state().historyCount());
-      m_logger(INFO) << "Wallet loaded: ledger height " << m_pqConsumer->state().lastScannedHeight()
-                     << ", owned outputs " << m_pqConsumer->state().ownedCount()
-                     << ", unspent " << m_pqConsumer->state().unspentCount()
-                     << ", spendable inputs " << m_pqConsumer->state().spendableInputs().size()
-                     << ", history rows " << m_pqConsumer->state().historyCount();
+      m_lastNotifiedTransactionCount.store(m_pqConsumer->lockLedger()->historyCount());
+      const auto ledger = m_pqConsumer->lockLedger();
+      m_logger(INFO) << "Wallet loaded: ledger height " << ledger->lastScannedHeight()
+                     << ", owned outputs " << ledger->ownedCount()
+                     << ", unspent " << ledger->unspentCount()
+                     << ", spendable inputs " << ledger->spendableInputs().size()
+                     << ", history rows " << ledger->historyCount();
     }
 
   } catch (std::system_error& e) {
@@ -842,7 +840,7 @@ void WalletLegacy::doSave(std::ostream& destination, bool saveDetailed, bool sav
         m_blockchainSync.getConsumerState(m_pqConsumer.get())->save(cs);
         consumerState = cs.str();
         std::stringstream ps;
-        m_pqConsumer->state().save(ps);
+        m_pqConsumer->lockLedger()->save(ps);
         pqState = ps.str();
       }
       writeSection(consumerState);
@@ -866,10 +864,11 @@ void WalletLegacy::doSave(std::ostream& destination, bool saveDetailed, bool sav
     serializer.serialize(destination, m_password, saveDetailed, cache);
 
     if (m_pqConsumer) {
+      const auto ledger = m_pqConsumer->lockLedger();
       m_logger(DEBUGGING) << "Wallet cache serialized: bytes " << cache.size()
-                          << ", ledger height " << m_pqConsumer->state().lastScannedHeight()
-                          << ", owned outputs " << m_pqConsumer->state().ownedCount()
-                          << ", history rows " << m_pqConsumer->state().historyCount();
+                          << ", ledger height " << ledger->lastScannedHeight()
+                          << ", owned outputs " << ledger->ownedCount()
+                          << ", history rows " << ledger->historyCount();
     }
 
     m_state = INITIALIZED;
@@ -984,7 +983,7 @@ std::vector<Payments> WalletLegacy::getTransactionsByPaymentIds(const std::vecto
   }
   // The ledger captures each tx's payment id at scan time; history is small
   // enough that a linear scan beats maintaining a separate index.
-  for (const PqWalletTransaction& h : m_pqConsumer->state().history()) {
+  for (const PqWalletTransaction& h : m_pqConsumer->historySnapshot()) {
     if (h.paymentId == Crypto::Hash{}) {
       continue;
     }
@@ -1009,7 +1008,7 @@ uint64_t WalletLegacy::actualBalance() {
   if (!m_pqConsumer) {
     return 0;
   }
-  return m_pqConsumer->state().spendableBalance();
+  return m_pqConsumer->lockLedger()->spendableBalance();
 }
 
 uint64_t WalletLegacy::pqActualBalance() const {
@@ -1017,7 +1016,7 @@ uint64_t WalletLegacy::pqActualBalance() const {
   if (!m_pqConsumer) {
     return 0;
   }
-  return m_pqConsumer->state().balance();
+  return m_pqConsumer->lockLedger()->balance();
 }
 
 uint64_t WalletLegacy::pqUnlockedBalance() const {
@@ -1025,7 +1024,15 @@ uint64_t WalletLegacy::pqUnlockedBalance() const {
   if (!m_pqConsumer) {
     return 0;
   }
-  return m_pqConsumer->state().spendableBalance();
+  return m_pqConsumer->lockLedger()->spendableBalance();
+}
+
+std::optional<PqBalanceSnapshot> WalletLegacy::pqBalanceSnapshot() const {
+  std::lock_guard<std::mutex> lock(m_cacheMutex);
+  if (!m_pqConsumer) {
+    return std::nullopt;
+  }
+  return m_pqConsumer->balanceSnapshot();
 }
 
 std::vector<PqSpendInput> WalletLegacy::pqSpendableInputs() const {
@@ -1033,7 +1040,7 @@ std::vector<PqSpendInput> WalletLegacy::pqSpendableInputs() const {
   if (!m_pqConsumer) {
     return {};
   }
-  return m_pqConsumer->state().spendableInputs();
+  return m_pqConsumer->lockLedger()->spendableInputs();
 }
 
 PqConsolidationPlan WalletLegacy::pqConsolidationPlan(uint64_t fee) const {
@@ -1041,8 +1048,8 @@ PqConsolidationPlan WalletLegacy::pqConsolidationPlan(uint64_t fee) const {
   if (!m_pqConsumer) {
     return {};
   }
-  return planPqConsolidation(m_pqConsumer->state().spendableInputs(),
-                             pqConsolidationRequest(fee));
+  const auto inputs = m_pqConsumer->lockLedger()->spendableInputs();
+  return planPqConsolidation(inputs, pqConsolidationRequest(fee));
 }
 
 PqConsolidationRequest WalletLegacy::pqConsolidationRequest(uint64_t fee) const {
@@ -1063,7 +1070,7 @@ bool WalletLegacy::pqHasUnconfirmedTransactions() const {
     return false;
   }
   for (const PqWalletTransaction& transaction :
-       m_pqConsumer->state().history()) {
+       m_pqConsumer->historySnapshot()) {
     if (transaction.height == WalletLedger::UNCONFIRMED_HEIGHT) {
       return true;
     }
@@ -1080,7 +1087,7 @@ uint32_t WalletLegacy::pqSyncedHeight() const {
   if (!m_pqConsumer) {
     return 0;
   }
-  return m_pqConsumer->state().lastScannedHeight();
+  return m_pqConsumer->lockLedger()->lastScannedHeight();
 }
 
 bool WalletLegacy::getPqTrackingKeys(PqTrackingKeys& keys) const {
@@ -1110,7 +1117,7 @@ std::string WalletLegacy::getPqAddress() const {
 
 bool WalletLegacy::pqScannerHasSpendSeed() const {
   std::unique_lock<std::mutex> lock(m_cacheMutex);
-  return m_pqConsumer != nullptr && m_pqConsumer->state().hasSeedMaster();
+  return m_pqConsumer != nullptr && m_pqConsumer->lockLedger()->hasSeedMaster();
 }
 
 bool WalletLegacy::getPqProtectedSpendMetadata(std::string& metadata) const {
@@ -1400,7 +1407,7 @@ PqConsolidationResult WalletLegacy::consolidatePqOutputsWithSeed(
     }
 
     const std::vector<PqSpendInput> spendable =
-        m_pqConsumer->state().spendableInputs();
+        m_pqConsumer->lockLedger()->spendableInputs();
     m_logger(INFO) << "Building PQ consolidation: available inputs "
                    << spendable.size()
                    << ", requested fee atomic units " << fee;
@@ -1491,15 +1498,23 @@ CompactPqSendResult WalletLegacy::sendCompactPqTransferWithSeed(const CryptoPQ::
   CryptoPQ::Hash256 genesis;std::copy(m_currency.genesisBlockHash().data,m_currency.genesisBlockHash().data+32,genesis.begin());
   const auto record=makeCompactPqSentRecord(result,requested.recipients,genesis,m_currency.isTestnet(),recipientAddresses);
   const auto txid=getObjectHash(result.tx);
+  CompactPqReservationToken reservation;
+  const auto finishReservation = [&](bool keepPending) {
+    std::unique_lock<std::mutex> lock(m_cacheMutex);
+    if (m_pqConsumer) {
+      m_pqConsumer->finishCompactPqReservation(txid, reservation, keepPending);
+    }
+  };
   relayCompactPqTransaction(result.tx,[&]{
     std::unique_lock<std::mutex> lock(m_cacheMutex);
     if(!pqEnabled()||!m_currency.compactPqActive(pqSigningHeight()))throw std::runtime_error("confidential transfers are not active");
-    reserveCompactPqTransaction(*m_pqConsumer,result.tx);
+    reservation = m_pqConsumer->reserveCompactPqTransaction(result.tx);
     try {
       if(!m_sentPayments.recordChecked(txid,record))throw PqPaymentProofError("conflicting in-wallet payment-proof record");
-    } catch(...) {m_pqConsumer->removeUnconfirmedTransaction(txid);throw;}
-  },[&]{std::unique_lock<std::mutex> lock(m_cacheMutex);m_pqConsumer->removeUnconfirmedTransaction(txid);},
+    } catch(...) {m_pqConsumer->finishCompactPqReservation(txid, reservation, false);throw;}
+  },[&]{finishReservation(false);},
   [&](const Transaction& tx,const CompactPqRelayCallback& callback){m_node.relayTransaction(tx,callback);});
+  finishReservation(true);
   return result;
 }
 CompactPqSendResult WalletLegacy::prepareCompactPqTransfer(const PqSendRequest& request,bool publicRecipients) {
@@ -1534,8 +1549,7 @@ TransactionId WalletLegacy::sendCompactTransaction(const std::vector<WalletLegac
   const auto hash=getObjectHash(result.tx);TransactionId id=WALLET_LEGACY_INVALID_TRANSACTION_ID;
   {
     std::unique_lock<std::mutex> lock(m_cacheMutex);
-    const auto& history=m_pqConsumer->state().history();
-    for(size_t i=0;i<history.size();++i)if(history[i].txid==hash){id=i;break;}
+    id = m_pqConsumer->historyIndex(hash).value_or(WALLET_LEGACY_INVALID_TRANSACTION_ID);
   }
   notifyExternalTransactions();notifyIfBalanceChanged();
   std::deque<std::shared_ptr<WalletLegacyEvent>> events;
@@ -1563,7 +1577,7 @@ CompactPqSendResult WalletLegacy::prepareCompactPqTransferWithSeed(const CryptoP
   auto request=requested;request.scheme=PqDepositScheme::SingleKeyIndex;request.signingHeight=pqSigningHeight();
   std::copy(m_currency.genesisBlockHash().data,m_currency.genesisBlockHash().data+32,request.genesisId.begin());
   std::vector<CompactPqSpendInput> available;
-  {std::unique_lock<std::mutex> lock(m_cacheMutex);available=m_pqConsumer->state().compactSpendableInputs();}
+  {std::unique_lock<std::mutex> lock(m_cacheMutex);available=m_pqConsumer->compactSpendableInputs();}
   return buildCompactPqSend(available,keys,request,publicRecipients);
 }
 #endif
@@ -1713,8 +1727,9 @@ uint64_t WalletLegacy::pendingBalance() {
   }
   // "Pending" is the locked remainder shown alongside Available. It includes
   // both mempool outputs and confirmed outputs whose unlockHeight has not passed.
-  const uint64_t total = m_pqConsumer->state().balance();
-  const uint64_t available = m_pqConsumer->state().spendableBalance();
+  const auto ledger = m_pqConsumer->lockLedger();
+  const uint64_t total = ledger->balance();
+  const uint64_t available = ledger->spendableBalance();
   return total >= available ? total - available : 0;
 }
 
@@ -1722,7 +1737,7 @@ size_t WalletLegacy::getTransactionCount() {
   std::unique_lock<std::mutex> lock(m_cacheMutex);
   throwIfNotInitialised();
 
-  return m_pqConsumer ? m_pqConsumer->state().historyCount() : 0;
+  return m_pqConsumer ? m_pqConsumer->lockLedger()->historyCount() : 0;
 }
 
 size_t WalletLegacy::getTransferCount() {
@@ -1736,7 +1751,7 @@ size_t WalletLegacy::getTransferCount() {
     return 0;
   }
   size_t total = 0;
-  for (const auto& h : m_pqConsumer->state().history()) {
+  for (const auto& h : m_pqConsumer->historySnapshot()) {
     if (const SentPaymentRecord* r = m_sentPayments.find(h.txid)) {
       total += r->recipients.size();
     }
@@ -1755,11 +1770,11 @@ TransactionId WalletLegacy::findTransactionByTransferId(TransferId transferId) {
   }
   const TransactionId txIndex = static_cast<TransactionId>(transferId >> PQ_TRANSFER_RECIPIENT_BITS);
   const size_t recipientIndex = static_cast<size_t>(transferId & PQ_TRANSFER_RECIPIENT_MASK);
-  const auto& hist = m_pqConsumer->state().history();
-  if (txIndex >= hist.size()) {
+  const auto row = m_pqConsumer->historyEntry(txIndex);
+  if (!row) {
     return WALLET_LEGACY_INVALID_TRANSACTION_ID;
   }
-  const SentPaymentRecord* r = m_sentPayments.find(hist[txIndex].txid);
+  const SentPaymentRecord* r = m_sentPayments.find(row->txid);
   if (!r || recipientIndex >= r->recipients.size()) {
     return WALLET_LEGACY_INVALID_TRANSACTION_ID;
   }
@@ -1773,16 +1788,16 @@ bool WalletLegacy::getTransaction(TransactionId transactionId, WalletLegacyTrans
   if (!m_pqConsumer) {
     return false;
   }
-  const auto& hist = m_pqConsumer->state().history();
-  if (transactionId >= hist.size()) {
+  const auto row = m_pqConsumer->historyEntry(transactionId);
+  if (!row) {
     return false;
   }
-  pqRowToLegacyTx(hist[transactionId], transaction);
+  pqRowToLegacyTx(*row, transaction);
 
   // Attach payer-side recipient rows captured at send time, if any. Their transfer
   // ids are packed from this transaction's history index, so they stay valid as new
   // transactions are appended (see PQ_TRANSFER_RECIPIENT_BITS).
-  if (const SentPaymentRecord* r = m_sentPayments.find(hist[transactionId].txid)) {
+  if (const SentPaymentRecord* r = m_sentPayments.find(row->txid)) {
     if (!r->recipients.empty()) {
       transaction.firstTransferId = static_cast<TransferId>(transactionId) << PQ_TRANSFER_RECIPIENT_BITS;
       transaction.transferCount = r->recipients.size();
@@ -1802,11 +1817,11 @@ bool WalletLegacy::getTransfer(TransferId transferId, WalletLegacyTransfer& tran
   }
   const TransactionId txIndex = static_cast<TransactionId>(transferId >> PQ_TRANSFER_RECIPIENT_BITS);
   const size_t recipientIndex = static_cast<size_t>(transferId & PQ_TRANSFER_RECIPIENT_MASK);
-  const auto& hist = m_pqConsumer->state().history();
-  if (txIndex >= hist.size()) {
+  const auto row = m_pqConsumer->historyEntry(txIndex);
+  if (!row) {
     return false;
   }
-  const SentPaymentRecord* r = m_sentPayments.find(hist[txIndex].txid);
+  const SentPaymentRecord* r = m_sentPayments.find(row->txid);
   if (!r || recipientIndex >= r->recipients.size()) {
     return false;
   }
@@ -1823,11 +1838,9 @@ std::map<uint32_t, int64_t> WalletLegacy::getTransactionSubaddressAmounts(Transa
   if (!m_pqConsumer) {
     return {};
   }
-  const auto& hist = m_pqConsumer->state().history();
-  if (transactionId >= hist.size()) {
-    return {};
-  }
-  return m_pqConsumer->state().transfersByDeposit(hist[transactionId].txid);
+  const auto ledger = m_pqConsumer->lockLedger();
+  if (transactionId >= ledger->historyCount()) return {};
+  return ledger->transfersByDeposit(ledger->history()[transactionId].txid);
 }
 
 // Classical per-output enumeration is gone; PQ outputs live in the WalletLedger
@@ -1929,10 +1942,7 @@ TransactionId WalletLegacy::sendTransactionImpl(
     if (m_pqConsumer) {
       auto reader = createTransactionPrefix(result.tx);
       m_pqConsumer->addUnconfirmedTransaction(*reader);
-      const auto& hist = m_pqConsumer->state().history();
-      for (size_t i = 0; i < hist.size(); ++i) {
-        if (hist[i].txid == txid) { txId = i; break; }
-      }
+      txId = m_pqConsumer->historyIndex(txid).value_or(WALLET_LEGACY_INVALID_TRANSACTION_ID);
     }
   }
 
@@ -2113,7 +2123,7 @@ void WalletLegacy::notifyExternalTransactions() {
   // wallet (its mempool sight, or — for coinbase — the block that mines it). Fire
   // externalTransactionCreated for every row not yet announced, mirroring the
   // classical notification simplewallet/walletd print incoming/outgoing lines from.
-  size_t count = m_pqConsumer->state().historyCount();
+  size_t count = m_pqConsumer->lockLedger()->historyCount();
   size_t announced = m_lastNotifiedTransactionCount.load();
 
   // A reorg or a dropped mempool transaction removes rows and re-indexes the rest,

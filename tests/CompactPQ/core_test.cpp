@@ -1,3 +1,4 @@
+#include "Rpc/CompactPqWorkBudget.h"
 #include <gtest/gtest.h>
 #include "CryptoNoteCore/CompactPqValidation.h"
 #include "CryptoNoteCore/CryptoNoteTools.h"
@@ -9,6 +10,7 @@
 #include "Logging/ConsoleLogger.h"
 #include <filesystem>
 #include <chrono>
+#include <future>
 #include <iostream>
 extern "C" {
 #include <oqs/sig_ml_dsa.h>
@@ -72,6 +74,33 @@ TEST(CompactCore,RealWireProofAndContext) {
     ASSERT_FALSE(fromBinaryArray(incomplete,partial))<<size;
   }
   std::cout<<"Core compact full transaction bytes: "<<bytes.size()<<"\n";
+}
+TEST(CompactCore,ConcurrentChecksShareProofWork) {
+  const auto fixture = deposit();
+  const auto check = [&] {
+    CompactPqDelta delta;
+    const auto before = compactPqVerificationWork();
+    const bool accepted = checkCompactPqInputs(fixture.tx, fixture.resolved, chain, 1, delta);
+    return std::make_pair(accepted && delta.publicIn == 100 && delta.fee == 1,
+                          compactPqVerificationWork() - before);
+  };
+  std::promise<void> waiting, start;
+  auto ready = start.get_future();
+  auto worker = std::async(std::launch::async, [&] {
+    waiting.set_value();
+    ready.wait();
+    return check();
+  });
+  waiting.get_future().wait();
+  start.set_value();
+  const auto first = check();
+  const auto second = worker.get();
+  ASSERT_TRUE(first.first);
+  ASSERT_TRUE(second.first);
+  EXPECT_EQ(first.second + second.second, compactPqVerifyWeightOf(fixture.tx));
+  const auto cached = check();
+  EXPECT_TRUE(cached.first);
+  EXPECT_EQ(cached.second, 0u);
 }
 TEST(CompactCore,VerifyWeightFeeFloorAndFailedProofReplay) {
   using namespace parameters;
@@ -164,4 +193,26 @@ int main(int argc,char** argv){
     catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 70;}
   }
   testing::InitGoogleTest(&argc,argv);return RUN_ALL_TESTS();
+}
+
+TEST(CompactRpcWorkBudget, ReservationsRefundsAndRecovery) {
+  using namespace std::chrono;
+  CryptoNote::CompactPqWorkBudget budget;
+  const auto now = CryptoNote::CompactPqWorkBudget::Clock::now();
+  constexpr uint64_t largest = CryptoNote::parameters::compactPqVerifyWeight(2, 32);
+  constexpr uint64_t capacity = CryptoNote::parameters::COMPACT_PQ_PEER_WORK_BUDGET;
+  ASSERT_TRUE(budget.reserve(largest, now));
+  ASSERT_TRUE(budget.reserve(capacity - largest, now));
+  EXPECT_FALSE(budget.reserve(1, now));
+  budget.finish(largest, 0, now);
+  EXPECT_TRUE(budget.reserve(largest, now));
+  budget.finish(largest, largest, now);
+  budget.finish(capacity - largest, capacity - largest, now);
+  EXPECT_FALSE(budget.reserve(1, now));
+  const auto refill = milliseconds(CryptoNote::parameters::DIFFICULTY_TARGET * 1000 /
+      CryptoNote::parameters::PQ_COMPACT_BLOCK_VERIFY_BUDGET);
+  EXPECT_FALSE(budget.reserve(1, now + refill - milliseconds(1)));
+  EXPECT_TRUE(budget.reserve(1, now + refill));
+  budget.finish(1, 0, now + refill);
+  EXPECT_TRUE(budget.reserve(capacity, now + refill * capacity));
 }

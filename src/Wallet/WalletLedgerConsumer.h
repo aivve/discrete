@@ -17,7 +17,11 @@
 
 #pragma once
 
+#include <cstdint>
+#include <memory>
 #include <mutex>
+#include <optional>
+#include <unordered_map>
 #include <unordered_set>
 
 #include "Transfers/IBlockchainSynchronizer.h"
@@ -39,6 +43,20 @@
 
 namespace CryptoNote {
 
+class SynchronizationState;
+
+#ifdef DISCRETE_COMPACT_PQ
+struct CompactPqReservation {};
+using CompactPqReservationToken = std::shared_ptr<const CompactPqReservation>;
+#endif
+
+struct PqBalanceSnapshot {
+  uint64_t available;
+  uint64_t pending;
+  uint64_t confirmedLocked;
+  uint32_t height;
+};
+
 class WalletLedgerConsumer : public IObservableImpl<IBlockchainConsumerObserver, IBlockchainConsumer> {
 public:
   WalletLedgerConsumer(const PqWalletKeys& keys, const SynchronizationStart& syncStart,
@@ -46,13 +64,39 @@ public:
   WalletLedgerConsumer(const PqTrackingKeys& keys, const SynchronizationStart& syncStart,
              Logging::ILogger& logger);
 
-  WalletLedger& state() { return m_state; }
-  const WalletLedger& state() const { return m_state; }
+  // Hold the guard across related reads. Copy any row or collection needed
+  // after releasing it, particularly before calling another wallet component.
+  class LockedLedger {
+  public:
+    WalletLedger* operator->() const { return &ledger; }
+  private:
+    friend class WalletLedgerConsumer;
+    LockedLedger(std::mutex& mutex, WalletLedger& state) : lock(mutex), ledger(state) {}
+    std::unique_lock<std::mutex> lock;
+    WalletLedger& ledger;
+  };
+
+  LockedLedger lockLedger() { return LockedLedger(m_mutex, m_state); }
+  PqBalanceSnapshot balanceSnapshot() const;
+  std::optional<PqWalletTransaction> historyEntry(size_t index) const;
+  std::optional<PqWalletTransaction> historyEntry(const Crypto::Hash& id) const;
+  std::vector<PqWalletTransaction> historySnapshot() const;
+  std::optional<size_t> historyIndex(const Crypto::Hash& id) const;
+
+#ifdef DISCRETE_COMPACT_PQ
+  std::vector<CompactPqSpendInput> compactSpendableInputs() const;
+  CompactPqReservationToken reserveCompactPqTransaction(const Transaction& tx);
+  void finishCompactPqReservation(const Crypto::Hash& txid, const CompactPqReservationToken& reservation,
+                                 bool keepPending);
+#endif
 
   // Rebuild the synchronizer's pool identity set after WalletLedger::load().
   // Without this, an unconfirmed spend survives restart in the ledger but its
   // later pool eviction is invisible because getKnownPoolTxIds() returns empty.
   void restoreKnownPoolTxIdsFromState();
+  // Both blobs describe one stopped synchronizer checkpoint.
+  bool restoreScanCache(SynchronizationState& cursor, const std::string& cursorBlob,
+                        const std::string& ledgerBlob);
 
   // IBlockchainConsumer
   SynchronizationStart getSyncStart() override;
@@ -67,6 +111,7 @@ public:
 private:
   // Scan one transaction (given its reader) at a height + block timestamp; returns
   // true if owned. timestamp is 0 for mempool transactions.
+  void rebuildKnownPoolTxIds();
   bool scanReader(const ITransactionReader& reader, uint32_t height, uint64_t timestamp);
   bool addUnconfirmedIfNew(const ITransactionReader& transaction);
   void removeUnconfirmedFromState(const Crypto::Hash& transactionHash);
@@ -79,6 +124,9 @@ private:
   WalletLedger        m_state;
   SynchronizationStart m_syncStart;
   std::unordered_set<Crypto::Hash> m_poolTxs;
+#ifdef DISCRETE_COMPACT_PQ
+  std::unordered_map<Crypto::Hash, CompactPqReservationToken> m_compactReservations;
+#endif
   Logging::LoggerRef   m_logger;
 };
 

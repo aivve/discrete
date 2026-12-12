@@ -152,6 +152,11 @@ namespace CryptoNote {
     uint8_t getBlockMajorVersionForHeight(uint32_t height) const;
     bool addNewBlock(const Block& bl, block_verification_context& bvc,
                      const PrevalidatedBlockProof* prevalidatedProof = nullptr);
+    // A caller staging pool transactions must signal a committed main-chain
+    // update only after releasing its outer pool lock.
+    bool addNewBlockWithoutNotification(const Block& bl, block_verification_context& bvc,
+                                        const PrevalidatedBlockProof* prevalidatedProof);
+    void notifyBlockchainUpdated();
     bool resetAndSetGenesisBlock(const Block& b);
     bool haveBlock(const Crypto::Hash& id);
     size_t getTotalTransactions();
@@ -293,7 +298,9 @@ namespace CryptoNote {
     bool have_spend_tag_as_spent(const Crypto::KeyImage& tag);
     bool checkIfSpent(const Crypto::KeyImage& keyImage, uint32_t blockIndex);
     bool checkIfSpent(const Crypto::KeyImage& keyImage);
-    bool is_tx_spendheight_unlocked(uint64_t unlock_height);
+    bool is_tx_spendheight_unlocked(uint64_t unlockHeight);
+    bool isOutputUnlocked(uint64_t unlockHeight, uint32_t originHeight,
+                          uint16_t originSlot, uint32_t spendHeight);
     bool is_tx_spendheight_unlocked(uint64_t unlock_height, uint32_t height);
 
     bool checkProofOfWork(Crypto::cn_context& context, const Block& block,
@@ -302,6 +309,7 @@ namespace CryptoNote {
     // chain state so callers may execute it concurrently and apply its result
     // later in canonical order.
     bool prevalidateBlockProofOfWork(const Block& block, Crypto::Hash& proofOfWork) const;
+    CompactBlockPowStatus checkCompactBlockPow(const Block& block, std::optional<PrevalidatedBlockProof>& proof);
 
   private:
     struct TransactionEntry {
@@ -456,7 +464,7 @@ namespace CryptoNote {
     // TX_PQ input validation: resolves referenced outputs from the DB, runs the
     // context-free PQ checks (PqValidation), and rejects on-chain nullifier reuse.
     // No height gate — PQ is active from genesis.
-    bool checkPqInputs(const Transaction& tx, uint32_t* pmax_used_block_height);
+    bool checkPqInputs(const Transaction& tx, uint32_t* pmax_used_block_height, uint32_t height);
     bool checkCompactPqInputs(const Transaction& tx,uint32_t* maxHeight,
                               CompactPqDelta* delta=nullptr,uint32_t validationHeight=AT_TIP);
     // Caller holds m_blockchain_lock.

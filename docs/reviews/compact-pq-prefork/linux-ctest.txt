@@ -1,0 +1,52 @@
+Source 92f07dbc51ea5b9dca9c2e6700bbb4a8592995a0
+Linux GCC 13.3.0 Release, BUILD_COMPACT_PQ=ON, BUILD_TESTS=ON
+1/45 Test #43: compact-pq-payment-proof .........   Passed    3.31 sec
+2/45 Test #40: compact-pq-shape-contract ........   Passed    4.62 sec
+3/45 Test #45: compact-pq-chain .................   Passed    8.73 sec
+4/45 Test #42: compact-pq-transaction ...........   Passed    3.73 sec
+5/45 Test  #4: SystemTests ......................   Passed    7.66 sec
+6/45 Test  #6: SynchronizationActivityTests .....   Passed    5.22 sec
+7/45 Test #44: compact-pq-core ..................   Passed    2.28 sec
+8/45 Test  #5: ReturnedPqFeeTests ...............   Passed    1.92 sec
+9/45 Test #29: PqPowTests .......................   Passed    0.39 sec
+10/45 Test #19: PqChainTests .....................   Passed    2.79 sec
+11/45 Test #18: PqValidationTests ................   Passed    0.34 sec
+12/45 Test #37: PqWalletLegacyEnvelopeTests ......   Passed    0.11 sec
+13/45 Test #22: PqTxBuilderTests .................   Passed    0.07 sec
+14/45 Test #33: PqWalletSecurityTests ............   Passed    0.09 sec
+15/45 Test #31: HttpFramingTests .................   Passed    0.51 sec
+16/45 Test #27: PqGroupedAuthTests ...............   Passed    0.18 sec
+17/45 Test #20: PqAccountTests ...................   Passed    0.12 sec
+18/45 Test #17: PqNullifierDbTests ...............   Passed    0.12 sec
+19/45 Test #12: PqWireTests ......................   Passed    0.03 sec
+20/45 Test #26: PqSenderTests ....................   Passed    0.07 sec
+21/45 Test #32: PqMnemonicCompatTests ............   Passed    0.01 sec
+22/45 Test #23: PqWalletStateTests ...............   Passed    0.05 sec
+23/45 Test #16: PqPaymentProofArchiveTests .......   Passed    0.01 sec
+24/45 Test #24: PqConsumerTests ..................   Passed    0.01 sec
+25/45 Test #41: compact-pq-bounded-encoder .......   Passed    0.01 sec
+26/45 Test  #2: HashTests ........................   Passed    0.02 sec
+27/45 Test  #3: HashTargetTests ..................   Passed    0.02 sec
+28/45 Test #35: PqDaemonTrustTests ...............   Passed    0.01 sec
+29/45 Test #14: PqScanTests ......................   Passed    0.01 sec
+30/45 Test #10: PqSeedAddressTests ...............   Passed    0.01 sec
+31/45 Test #34: PqSerializationBoundsTests .......   Passed    0.01 sec
+32/45 Test #25: PqGenesisTests ...................   Passed    0.00 sec
+33/45 Test #15: PqPaymentProofTests ..............   Passed    0.00 sec
+34/45 Test  #7: PqPrimitivesTests ................   Passed    0.00 sec
+35/45 Test  #8: PqDomainsTests ...................   Passed    0.00 sec
+36/45 Test #28: PqFinalityTests ..................   Passed    0.00 sec
+37/45 Test #21: PqWalletTests ....................   Passed    0.01 sec
+38/45 Test  #9: PqDeriveTests ....................   Passed    0.00 sec
+39/45 Test #38: SentPaymentsStoreTests ...........   Passed    0.00 sec
+40/45 Test #13: PqOutputBuilderTests .............   Passed    0.00 sec
+41/45 Test #11: PqExtraTests .....................   Passed    0.00 sec
+42/45 Test #30: PqDnsCheckpointTests .............   Passed    0.01 sec
+43/45 Test  #1: P2pTransportTests ................   Passed    0.00 sec
+44/45 Test #36: PqMinerKeyTests ..................   Passed    0.01 sec
+45/45 Test #39: compact-pq-native ................   Passed   35.90 sec
+1/1 Test #40: PqWalletSyncE2E ..................   Passed  275.92 sec
+1/1 Test #5: UnitTests ........................   Passed  264.61 sec
+[==========] 698 tests from 71 test cases ran. (275018 ms total)
+[  PASSED  ] 698 tests.
+Total: 47/47 CTest registrations passed.

@@ -3354,6 +3354,24 @@ public:
 private:
   TestBlockchainGenerator& chain;
 };
+// A public recipient and hidden change can occupy either output position.
+static void checkCompactWithdrawal(const CompactPqSendResult& spent, const PqWalletKeys& sender,
+                                   const Crypto::Hash& chain, uint64_t withdrawal) {
+  ASSERT_EQ(spent.tx.outputs.size(), 2u);
+  ASSERT_EQ(spent.proofs.size(), 1u);
+  ASSERT_EQ(spent.proofs.front().entries.size(), 1u);
+  const auto recipientIndex = spent.proofs.front().entries.front().outputIndex;
+  ASSERT_LT(recipientIndex, spent.tx.outputs.size());
+  ASSERT_LT(spent.changeIndex, spent.tx.outputs.size());
+  ASSERT_NE(recipientIndex, spent.changeIndex);
+  const auto& recipientOutput = spent.tx.outputs[recipientIndex];
+  EXPECT_NE(boost::get<PqOutput>(&recipientOutput.target), nullptr);
+  EXPECT_EQ(recipientOutput.amount, withdrawal);
+  CompactPQ::Opening change;
+  ASSERT_TRUE(scanCompactPqOutput(spent.tx, spent.changeIndex, sender.viewSk, sender.spendPub, chain, change));
+  EXPECT_EQ(change.amount, spent.change);
+}
+
 TEST(CompactPqWalletIntegration, GreenRelayRetryConfirmReloadAndRespend) {
   System::Dispatcher dispatcher;Logging::ConsoleLogger logger(Logging::ERROR);
   const auto currency=CurrencyBuilder(logger).testnet(true).compactPqActivationHeight(0)
@@ -3394,7 +3412,7 @@ TEST(CompactPqWalletIntegration, GreenRelayRetryConfirmReloadAndRespend) {
   PqSendRequest withdrawal;withdrawal.recipients={{them.viewPub,them.spendPub,100000}};
   node.setNextTransactionToPool();auto spent=reopened.sendCompactPqTransfer(withdrawal,true);
   ASSERT_EQ(spent.selected.size(),1u);EXPECT_NE(boost::get<PqCompactOutput>(&spent.selected[0].source.output.target),nullptr);
-  EXPECT_NE(boost::get<PqOutput>(&spent.tx.outputs[0].target),nullptr);
+  checkCompactWithdrawal(spent, mine, currency.genesisBlockHash(), 100000);
   EXPECT_EQ(reopened.getActualBalance(),0u);EXPECT_EQ(reopened.getPendingBalance(),spent.change);
   reopened.shutdown();boost::filesystem::remove(path);
 }
@@ -3427,8 +3445,20 @@ TEST(CompactPqWalletIntegration, LegacyProtectedGuiBridgeAndPreparedProof) {
   EXPECT_EQ(wallet.pqUnlockedBalance(),800000u);
   SentPaymentRecord record;ASSERT_TRUE(wallet.copyPaymentProofs(getObjectHash(prepared),record));
   ASSERT_EQ(record.recipients.size(),1u);EXPECT_EQ(record.recipients[0].address,address);
-  CompactPQ::Opening opening;ASSERT_TRUE(scanCompactPqOutput(prepared,0,them.viewSk,them.spendPub,currency.genesisBlockHash(),opening));
-  EXPECT_EQ(opening.amount,300000u);
+  ASSERT_EQ(prepared.outputs.size(), 2u);
+  CompactPqPaymentProof proof;
+  ASSERT_TRUE(decodeCompactPqPaymentProof(record.recipients.front().proof, currency.isTestnet(), proof));
+  ASSERT_EQ(proof.entries.size(), 1u);
+  CryptoPQ::Hash256 genesis;
+  std::copy_n(currency.genesisBlockHash().data, genesis.size(), genesis.begin());
+  EXPECT_EQ(verifyCompactPqPaymentProof(proof, genesis, prepared, {them.viewPub, them.spendPub, 0}), 300000u);
+  const auto recipientIndex = proof.entries.front().outputIndex;
+  ASSERT_LT(recipientIndex, prepared.outputs.size());
+  CompactPQ::Opening opening, change;
+  ASSERT_TRUE(scanCompactPqOutput(prepared, recipientIndex, them.viewSk, them.spendPub, currency.genesisBlockHash(), opening));
+  EXPECT_EQ(opening.amount, 300000u);
+  ASSERT_TRUE(scanCompactPqOutput(prepared, 1 - recipientIndex, mine.viewSk, mine.spendPub, currency.genesisBlockHash(), change));
+  EXPECT_EQ(opening.amount + change.amount + prepared.compactFee, 800000u);
   node.setNextTransactionError();EXPECT_THROW(wallet.sendCompactTransaction(transfers,0,false,&seed),std::system_error);
   EXPECT_EQ(wallet.pqUnlockedBalance(),800000u);
   WalletHelper::SendCompleteResultObserver observer;WalletHelper::IWalletRemoveObserverGuard guard(wallet,observer);
@@ -3488,7 +3518,7 @@ TEST(CompactPqWalletIntegration, LegacyRelayRetryConfirmAndHiddenRespend) {
   PqSendRequest withdrawal;withdrawal.recipients={{them.viewPub,them.spendPub,100000}};
   node.setNextTransactionToPool();auto spent=reopened.sendCompactPqTransfer(withdrawal,true);
   ASSERT_EQ(spent.selected.size(),1u);EXPECT_NE(boost::get<PqCompactOutput>(&spent.selected[0].source.output.target),nullptr);
-  EXPECT_NE(boost::get<PqOutput>(&spent.tx.outputs[0].target),nullptr);EXPECT_EQ(reopened.pqUnlockedBalance(),0u);
+  checkCompactWithdrawal(spent, mine, currency.genesisBlockHash(), 100000);EXPECT_EQ(reopened.pqUnlockedBalance(),0u);
   ASSERT_TRUE(reopened.copyPaymentProofs(getObjectHash(spent.tx),restored));
   EXPECT_EQ(restored.recipients[0].amount,100000u);
   reopened.shutdown();boost::filesystem::remove(proofPath);

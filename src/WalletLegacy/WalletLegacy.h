@@ -38,6 +38,7 @@
 #include <unordered_map>
 #include <memory>
 #include <mutex>
+#include <optional>
 
 #include "CryptoNote.h"
 #include "IWalletLegacy.h"
@@ -133,6 +134,7 @@ public:
   // Balance currently spendable (coinbase maturity / timelocks reached). The
   // difference pqActualBalance() - pqUnlockedBalance() is still locked.
   uint64_t pqUnlockedBalance() const;
+  std::optional<PqBalanceSnapshot> pqBalanceSnapshot() const;
   std::vector<PqSpendInput> pqSpendableInputs() const;
   // Read-only preview of the next useful maintenance batch. An empty/non-useful
   // plan means that consolidating now would not reduce the output count.

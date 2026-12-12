@@ -595,7 +595,7 @@ std::error_code InProcessNode::doQueryBlocksLite(std::vector<Crypto::Hash>&& kno
   }
 
   for (const auto& entry: entries) {
-    BlockShortEntry bse;
+    BlockShortEntry bse{};
     bse.blockHash = entry.blockId;
     bse.hasBlock = false;
 
