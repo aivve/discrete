@@ -1,0 +1,22 @@
+Running main() from gtest_main.cc
+[==========] Running 5 tests from 2 test cases.
+[----------] Global test environment set-up.
+[----------] 1 test from WalletExportName
+[ RUN      ] WalletExportName.PreservesPortableNamesAndRejectsDeviceOrPathSyntax
+[       OK ] WalletExportName.PreservesPortableNamesAndRejectsDeviceOrPathSyntax (0 ms)
+[----------] 1 test from WalletExportName (0 ms total)
+
+[----------] 4 tests from PrivateWalletFiles
+[ RUN      ] PrivateWalletFiles.PublishesOwnerOnlyWithoutReplacingPriorOutput
+[       OK ] PrivateWalletFiles.PublishesOwnerOnlyWithoutReplacingPriorOutput (91 ms)
+[ RUN      ] PrivateWalletFiles.WriterFailureLeavesFinalPathFreeForRetry
+[       OK ] PrivateWalletFiles.WriterFailureLeavesFinalPathFreeForRetry (19 ms)
+[ RUN      ] PrivateWalletFiles.ContainerExportPreservesOrphanBackupAndExistingOutput
+[       OK ] PrivateWalletFiles.ContainerExportPreservesOrphanBackupAndExistingOutput (137 ms)
+[ RUN      ] PrivateWalletFiles.AcceptsSecretConfigurationFromPrivateFile
+[       OK ] PrivateWalletFiles.AcceptsSecretConfigurationFromPrivateFile (46 ms)
+[----------] 4 tests from PrivateWalletFiles (295 ms total)
+
+[----------] Global test environment tear-down
+[==========] 5 tests from 2 test cases ran. (295 ms total)
+[  PASSED  ] 5 tests.
