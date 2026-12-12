@@ -13,6 +13,7 @@
 #include "Wallet/PqTransactionBuilder.h"
 #include "Wallet/PqWallet.h"
 #include "CryptoNoteCore/Account.h"
+#include "CryptoNoteCore/Currency.h"
 #include "CryptoNoteCore/CryptoNoteTools.h"
 #include "CryptoNoteCore/PqValidation.h"
 #include "crypto_pq/PqAead.h"
@@ -488,6 +489,112 @@ TEST(WalletLedger, RespectsPerOutputUnlockHeight) {
     EXPECT_EQ(st.depositSpendableBalance(PQ_PRIMARY_DEPOSIT), 800000u);
     ASSERT_EQ(st.spendableInputs().size(), 1u);
     EXPECT_EQ(st.spendableInputs()[0].amount, 800000u);
+}
+
+// Historical miner outputs carry the original raw lock through a fork and reorg.
+TEST(WalletLedger, HistoricalRewardMaturityAcrossActivationAndReload) {
+    Logging::LoggerGroup logger;
+    const auto currency = CurrencyBuilder(logger).compactPqActivationHeight(100)
+        .minedMoneyUnlockWindow(10).lockedTxAllowedDeltaBlocks(1).currency();
+    const auto owner = derivePqWalletKeys(spendSecret(9, 1));
+    const auto sender = derivePqWalletKeys(spendSecret(7, 3));
+    const auto incoming = payTo(sender, owner, 1000000, 100000, 0x31);
+    const auto pending = payTo(sender, owner, 1000000, 400000, 0x32);
+    auto creditMiner = [&](WalletLedger& ledger, uint32_t height, uint64_t amount, uint64_t rawLock) {
+        Transaction tx{};
+        tx.version = TRANSACTION_VERSION_1;
+        tx.txType = TX_COINBASE;
+        tx.unlockHeight = height == 0 ? 0 : height + 10;
+        BaseInput input{};
+        input.blockIndex = height;
+        tx.inputs.push_back(input);
+        const auto rho = CryptoPQ::coinbaseRho(owner.spendPub, height, 0);
+        const auto commit = CryptoPQ::spendCommit(owner.spendPub, rho);
+        CoinbaseOutput target{};
+        std::copy(commit.begin(), commit.end(), target.spendCommit.data);
+        TransactionOutput output{};
+        output.amount = amount;
+        output.unlockHeight = rawLock;
+        output.target = target;
+        tx.outputs.push_back(output);
+        return ledger.processTransaction(tx, getObjectHash(tx), height);
+    };
+
+    WalletLedger original(owner);
+    original.setMaturityPolicy(currency);
+    ASSERT_TRUE(creditMiner(original, 0, 10000, 98));
+    ASSERT_TRUE(creditMiner(original, 94, 50000, 107));
+    ASSERT_TRUE(creditMiner(original, 95, 20000, 95));
+    ASSERT_TRUE(original.processTransaction(incoming.tx, incoming.txid, 96));
+    ASSERT_TRUE(original.processTransaction(pending.tx, pending.txid, WalletLedger::UNCONFIRMED_HEIGHT));
+    original.setLastScannedHeight(98);
+    std::stringstream cache;
+    original.save(cache);
+    WalletLedger restored(owner);
+    restored.setMaturityPolicy(currency);
+    restored.load(cache);
+    ASSERT_TRUE(cache.good());
+    for (auto* ledger : {&original, &restored}) {
+#ifdef DISCRETE_COMPACT_PQ
+        ledger->setCompactChainId(currency.genesisBlockHash());
+#endif
+        auto check = [&](uint64_t amount, size_t inputs) {
+            EXPECT_EQ(ledger->spendableBalance(), amount);
+            EXPECT_EQ(ledger->depositSpendableBalance(PQ_PRIMARY_DEPOSIT), amount);
+            EXPECT_EQ(ledger->spendableInputs().size(), inputs);
+#ifdef DISCRETE_COMPACT_PQ
+            EXPECT_EQ(ledger->compactSpendableInputs().size(), inputs);
+#endif
+        };
+        check(130000, 3); // next candidate 99 uses the original locks
+        ledger->setLastScannedHeight(99);
+        check(110000, 2); // candidate 100 activates the additional reward floor
+        EXPECT_EQ(ledger->pendingBalance(), 400000u);
+        EXPECT_EQ(ledger->balance(), 580000u);
+        EXPECT_EQ(ledger->outputs()[2].unlockHeight, 95u);
+        ledger->setLastScannedHeight(103);
+        check(110000, 2);
+        ledger->setLastScannedHeight(104);
+        check(130000, 3); // candidate 105 reaches the historical reward floor
+        ledger->setLastScannedHeight(107);
+        check(180000, 4); // a longer explicit output lock is preserved
+        ledger->rollbackToHeight(99);
+        check(130000, 3);
+    }
+
+    // A v6 history row contained no coinbase byte. Old readers that re-saved
+    // it as v8 defaulted that flag to false and preserved the output unchanged.
+    for (const bool reward : {false, true}) {
+        WalletLedger single(owner);
+        if (reward) {
+            ASSERT_TRUE(creditMiner(single, 95, 20000, 95));
+        } else {
+            ASSERT_TRUE(single.processTransaction(incoming.tx, incoming.txid, 96));
+        }
+        single.setLastScannedHeight(99);
+        std::stringstream saved;
+        single.save(saved);
+        std::string v6 = saved.str();
+        ASSERT_EQ(v6.front(), 8);
+        v6.front() = 6;
+        v6.pop_back(); // one history row in this fixture
+        WalletLedger migrated(owner);
+        migrated.setMaturityPolicy(currency);
+        std::stringstream old(v6);
+        migrated.load(old);
+        ASSERT_TRUE(old.good());
+        ASSERT_EQ(migrated.historyCount(), 1u);
+        EXPECT_FALSE(migrated.history().front().coinbase);
+        EXPECT_EQ(migrated.spendableBalance(), reward ? 0u : 100000u);
+        std::stringstream upgraded;
+        migrated.save(upgraded);
+        WalletLedger reloaded(owner);
+        reloaded.setMaturityPolicy(currency);
+        reloaded.load(upgraded);
+        EXPECT_EQ(reloaded.spendableBalance(), reward ? 0u : 100000u);
+        reloaded.setLastScannedHeight(104);
+        EXPECT_EQ(reloaded.spendableBalance(), reward ? 20000u : 100000u);
+    }
 }
 
 TEST(WalletLedgerConsumer, BalanceSeparatesPendingFromConfirmedLocks) {

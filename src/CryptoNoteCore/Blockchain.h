@@ -152,6 +152,11 @@ namespace CryptoNote {
     uint8_t getBlockMajorVersionForHeight(uint32_t height) const;
     bool addNewBlock(const Block& bl, block_verification_context& bvc,
                      const PrevalidatedBlockProof* prevalidatedProof = nullptr);
+    // A caller staging pool transactions must signal a committed main-chain
+    // update only after releasing its outer pool lock.
+    bool addNewBlockWithoutNotification(const Block& bl, block_verification_context& bvc,
+                                        const PrevalidatedBlockProof* prevalidatedProof);
+    void notifyBlockchainUpdated();
     bool resetAndSetGenesisBlock(const Block& b);
     bool haveBlock(const Crypto::Hash& id);
     size_t getTotalTransactions();

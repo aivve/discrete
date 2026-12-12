@@ -144,8 +144,7 @@ namespace CryptoNote
       return false;
     }
 
-    set_block_template(bl, di);
-    return true;
+    return set_block_template(bl, di);
   }
   //-----------------------------------------------------------------------------------------------------
   bool miner::on_idle()
@@ -319,10 +318,9 @@ namespace CryptoNote
     m_threads_total = static_cast<uint32_t>(threads_count);
     m_starter_nonce = Random::randomValue<uint32_t>();
 
-    if (!m_template_no) {
-      if (!request_block_template()) { //lets update block template
-        return false;
-      }
+    // A previous run may have used another payout wallet or chain tip.
+    if (!request_block_template()) {
+      return false;
     }
 
     m_do_mining = true;
@@ -402,6 +400,9 @@ namespace CryptoNote
   //-----------------------------------------------------------------------------------------------------
   void miner::on_synchronized()
   {
+    if (!m_do_mining || is_mining()) {
+      return;
+    }
     std::lock_guard<std::mutex> lk(m_threads_lock);
     if(m_do_mining && !is_mining()) {
       startLocked(m_mine_account, m_threads_total);

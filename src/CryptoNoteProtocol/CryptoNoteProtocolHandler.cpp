@@ -166,6 +166,7 @@ void CryptoNoteProtocolHandler::onConnectionClosed(CryptoNoteConnectionContext& 
 
   if (context.m_peer_counted) {
     context.m_peer_counted = false;
+    context.m_last_confirmed_tip.reset();
     const size_t peersCount = m_peersCount > 0 ? --m_peersCount : 0;
     m_observerManager.notify(&ICryptoNoteProtocolObserver::peerCountUpdated, peersCount);
     if (peersCount == 0) {
@@ -741,7 +742,9 @@ int CryptoNoteProtocolHandler::processObjects(CryptoNoteConnectionContext& conte
       const size_t index = nextToSubmit++;
       const Block& sourceBlock = blocks[index].block;
       const uint32_t declaredHeight = get_block_height(sourceBlock);
-      if (declaredHeight == 0 || m_core.isInCheckpointZone(declaredHeight)) {
+      Crypto::Hash checkpoint;
+      if (declaredHeight == 0 || (m_core.tryGetCheckpoint(declaredHeight, checkpoint) &&
+                                  get_block_hash(sourceBlock) == checkpoint)) {
         continue;
       }
 
@@ -820,6 +823,15 @@ int CryptoNoteProtocolHandler::processObjects(CryptoNoteConnectionContext& conte
       return 1;
     }
 
+    if (bvc.m_added_to_main_chain && m_synchronized.load()) {
+      // An accepted block is evidence of actual catch-up. Height and inventory
+      // announcements from other peers cannot veto an independently confirmed tip.
+      if (blockIndex + 1 < blocks.size()) {
+        m_synchronized = false;
+      } else {
+        refreshSynchronization(true);
+      }
+    }
     m_dispatcher.yield();
   }
 
@@ -1131,37 +1143,32 @@ bool CryptoNoteProtocolHandler::request_missing_objects(CryptoNoteConnectionCont
   return true;
 }
 
-void CryptoNoteProtocolHandler::refreshSynchronization() {
+void CryptoNoteProtocolHandler::refreshSynchronization(bool requireCurrentTip) {
   if (m_stop) return;
   uint32_t height;
   Crypto::Hash tip;
   m_core.get_blockchain_top(height, tip);
   const uint64_t length = static_cast<uint64_t>(height) + 1;
   bool tipConfirmed = false;
-  bool workPending = false;
   const bool wasReady = m_synchronized.load();
-  m_p2p->for_each_connection([&](const CryptoNoteConnectionContext& peer, PeerIdType) {
-    if (!peer.m_peer_counted || peer.m_state == CryptoNoteConnectionContext::state_shutdown) return;
+  m_p2p->for_each_connection([&](CryptoNoteConnectionContext& peer, PeerIdType) {
+    if (!peer.m_peer_counted || !peer.m_remote_tip) return;
+    if (peer.m_state != CryptoNoteConnectionContext::state_normal &&
+        peer.m_state != CryptoNoteConnectionContext::state_pool_sync_required &&
+        peer.m_state != CryptoNoteConnectionContext::state_synchronizing) return;
+
     const uint32_t remote = peer.m_remote_blockchain_height;
-    if (remote > length ||
-        (remote == length && (peer.m_state == CryptoNoteConnectionContext::state_synchronizing ||
-                             peer.m_state == CryptoNoteConnectionContext::state_sync_required ||
-                             !peer.m_needed_objects.empty() || !peer.m_requested_objects.empty()))) {
-      workPending = true;
-    }
-    if (tipConfirmed || !peer.m_remote_tip || remote == 0 ||
-        (peer.m_state != CryptoNoteConnectionContext::state_normal &&
-         peer.m_state != CryptoNoteConnectionContext::state_pool_sync_required)) return;
-    if (remote == length) {
-      tipConfirmed = *peer.m_remote_tip == tip;
-    } else if (wasReady && remote < length) {
-      // After mining locally, a peer may still be announcing our former tip.
-      // An older common ancestor alone cannot establish initial readiness.
-      tipConfirmed = m_core.getBlockIdByHeight(remote - 1) == *peer.m_remote_tip;
+    if (remote == length && *peer.m_remote_tip == tip) {
+      peer.m_last_confirmed_tip = tip;
+      tipConfirmed = true;
+    } else if (!requireCurrentTip && wasReady && remote > 0 && remote < length &&
+               peer.m_last_confirmed_tip == peer.m_remote_tip &&
+               m_core.getBlockIdByHeight(remote - 1) == *peer.m_remote_tip) {
+      // This same connected peer confirmed our former tip before local mining.
+      tipConfirmed = true;
     }
   });
-  if (workPending || !tipConfirmed ||
-      (height < UINT32_MAX && m_core.isInCheckpointZone(height + 1))) {
+  if (!tipConfirmed || (height < UINT32_MAX && m_core.isInCheckpointZone(height + 1))) {
     m_synchronized = false;
     return;
   }

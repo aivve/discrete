@@ -2479,6 +2479,17 @@ bool Blockchain::is_tx_spendheight_unlocked(uint64_t unlock_height, uint32_t hei
 
 bool Blockchain::addNewBlock(const Block& bl, block_verification_context& bvc,
                              const PrevalidatedBlockProof* prevalidatedProof) {
+  const bool accepted = addNewBlockWithoutNotification(bl, bvc, prevalidatedProof);
+  if (accepted && bvc.m_added_to_main_chain) notifyBlockchainUpdated();
+  return accepted;
+}
+
+void Blockchain::notifyBlockchainUpdated() {
+  m_observerManager.notify(&IBlockchainStorageObserver::blockchainUpdated);
+}
+
+bool Blockchain::addNewBlockWithoutNotification(const Block& bl, block_verification_context& bvc,
+                                               const PrevalidatedBlockProof* prevalidatedProof) {
   Crypto::Hash id;
   if (!get_block_hash(bl, id)) {
     logger(ERROR, BRIGHT_RED) << "Failed to get block hash, possible block has invalid format";
@@ -2524,9 +2535,6 @@ bool Blockchain::addNewBlock(const Block& bl, block_verification_context& bvc,
     }
   }
 
-  if (add_result && bvc.m_added_to_main_chain) {
-    m_observerManager.notify(&IBlockchainStorageObserver::blockchainUpdated);
-  }
   return add_result;
 }
 

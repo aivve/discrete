@@ -825,7 +825,7 @@ void Core::acceptNetworkBlock(const Block& block, const std::vector<BinaryArray>
       pause_mining();
       paused = true;
     }
-    const bool accepted = m_blockchain.addNewBlock(block, result, proof);
+    const bool accepted = m_blockchain.addNewBlockWithoutNotification(block, result, proof);
     if (!accepted || result.m_marked_as_orphaned || result.m_already_exists) {
       if (!accepted && !result.m_already_exists) result.m_verification_failed = true;
       return;
@@ -835,6 +835,7 @@ void Core::acceptNetworkBlock(const Block& block, const std::vector<BinaryArray>
     // until a reorganization. Main-chain transactions have already been erased.
     notifyPool = !result.m_added_to_main_chain && !inserted.empty();
   }
+  if (result.m_added_to_main_chain) m_blockchain.notifyBlockchainUpdated();
   if (notifyPool) poolUpdated();
 }
 
@@ -1518,6 +1519,10 @@ bool Core::is_tx_spendheight_unlocked(uint64_t unlock_height, uint32_t height) {
 
 bool Core::isInCheckpointZone(uint32_t height) const {
   return m_checkpoints.is_in_checkpoint_zone(height);
+}
+
+bool Core::tryGetCheckpoint(uint32_t height, Crypto::Hash& hash) const {
+  return m_checkpoints.tryGetCheckpoint(height, hash);
 }
 
 bool Core::addMessageQueue(MessageQueue<BlockchainMessage>& messageQueue) {

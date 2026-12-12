@@ -28,6 +28,7 @@
 #include "PqAddress.h"
 #include "Common/StringTools.h"
 #include <sstream>
+#include <atomic>
 #include <chrono>
 #include <ctime>
 #include <filesystem>
@@ -318,15 +319,22 @@ TEST(CompactChain,ReadinessTracksCanonicalTipAndCheckpoint) {
   ASSERT_TRUE(core.init(config, minerConfig, false));
   struct Peers : p2p_endpoint_stub {
     CryptoNoteConnectionContext peer{};
+    CryptoNoteConnectionContext ahead{};
     void for_each_connection(const std::function<void(CryptoNoteConnectionContext&, PeerIdType)>& visit) override {
       visit(peer, 1);
+      visit(ahead, 2);
     }
   } peers;
+  peers.ahead.m_connection_id.data[0] = 1;
   CryptoNoteProtocolHandler protocol(currency, dispatcher, core, &peers, logger, 1);
+  struct Observer : ICryptoNoteProtocolObserver {
+    unsigned transitions = 0;
+    void blockchainSynchronized(uint32_t) override { ++transitions; }
+  } observer;
+  ASSERT_TRUE(protocol.addObserver(&observer));
   CORE_SYNC_DATA genesis{};
   ASSERT_TRUE(protocol.get_payload_sync_data(genesis));
-  ASSERT_TRUE(protocol.process_payload_sync_data(genesis, peers.peer, true));
-  EXPECT_TRUE(protocol.isSynchronized());
+  EXPECT_FALSE(protocol.isSynchronized());
 
   AccountBase miner;
   miner.generate();
@@ -338,20 +346,76 @@ TEST(CompactChain,ReadinessTracksCanonicalTipAndCheckpoint) {
   gen.addBlock(genesisBlock, 0, 0, priorSizes, 0);
   Block next;
   ASSERT_TRUE(prepareBlock(core, currency, gen, miner, std::time(nullptr) - 86400, {}, next));
+  CORE_SYNC_DATA nextTip{};
+  nextTip.current_height = genesis.current_height + 1;
+  nextTip.top_id = get_block_hash(next);
+  ASSERT_TRUE(protocol.process_payload_sync_data(nextTip, peers.ahead, true));
+  EXPECT_FALSE(protocol.isSynchronized());
+  EXPECT_EQ(observer.transitions, 0u);
+  ASSERT_TRUE(protocol.process_payload_sync_data(genesis, peers.peer, true));
+  EXPECT_TRUE(protocol.isSynchronized());
+  EXPECT_EQ(observer.transitions, 1u);
+  ASSERT_TRUE(protocol.process_payload_sync_data(nextTip, peers.ahead, false));
+  protocol.on_idle();
+  EXPECT_TRUE(protocol.isSynchronized());
+  EXPECT_EQ(observer.transitions, 1u);
+  protocol.onConnectionClosed(peers.peer);
+  EXPECT_FALSE(protocol.isSynchronized());
+  peers.peer = CryptoNoteConnectionContext{};
+  ASSERT_TRUE(protocol.process_payload_sync_data(genesis, peers.peer, true));
+  EXPECT_TRUE(protocol.isSynchronized());
+  EXPECT_EQ(observer.transitions, 2u);
+
+  // The second node serves the canonical block it advertised, through the
+  // same inventory and object handlers used for normal initial sync.
+  peers.ahead.m_state = CryptoNoteConnectionContext::state_synchronizing;
+  ASSERT_TRUE(protocol.start_sync(peers.ahead));
+  NOTIFY_RESPONSE_CHAIN_ENTRY::request inventory{};
+  inventory.start_height = 0;
+  inventory.total_height = nextTip.current_height;
+  inventory.m_block_ids = {genesis.top_id, nextTip.top_id};
+  BinaryArray reply;
+  bool handled = false;
+  protocol.handleCommand(true, NOTIFY_RESPONSE_CHAIN_ENTRY::ID, LevinProtocol::encode(inventory), reply,
+                         peers.ahead, handled);
+  ASSERT_TRUE(handled);
+  ASSERT_EQ(peers.ahead.m_requested_objects.count(nextTip.top_id), 1u);
+  protocol.on_idle();
+  EXPECT_TRUE(protocol.isSynchronized());
+  EXPECT_EQ(observer.transitions, 2u);
+
   Checkpoints anchors(logger);
   ASSERT_TRUE(anchors.add_checkpoint(1, Common::podToHex(get_block_hash(next))));
   core.set_checkpoints(std::move(anchors));
   protocol.on_idle();
   EXPECT_FALSE(protocol.isSynchronized());
-  block_verification_context result{};
-  core.acceptNetworkBlock(next, {}, nullptr, result, false);
-  ASSERT_TRUE(result.m_added_to_main_chain);
+  NOTIFY_RESPONSE_GET_OBJECTS::request batch{};
+  batch.current_blockchain_height = nextTip.current_height;
+  batch.blocks.push_back({Common::asString(toBinaryArray(next)), {}});
+  handled = false;
+  protocol.handleCommand(true, NOTIFY_RESPONSE_GET_OBJECTS::ID, LevinProtocol::encode(batch), reply,
+                         peers.ahead, handled);
+  ASSERT_TRUE(handled);
+  ASSERT_EQ(core.get_tail_id(), nextTip.top_id);
+  EXPECT_TRUE(protocol.isSynchronized());
+  EXPECT_EQ(observer.transitions, 3u);
   CORE_SYNC_DATA caughtUp{};
   ASSERT_TRUE(protocol.get_payload_sync_data(caughtUp));
   ASSERT_TRUE(protocol.process_payload_sync_data(caughtUp, peers.peer, false));
   EXPECT_TRUE(protocol.isSynchronized());
+  EXPECT_EQ(observer.transitions, 3u);
+  protocol.onConnectionClosed(peers.ahead);
+  EXPECT_TRUE(protocol.isSynchronized());
+  peers.ahead = CryptoNoteConnectionContext{};
+  peers.ahead.m_connection_id.data[0] = 2;
+  ASSERT_TRUE(protocol.process_payload_sync_data(genesis, peers.ahead, true));
   protocol.onConnectionClosed(peers.peer);
   EXPECT_FALSE(protocol.isSynchronized());
+  protocol.on_idle();
+  EXPECT_FALSE(protocol.isSynchronized());
+  protocol.onConnectionClosed(peers.ahead);
+  EXPECT_EQ(observer.transitions, 3u);
+  ASSERT_TRUE(protocol.removeObserver(&observer));
   ASSERT_TRUE(core.deinit());
 }
 
@@ -452,13 +516,23 @@ TEST(CompactChain,V2AndHiddenTransfersShareBlocksAndRecover){
   ASSERT_TRUE(core->deinit());
 }
 TEST(CompactChain,BlockVerifyBudgetTemplateAndAdmissionCooldown){
+  struct CountingCore : Core {
+    using Core::Core;
+    mutable std::atomic<unsigned> workerChecks{0};
+    mutable std::atomic<uint32_t> lastWorkerHeight{0};
+    bool prevalidateBlockProofOfWork(const Block& b, PrevalidatedBlockProof& proof) const override {
+      ++workerChecks;
+      lastWorkerHeight = get_block_height(b);
+      return Core::prevalidateBlockProofOfWork(b, proof);
+    }
+  };
   Logging::ConsoleLogger logger(Logging::ERROR);
   const auto currency=CurrencyBuilder(logger).testnet(true).compactPqActivationHeight(15)
       .compactPqBlockVerifyBudget(1).currency();
   auto path=std::filesystem::temp_directory_path()/(std::string("compact-budget-")+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
   ASSERT_TRUE(std::filesystem::create_directory(path));
   CoreConfig config;config.configFolder=path.string();MinerConfig minerConfig;System::Dispatcher dispatcher;
-  auto core=std::make_unique<Core>(currency,nullptr,logger,dispatcher);ASSERT_TRUE(core->init(config,minerConfig,false));
+  auto core=std::make_unique<CountingCore>(currency,nullptr,logger,dispatcher);ASSERT_TRUE(core->init(config,minerConfig,false));
   test_generator gen(currency);gen.setBlockchain(&core->get_blockchain_storage());AccountBase miner;miner.generate();
   const auto chain=currency.genesisBlockHash();Block genesis;ASSERT_TRUE(core->getBlockByHash(chain,genesis));
   std::vector<size_t> sizes;gen.addBlock(genesis,0,0,sizes,0);
@@ -526,16 +600,28 @@ TEST(CompactChain,BlockVerifyBudgetTemplateAndAdmissionCooldown){
   syncResponse.blocks.push_back({Common::asString(toBinaryArray(syncChild)),{}});
   ++syncResponse.current_blockchain_height;
   CryptoNoteProtocolHandler parallelHandler(currency,dispatcher,*core,nullptr,logger,2);
-  CryptoNoteConnectionContext replayContext{};
-  replayContext.m_state=CryptoNoteConnectionContext::state_synchronizing;
-  replayContext.m_requested_objects.insert(get_block_hash(syncBlock));
-  replayContext.m_requested_objects.insert(get_block_hash(syncChild));
-  replayContext.m_last_response_height=syncResponse.current_blockchain_height-1;
-  handled=false;
-  parallelHandler.handleCommand(true,NOTIFY_RESPONSE_GET_OBJECTS::ID,LevinProtocol::encode(syncResponse),
-      response,replayContext,handled);
-  ASSERT_TRUE(handled);
-  ASSERT_EQ(core->get_tail_id(),get_block_hash(syncChild));
+  for (bool checkpointChild : {false, true}) {
+    if (checkpointChild) {
+      core->get_blockchain_storage().rollbackBlockchainTo(syncHeight - 1);
+      Checkpoints anchors(logger);
+      ASSERT_TRUE(anchors.add_checkpoint(syncHeight + 1, Common::podToHex(get_block_hash(syncChild))));
+      core->set_checkpoints(std::move(anchors));
+    }
+    core->workerChecks = 0;
+    CryptoNoteConnectionContext replayContext{};
+    replayContext.m_state = CryptoNoteConnectionContext::state_synchronizing;
+    replayContext.m_requested_objects.insert(get_block_hash(syncBlock));
+    replayContext.m_requested_objects.insert(get_block_hash(syncChild));
+    replayContext.m_last_response_height = syncResponse.current_blockchain_height - 1;
+    handled = false;
+    parallelHandler.handleCommand(true, NOTIFY_RESPONSE_GET_OBJECTS::ID, LevinProtocol::encode(syncResponse),
+                                  response, replayContext, handled);
+    ASSERT_TRUE(handled);
+    ASSERT_EQ(core->get_tail_id(), get_block_hash(syncChild));
+    EXPECT_EQ(core->workerChecks.load(), checkpointChild ? 1u : 2u);
+    if (checkpointChild) EXPECT_EQ(core->lastWorkerHeight.load(), syncHeight);
+  }
+  core->set_checkpoints(Checkpoints(logger));
   timestamp+=step;
 
   Block liteBlock;
@@ -612,7 +698,26 @@ TEST(CompactChain,CompetingForkRestoresReserveAndHiddenInputs){
   ASSERT_TRUE(admit(*left,deposit));
   // The receiving node first sees this transaction inside the accepted block.
   ASSERT_EQ(right->getPoolTransactionsCount(), 0u);
-  ASSERT_TRUE(mine(*left,currency,gen,miner,timestamp,{deposit}));timestamp+=step;ASSERT_TRUE(mirror(*left,*right));
+  struct PoolReader : ICoreObserver {
+    explicit PoolReader(Core& core) : core(core) {}
+    Core& core;
+    std::future<size_t> count;
+    unsigned updates = 0;
+    void blockchainUpdated() override {
+      if (++updates != 1) return;
+      count = std::async(std::launch::async, [this] { return core.getPoolTransactionsCount(); });
+      // An independent pool reader must be able to finish inside the callback.
+      EXPECT_EQ(count.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    }
+  } observer(*right);
+  ASSERT_TRUE(mine(*left,currency,gen,miner,timestamp,{deposit}));timestamp+=step;
+  ASSERT_TRUE(right->addObserver(&observer));
+  const bool applied = mirror(*left, *right);
+  EXPECT_FALSE(mirror(*left, *right));
+  ASSERT_TRUE(right->removeObserver(&observer));
+  ASSERT_TRUE(applied);
+  ASSERT_EQ(observer.updates, 1u);
+  ASSERT_EQ(observer.count.get(), 0u);
   ASSERT_EQ(reserve(*left),amount-fee);ASSERT_EQ(reserve(*right),amount-fee);
   ASSERT_EQ(right->getPoolTransactionsCount(), 0u);
   const auto forkParent=left->get_tail_id();

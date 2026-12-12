@@ -2195,6 +2195,7 @@ void WalletGreen::initPqConsumer(const CryptoPQ::SeedMaster& seedMaster,
   }
   PqWalletKeys pqKeys = derivePqWalletKeys(seedMaster);
   m_pqConsumer.reset(new WalletLedgerConsumer(pqKeys, syncStart, m_logger.getLogger()));
+  m_pqConsumer->lockLedger()->setMaturityPolicy(m_currency);
 #ifdef DISCRETE_COMPACT_PQ
   m_pqConsumer->lockLedger()->setCompactChainId(m_currency.genesisBlockHash());
 #endif
@@ -2215,6 +2216,7 @@ void WalletGreen::initPqConsumer(const PqTrackingKeys& pqTrackingKeys,
     return;
   }
   m_pqConsumer.reset(new WalletLedgerConsumer(pqTrackingKeys, syncStart, m_logger.getLogger()));
+  m_pqConsumer->lockLedger()->setMaturityPolicy(m_currency);
 #ifdef DISCRETE_COMPACT_PQ
   m_pqConsumer->lockLedger()->setCompactChainId(m_currency.genesisBlockHash());
 #endif

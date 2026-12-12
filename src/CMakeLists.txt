@@ -120,6 +120,7 @@ add_library(CheckpointsDns ${CheckpointsDns})
 # EVP_Digest directly for the file SHA-256, independently of the TLS client.
 target_link_libraries(CheckpointsDns PUBLIC Checkpoints Http ${OPENSSL_LIBRARIES})
 add_library(Transfers ${Transfers})
+target_link_libraries(Transfers Serialization Common)
 add_library(Wallet ${Wallet} ${WalletLegacy})
 add_library(PaymentGate ${PaymentGate})
 add_library(JsonRpcServer ${JsonRpcServer})
@@ -129,7 +130,7 @@ add_library(JsonRpcServer ${JsonRpcServer})
 # CMake repeat both archives on the link line, which GNU ld needs to resolve
 # them (MSVC resolves regardless of order).
 target_link_libraries(Rpc Wallet)
-target_link_libraries(Wallet Rpc)
+target_link_libraries(Wallet Rpc Transfers)
 if(BUILD_COMPACT_PQ)
   target_link_libraries(Wallet CryptoNoteCore)
   target_compile_definitions(Wallet PUBLIC DISCRETE_COMPACT_PQ=1)

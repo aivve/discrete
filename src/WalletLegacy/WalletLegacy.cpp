@@ -531,10 +531,8 @@ void WalletLegacy::initSync() {
     // derivation, defeating runtime seed detachment.
     const PqTrackingKeys tracking = pqTrackingKeys(pqKeys);
     m_pqConsumer.reset(new WalletLedgerConsumer(tracking, syncStart, m_logger.getLogger()));
-    m_blockchainSync.addConsumer(m_pqConsumer.get());
   } else if (m_pqTrackingKeys) {
     m_pqConsumer.reset(new WalletLedgerConsumer(*m_pqTrackingKeys, syncStart, m_logger.getLogger()));
-    m_blockchainSync.addConsumer(m_pqConsumer.get());
   }
 
   // This wallet holds one key pair, so the SingleKeyIndex scheme applies: the
@@ -555,6 +553,8 @@ void WalletLegacy::initSync() {
     m_pqConsumer->lockLedger()->setCompactChainId(m_currency.genesisBlockHash());
 #endif
     m_pqConsumer->lockLedger()->setLegacyTWindowRescan(m_pqLegacyScanWindow);
+    m_pqConsumer->lockLedger()->setMaturityPolicy(m_currency);
+    m_blockchainSync.addConsumer(m_pqConsumer.get());
   }
 
   m_logger(INFO) << "PQ ledger initialized: mode "
