@@ -10,6 +10,7 @@
 #include "Logging/ConsoleLogger.h"
 #include <filesystem>
 #include <chrono>
+#include <future>
 #include <iostream>
 extern "C" {
 #include <oqs/sig_ml_dsa.h>
@@ -73,6 +74,33 @@ TEST(CompactCore,RealWireProofAndContext) {
     ASSERT_FALSE(fromBinaryArray(incomplete,partial))<<size;
   }
   std::cout<<"Core compact full transaction bytes: "<<bytes.size()<<"\n";
+}
+TEST(CompactCore,ConcurrentChecksShareProofWork) {
+  const auto fixture = deposit();
+  const auto check = [&] {
+    CompactPqDelta delta;
+    const auto before = compactPqVerificationWork();
+    const bool accepted = checkCompactPqInputs(fixture.tx, fixture.resolved, chain, 1, delta);
+    return std::make_pair(accepted && delta.publicIn == 100 && delta.fee == 1,
+                          compactPqVerificationWork() - before);
+  };
+  std::promise<void> waiting, start;
+  auto ready = start.get_future();
+  auto worker = std::async(std::launch::async, [&] {
+    waiting.set_value();
+    ready.wait();
+    return check();
+  });
+  waiting.get_future().wait();
+  start.set_value();
+  const auto first = check();
+  const auto second = worker.get();
+  ASSERT_TRUE(first.first);
+  ASSERT_TRUE(second.first);
+  EXPECT_EQ(first.second + second.second, compactPqVerifyWeightOf(fixture.tx));
+  const auto cached = check();
+  EXPECT_TRUE(cached.first);
+  EXPECT_EQ(cached.second, 0u);
 }
 TEST(CompactCore,VerifyWeightFeeFloorAndFailedProofReplay) {
   using namespace parameters;
