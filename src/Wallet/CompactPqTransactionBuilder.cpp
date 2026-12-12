@@ -83,6 +83,10 @@ Transaction buildCompactPqTransaction(const std::vector<CompactPqSpendInput>& in
 }
 bool scanCompactPqOutput(const TransactionPrefix& tx,uint32_t index,const CryptoPQ::KemSecretKey& view,
  const CryptoPQ::DsaPublicKey& spend,const Crypto::Hash& chain,CompactPQ::Opening& opening){
+  return scanCompactPqOutput(tx, index, view, spend, chain, opening, nullptr);
+}
+bool scanCompactPqOutput(const TransactionPrefix& tx,uint32_t index,const CryptoPQ::KemSecretKey& view,
+ const CryptoPQ::DsaPublicKey& spend,const Crypto::Hash& chain,CompactPQ::Opening& opening,CompactPQ::DepositScan* deposits){
   if(tx.version!=TRANSACTION_VERSION_1||tx.txType!=TX_COMPACT_PQ||tx.inputs.empty()||tx.inputs.size()>2||tx.outputs.empty()||tx.outputs.size()>32||index>=tx.outputs.size())return false;
   const auto& out=tx.outputs[index];if(out.amount||out.target.type()!=typeid(PqCompactOutput))return false;
   const auto& p=boost::get<PqCompactOutput>(out.target);
@@ -90,7 +94,7 @@ bool scanCompactPqOutput(const TransactionPrefix& tx,uint32_t index,const Crypto
   for(const auto& i:tx.inputs)if(i.type()!=typeid(PqInput))return false;
   CompactPQ::Output native;native.kind=CompactPQ::AmountKind::Hidden;native.unlockHeight=out.unlockHeight;native.commitment=p.amountCommitment;
   std::copy(p.kemCt.begin(),p.kemCt.end(),native.kemCt.begin());std::copy(p.spendCommit.data,p.spendCommit.data+32,native.spendCommit.begin());native.payload=p.encPayload;
-  return CompactPQ::scanHiddenOutput(native,view,spend,network(chain),references(tx),index,opening);
+  return CompactPQ::scanHiddenOutput(native,view,spend,network(chain),references(tx),index,opening,deposits);
 }
 }
 #endif

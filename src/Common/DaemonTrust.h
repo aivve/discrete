@@ -35,7 +35,7 @@ namespace Common {
 // TLS says nothing here: a correctly configured hostile endpoint presents a
 // perfectly valid certificate.
 
-// A daemon on this machine. Its operator is the wallet's operator.
+// A literal loopback endpoint. The address alone does not authenticate its process.
 //
 // Recognises "localhost", the IPv6 loopback in either form, and any complete
 // numeric address in 127.0.0.0/8. A name is never resolved to decide this: the
@@ -53,8 +53,8 @@ bool isOfficialRemoteHost(const std::string& host);
 // `authenticatedTransport` means TLS with certificate verification enabled. A
 // project-operated endpoint is trusted for being that endpoint, so the
 // connection has to establish that much; over plain HTTP, or with verification
-// disabled, the name on its own says nothing about who answers. Loopback needs
-// no transport evidence. Everything else requires both an authenticated
+// disabled, the name on its own says nothing about who answers. Loopback also
+// requires verified TLS. Other endpoints require both an authenticated
 // transport and explicit user authorization — an authenticated transport is
 // not by itself a reason to trust an arbitrary host, since any host can present
 // a valid certificate for its own name.

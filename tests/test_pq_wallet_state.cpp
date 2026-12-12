@@ -495,14 +495,13 @@ TEST(WalletLedgerConsumer, BalanceSeparatesPendingFromConfirmedLocks) {
     const auto sender = derivePqWalletKeys(spendSecret(7, 3));
     Logging::LoggerGroup logger;
     WalletLedgerConsumer consumer(owner, SynchronizationStart{0, 0}, logger);
-    auto& ledger = consumer.state();
     const auto available = payTo(sender, owner, 1000000, 100000, 0x31);
     const auto locked = payTo(sender, owner, 1000000, 200000, 0x32, 1000);
     const auto pending = payTo(sender, owner, 1000000, 300000, 0x33, 1001);
-    ASSERT_TRUE(ledger.processTransaction(available.tx, available.txid, 997));
-    ASSERT_TRUE(ledger.processTransaction(locked.tx, locked.txid, 998));
-    ASSERT_TRUE(ledger.processTransaction(pending.tx, pending.txid, WalletLedger::UNCONFIRMED_HEIGHT));
-    ledger.setLastScannedHeight(999);
+    ASSERT_TRUE(consumer.lockLedger()->processTransaction(available.tx, available.txid, 997));
+    ASSERT_TRUE(consumer.lockLedger()->processTransaction(locked.tx, locked.txid, 998));
+    ASSERT_TRUE(consumer.lockLedger()->processTransaction(pending.tx, pending.txid, WalletLedger::UNCONFIRMED_HEIGHT));
+    consumer.lockLedger()->setLastScannedHeight(999);
 
     auto balance = consumer.balanceSnapshot();
     EXPECT_EQ(balance.available, 100000u);
@@ -510,15 +509,15 @@ TEST(WalletLedgerConsumer, BalanceSeparatesPendingFromConfirmedLocks) {
     EXPECT_EQ(balance.confirmedLocked, 200000u);
     EXPECT_EQ(balance.height, 999u);
 
-    ASSERT_TRUE(ledger.processTransaction(pending.tx, pending.txid, 1000));
-    ledger.setLastScannedHeight(1000);
+    ASSERT_TRUE(consumer.lockLedger()->processTransaction(pending.tx, pending.txid, 1000));
+    consumer.lockLedger()->setLastScannedHeight(1000);
     balance = consumer.balanceSnapshot();
     EXPECT_EQ(balance.available, 300000u);
     EXPECT_EQ(balance.pending, 0u);
     EXPECT_EQ(balance.confirmedLocked, 300000u);
     EXPECT_EQ(balance.height, 1000u);
 
-    ledger.setLastScannedHeight(1001);
+    consumer.lockLedger()->setLastScannedHeight(1001);
     balance = consumer.balanceSnapshot();
     EXPECT_EQ(balance.available, 600000u);
     EXPECT_EQ(balance.pending, 0u);

@@ -252,17 +252,25 @@ namespace CryptoNote
   {
     return !m_stop;
   }
+  bool miner::validThreadCount(uint64_t count) {
+    const auto limit = (std::max)(2u, std::thread::hardware_concurrency());
+    return count > 0 && count <= limit;
+  }
   //-----------------------------------------------------------------------------------------------------
   bool miner::startPq(const CryptoPQ::KemPublicKey& viewPub,
                       const CryptoPQ::DsaPublicKey& spendPub,
                       const CryptoPQ::DsaSecretKey& spendSk,
                       size_t threads_count) {
+    std::lock_guard<std::mutex> lock(m_threads_lock);
+    if (!validThreadCount(threads_count) || !m_threads.empty()) {
+      return false;
+    }
     m_pq_view_pub   = viewPub;
     m_pq_spend_pub  = spendPub;
     m_pq_spend_sk   = spendSk;
     m_pq_keys_set   = true;
     // Delegate to the common threading setup (with a dummy ECC account).
-    if (!start(AccountKeys{}, threads_count)) {
+    if (!startLocked(AccountKeys{}, threads_count)) {
       // Nothing is mining, so nothing needs the secret. Do not leave it behind.
       clearPqKeys();
       return false;
@@ -274,8 +282,8 @@ namespace CryptoNote
                                       const CryptoPQ::DsaPublicKey& spendPub,
                                       const CryptoPQ::DsaSecretKey& spendSk,
                                       size_t threads_count) {
-    if (is_mining()) {
-      logger(ERROR) << "Starting miner but it's already started";
+    std::lock_guard<std::mutex> lock(m_threads_lock);
+    if (!validThreadCount(threads_count) || !m_threads.empty()) {
       return false;
     }
     // Arming keeps the secret resident until on_synchronized() starts the
@@ -297,15 +305,12 @@ namespace CryptoNote
 
   bool miner::start(const AccountKeys& acc, size_t threads_count)
   {
-    if (is_mining()) {
-      logger(ERROR) << "Starting miner but it's already started";
-      return false;
-    }
-
     std::lock_guard<std::mutex> lk(m_threads_lock);
+    return startLocked(acc, threads_count);
+  }
 
-    if(!m_threads.empty()) {
-      logger(ERROR) << "Unable to start miner because there are active mining threads";
+  bool miner::startLocked(const AccountKeys& acc, size_t threads_count) {
+    if (!validThreadCount(threads_count) || !m_threads.empty()) {
       return false;
     }
 
@@ -324,8 +329,20 @@ namespace CryptoNote
     m_stop = false;
     m_pausers_count = 0; // in case mining wasn't resumed after pause
 
-    for (uint32_t i = 0; i != threads_count; i++) {
-      m_threads.push_back(std::thread(std::bind(&miner::worker_thread, this, i)));
+    try {
+      for (uint32_t i = 0; i < threads_count; ++i) {
+        m_threads.emplace_back(&miner::worker_thread, this, i);
+      }
+    } catch (const std::exception& e) {
+      m_stop = true;
+      m_do_mining = false;
+      for (auto& worker : m_threads) {
+        worker.join();
+      }
+      m_threads.clear();
+      clearPqKeys();
+      logger(ERROR) << "Unable to start mining workers: " << e.what();
+      return false;
     }
 
     logger(INFO) << "Mining has started with " << threads_count << " threads, good luck!";
@@ -350,11 +367,10 @@ namespace CryptoNote
   //-----------------------------------------------------------------------------------------------------
   bool miner::stop(bool keepMiningRequested)
   {
+    std::lock_guard<std::mutex> lk(m_threads_lock);
     if (!keepMiningRequested) {
       m_do_mining = false;
     }
-
-    std::lock_guard<std::mutex> lk(m_threads_lock);
 
     bool mining = !m_threads.empty();
     if (!mining)
@@ -386,8 +402,9 @@ namespace CryptoNote
   //-----------------------------------------------------------------------------------------------------
   void miner::on_synchronized()
   {
+    std::lock_guard<std::mutex> lk(m_threads_lock);
     if(m_do_mining && !is_mining()) {
-      start(m_mine_account, m_threads_total);
+      startLocked(m_mine_account, m_threads_total);
     }
   }
   //-----------------------------------------------------------------------------------------------------

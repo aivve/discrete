@@ -207,6 +207,7 @@ public:
   // stored (they are re-supplied at construction from the wallet seed).
   void save(std::ostream& os) const;
   void load(std::istream& is);
+  void clearScanCache();
 
   static constexpr uint32_t UNCONFIRMED_HEIGHT = 0xFFFFFFFFu;
 

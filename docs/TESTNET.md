@@ -66,9 +66,12 @@ when you give `--rpc-bind-port`, so it has no default port on either network.
 discreted --testnet
 simplewallet --testnet --generate-new-wallet alice.wallet
 simplewallet --testnet --wallet-file alice.wallet
-walletd --testnet --container-file pay.wallet --container-password <pw> --generate-container
-walletd --testnet --container-file pay.wallet --container-password <pw>
+walletd --testnet --config wallet.conf --container-file pay.wallet --generate-container
+walletd --testnet --config wallet.conf --container-file pay.wallet
 ```
+
+Create `wallet.conf` with access restricted to your user. Set `container-password`
+for the wallet and separate `rpc-user` and `rpc-password` values for its RPC clients.
 
 Mine to a wallet. Use a copy of the wallet file, because a wallet that is
 open in walletd can't also be the mining wallet:

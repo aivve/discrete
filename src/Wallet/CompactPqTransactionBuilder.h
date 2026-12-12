@@ -26,5 +26,8 @@ Transaction buildCompactPqTransaction(const std::vector<CompactPqSpendInput>&,
 bool scanCompactPqOutput(const TransactionPrefix&,uint32_t outputIndex,
     const CryptoPQ::KemSecretKey&,const CryptoPQ::DsaPublicKey&,
     const Crypto::Hash& chainId,CompactPQ::Opening&);
+bool scanCompactPqOutput(const TransactionPrefix&,uint32_t outputIndex,
+    const CryptoPQ::KemSecretKey&,const CryptoPQ::DsaPublicKey&,
+    const Crypto::Hash& chainId,CompactPQ::Opening&,CompactPQ::DepositScan* deposits);
 }
 #endif

@@ -18,6 +18,8 @@
 #include "WalletLedgerConsumer.h"
 
 #include <algorithm>
+#include <sstream>
+#include "Transfers/SynchronizationState.h"
 
 #include "CryptoNote.h"
 #include "CryptoNoteConfig.h"
@@ -102,6 +104,29 @@ WalletLedgerConsumer::WalletLedgerConsumer(const PqTrackingKeys& keys, const Syn
                        Logging::ILogger& logger)
     : m_state(keys), m_syncStart(syncStart), m_logger(logger, "WalletLedgerConsumer") {}
 
+std::optional<PqWalletTransaction> WalletLedgerConsumer::historyEntry(size_t index) const {
+  std::lock_guard<std::mutex> lock(m_mutex);
+  if (index >= m_state.historyCount()) return std::nullopt;
+  return m_state.history()[index];
+}
+
+std::optional<PqWalletTransaction> WalletLedgerConsumer::historyEntry(const Crypto::Hash& id) const {
+  std::lock_guard<std::mutex> lock(m_mutex);
+  if (const auto* row = m_state.historyByTxid(id)) return *row;
+  return std::nullopt;
+}
+
+std::optional<size_t> WalletLedgerConsumer::historyIndex(const Crypto::Hash& id) const {
+  std::lock_guard<std::mutex> lock(m_mutex);
+  if (const auto* row = m_state.historyByTxid(id)) return static_cast<size_t>(row - m_state.history().data());
+  return std::nullopt;
+}
+
+std::vector<PqWalletTransaction> WalletLedgerConsumer::historySnapshot() const {
+  std::lock_guard<std::mutex> lock(m_mutex);
+  return m_state.history();
+}
+
 SynchronizationStart WalletLedgerConsumer::getSyncStart() {
   return m_syncStart;
 }
@@ -115,6 +140,33 @@ PqBalanceSnapshot WalletLedgerConsumer::balanceSnapshot() const {
 
 void WalletLedgerConsumer::restoreKnownPoolTxIdsFromState() {
   std::lock_guard<std::mutex> lock(m_mutex);
+  rebuildKnownPoolTxIds();
+}
+
+bool WalletLedgerConsumer::restoreScanCache(SynchronizationState& cursor, const std::string& cursorBlob,
+                                           const std::string& ledgerBlob) {
+  std::lock_guard<std::mutex> lock(m_mutex);
+  try {
+    if (!cursorBlob.empty() && !ledgerBlob.empty()) {
+      std::istringstream cursorStream(cursorBlob), ledgerStream(ledgerBlob);
+      cursor.load(cursorStream);
+      m_state.load(ledgerStream);
+      const auto count = cursor.getHeight();
+      if (cursorStream && ledgerStream && m_state.lastScannedHeight() == (count ? count - 1 : 0)) {
+        rebuildKnownPoolTxIds();
+        return true;
+      }
+    }
+  } catch (const std::exception& e) {
+    m_logger(Logging::WARNING) << "Cannot restore wallet scan checkpoint: " << e.what();
+  }
+  if (cursor.getHeight() != 0) cursor.detach(0);
+  m_state.clearScanCache();
+  rebuildKnownPoolTxIds();
+  return cursorBlob.empty() && ledgerBlob.empty();
+}
+
+void WalletLedgerConsumer::rebuildKnownPoolTxIds() {
   m_poolTxs.clear();
 #ifdef DISCRETE_COMPACT_PQ
   m_compactReservations.clear();

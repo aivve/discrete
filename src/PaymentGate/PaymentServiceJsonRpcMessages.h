@@ -484,7 +484,7 @@ struct TransactionRpcInfo {
   uint8_t state;
   std::string transactionHash;
   uint32_t blockIndex;
-  uint32_t confirmations;
+  uint32_t confirmations = 0;
   uint64_t timestamp;
   bool isBase;
   uint64_t unlockHeight;

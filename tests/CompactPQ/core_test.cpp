@@ -1,3 +1,4 @@
+#include "Rpc/CompactPqWorkBudget.h"
 #include <gtest/gtest.h>
 #include "CryptoNoteCore/CompactPqValidation.h"
 #include "CryptoNoteCore/CryptoNoteTools.h"
@@ -164,4 +165,26 @@ int main(int argc,char** argv){
     catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 70;}
   }
   testing::InitGoogleTest(&argc,argv);return RUN_ALL_TESTS();
+}
+
+TEST(CompactRpcWorkBudget, ReservationsRefundsAndRecovery) {
+  using namespace std::chrono;
+  CryptoNote::CompactPqWorkBudget budget;
+  const auto now = CryptoNote::CompactPqWorkBudget::Clock::now();
+  constexpr uint64_t largest = CryptoNote::parameters::compactPqVerifyWeight(2, 32);
+  constexpr uint64_t capacity = CryptoNote::parameters::COMPACT_PQ_PEER_WORK_BUDGET;
+  ASSERT_TRUE(budget.reserve(largest, now));
+  ASSERT_TRUE(budget.reserve(capacity - largest, now));
+  EXPECT_FALSE(budget.reserve(1, now));
+  budget.finish(largest, 0, now);
+  EXPECT_TRUE(budget.reserve(largest, now));
+  budget.finish(largest, largest, now);
+  budget.finish(capacity - largest, capacity - largest, now);
+  EXPECT_FALSE(budget.reserve(1, now));
+  const auto refill = milliseconds(CryptoNote::parameters::DIFFICULTY_TARGET * 1000 /
+      CryptoNote::parameters::PQ_COMPACT_BLOCK_VERIFY_BUDGET);
+  EXPECT_FALSE(budget.reserve(1, now + refill - milliseconds(1)));
+  EXPECT_TRUE(budget.reserve(1, now + refill));
+  budget.finish(1, 0, now + refill);
+  EXPECT_TRUE(budget.reserve(capacity, now + refill * capacity));
 }

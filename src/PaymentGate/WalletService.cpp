@@ -22,7 +22,9 @@
 #include "WalletService.h"
 
 
+#include <algorithm>
 #include <exception>
+#include <filesystem>
 #include <future>
 #include <assert.h>
 #include <sstream>
@@ -33,6 +35,7 @@
 #include <System/Timer.h>
 #include <System/InterruptedException.h>
 #include "Common/Util.h"
+#include "Common/PrivateFile.h"
 
 #include "crypto/crypto.h"
 #include "CryptoNote.h"
@@ -757,11 +760,15 @@ std::error_code WalletService::exportWallet(const std::string& fileName) {
       return make_error_code(CryptoNote::error::NOT_INITIALIZED);
     }
 
-    boost::filesystem::path walletPath(config.walletFile);
-    boost::filesystem::path exportPath = walletPath.parent_path() / fileName;
-
-    logger(Logging::INFO, Logging::BRIGHT_WHITE) << "Exporting wallet to " << exportPath.string();
-    wallet.exportWallet(exportPath.string());
+    if (!Common::isWalletExportName(fileName)) {
+      return make_error_code(CryptoNote::error::WRONG_PARAMETERS);
+    }
+    const auto directory = std::filesystem::path(config.walletFile).parent_path();
+    const auto exportPath = (directory / std::filesystem::u8path(fileName)).u8string();
+    logger(Logging::INFO, Logging::BRIGHT_WHITE) << "Exporting wallet to " << exportPath;
+    Common::exportNewWalletFile(exportPath, [&](const std::string& stagingPath) {
+      wallet.exportWallet(stagingPath);
+    });
   } catch (std::system_error& x) {
     logger(Logging::WARNING, Logging::BRIGHT_YELLOW) << "Error while exporting wallet: " << x.what();
     return x.code();

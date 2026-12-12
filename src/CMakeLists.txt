@@ -56,6 +56,9 @@ add_library(CryptoNoteProtocol ${CryptoNoteProtocol})
 # "Common" and "common" as the same item). Aliases don't generate a .vcxproj.
 add_library(CryptoNoteCommon ${Common})
 add_library(Common ALIAS CryptoNoteCommon)
+if(WIN32)
+  target_link_libraries(CryptoNoteCommon advapi32)
+endif()
 add_library(Crypto ${Crypto})
 add_library(CryptoPq ${CryptoPq})
 # Crypto::cn_fast_hash (the chain hash) is SHA3-256 from liboqs, so Crypto links

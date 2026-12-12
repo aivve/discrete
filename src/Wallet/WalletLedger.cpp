@@ -295,21 +295,20 @@ bool WalletLedger::processTransaction(const TransactionPrefix& tx, const Crypto:
   // 2b. CoinbaseOutput recognition: no KEM, no decapsulation. For each output at
 #ifdef DISCRETE_COMPACT_PQ
   if(m_compactConfigured && tx.txType==TX_COMPACT_PQ){
+    const bool aggregated = m_depositScheme == PqDepositScheme::AggregatedMultikey;
+    if (aggregated) ensureDepositKeys(m_depositCount);
     for(uint32_t index=0;index<tx.outputs.size();index++){
       const auto& output=tx.outputs[index];if(output.target.type()!=typeid(PqCompactOutput))continue;
       CompactPQ::Opening opening;auto owner=m_spendPub;uint32_t bucket=PQ_PRIMARY_DEPOSIT;
-      bool owned=scanCompactPqOutput(tx,index,m_scanKeys.viewSk,owner,m_compactChainId,opening);
-      if(m_depositScheme==PqDepositScheme::SingleKeyIndex){
-        if(owned)bucket=pqDepositIndexForRoute(opening.subaddress);
-      }else if(!owned){
-        ensureDepositKeys(m_depositCount);
-        for(size_t j=0;j<m_depositSpendPubs.size();j++){
-          if(scanCompactPqOutput(tx,index,m_scanKeys.viewSk,m_depositSpendPubs[j],m_compactChainId,opening)){
-            owned=true;owner=m_depositSpendPubs[j];bucket=static_cast<uint32_t>(j);break;
-          }
-        }
+      CompactPQ::DepositScan deposits{m_depositSpendPubs, std::nullopt};
+      if (!scanCompactPqOutput(tx, index, m_scanKeys.viewSk, owner, m_compactChainId, opening,
+                               aggregated ? &deposits : nullptr)) continue;
+      if (deposits.matchedIndex) {
+        bucket = static_cast<uint32_t>(*deposits.matchedIndex);
+        owner = m_depositSpendPubs[bucket];
+      } else if (m_depositScheme == PqDepositScheme::SingleKeyIndex) {
+        bucket = pqDepositIndexForRoute(opening.subaddress);
       }
-      if(!owned)continue;
       CryptoPQ::Hash256 hash;std::copy(txid.data,txid.data+32,hash.begin());
       const auto nf=toHash(CryptoPQ::nullifier(owner,opening.rho,hash,index));
       auto existing=m_byNullifier.find(nf);
@@ -320,7 +319,8 @@ bool WalletLedger::processTransaction(const TransactionPrefix& tx, const Crypto:
       }
       PqWalletOutput record;record.txid=txid;record.outputIndex=index;record.amount=opening.amount;record.rho=opening.rho;
       record.nullifier=nf;record.height=height;record.unlockHeight=output.unlockHeight;record.depositIndex=bucket;
-      record.confidential.emplace();record.confidential->commitment=boost::get<PqCompactOutput>(output.target).amountCommitment;record.confidential->opening=opening;
+      record.confidential.emplace(PqWalletOutput::Confidential{});
+      record.confidential->commitment=boost::get<PqCompactOutput>(output.target).amountCommitment;record.confidential->opening=opening;
       m_byNullifier.emplace(nf,m_outputs.size());m_outputs.push_back(std::move(record));credited+=opening.amount;affected=true;
     }
   }
@@ -755,14 +755,17 @@ void WalletLedger::save(std::ostream& os) const {
   }
 }
 
-void WalletLedger::load(std::istream& is) {
+void WalletLedger::clearScanCache() {
   m_outputs.clear();
   m_byNullifier.clear();
   m_history.clear();
   m_historyByTxid.clear();
   m_lastScannedHeight = 0;
   m_needsPrimaryBucketMigration = false;
+}
 
+void WalletLedger::load(std::istream& is) {
+  clearScanCache();
   uint8_t version = 0;
   readPod(is, version);
   // Accept v2 (no depositIndex), v3 (no history), v4 (no spentTxid), v5 (no history
@@ -772,11 +775,7 @@ void WalletLedger::load(std::istream& is) {
   // rescan. Anything older/unknown -> start empty.
   if (!is || (version != 2 && version != 3 && version != 4 && version != 5 &&
               version != 6 && version != 7 && version != 8 && version != 9)) {
-    m_outputs.clear();
-    m_byNullifier.clear();
-    m_history.clear();
-    m_historyByTxid.clear();
-    m_lastScannedHeight = 0;
+    is.setstate(std::ios::failbit);
     return;
   }
   // v<=7 blobs put SingleKeyIndex T=0 receipts in bucket 0; setDepositConfig()
@@ -813,7 +812,8 @@ void WalletLedger::load(std::istream& is) {
     if(version>=9){
       uint8_t hidden=0;readPod(is,hidden);if(hidden>1){is.setstate(std::ios::failbit);break;}
       if(hidden){
-        o.confidential.emplace();auto& c=*o.confidential;c.opening.amount=o.amount;c.opening.rho=o.rho;
+        o.confidential.emplace(PqWalletOutput::Confidential{});
+        auto& c=*o.confidential;c.opening.amount=o.amount;c.opening.rho=o.rho;
         is.read(reinterpret_cast<char*>(c.commitment.data()),c.commitment.size());readPod(is,c.opening.subaddress);
         for(auto& value:c.opening.mask){uint8_t encoded=255;readPod(is,encoded);if(encoded>4)is.setstate(std::ios::failbit);value=static_cast<int16_t>(encoded)-2;}
         std::array<uint8_t,PQ_COMPACT_COMMITMENT_SIZE> computed{};
@@ -855,9 +855,11 @@ void WalletLedger::load(std::istream& is) {
       m_history.push_back(t);
     }
   }
-  if(version>=9&&!is){
-    m_outputs.clear();m_byNullifier.clear();m_history.clear();m_historyByTxid.clear();m_lastScannedHeight=0;
-    throw std::runtime_error("incomplete or invalid compact wallet cache; rescan required");
+  if (!is) {
+    clearScanCache();
+    if (version >= 9) {
+      throw std::runtime_error("incomplete or invalid compact wallet cache; rescan required");
+    }
   }
 }
 

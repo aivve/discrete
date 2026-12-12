@@ -936,10 +936,11 @@ CompactBlockPowStatus Blockchain::checkCompactBlockPow(const Block& block,
       parentHeight = parent->second.height;
     }
     const uint32_t height = parentHeight + 1;
-    if (!m_checkpoints.check_block(height, id)) {
+    bool isCheckpoint = false;
+    if (!m_checkpoints.check_block(height, id, isCheckpoint)) {
       return CompactBlockPowStatus::Invalid;
     }
-    if (block.previousBlockHash == getTailId() && m_checkpoints.is_in_checkpoint_zone(height)) {
+    if (block.previousBlockHash == getTailId() && isCheckpoint) {
       return CompactBlockPowStatus::Valid;
     }
     difficulty = getDifficultyForNextBlock(block.previousBlockHash);
@@ -1163,11 +1164,16 @@ bool Blockchain::prevalidate_miner_transaction(const Block& b, uint32_t height) 
   }
   // Genesis (height 0) uses per-output unlockHeights for the Treasury Reserve
   // batches, so the per-tx unlockHeight equality does not apply there.
-  if (height != 0 &&
-      !(b.baseTransaction.unlockHeight == height + m_currency.minedMoneyUnlockWindow())) {
+  const uint64_t maturity = static_cast<uint64_t>(height) + m_currency.minedMoneyUnlockWindow();
+  if (height != 0 && b.baseTransaction.unlockHeight != maturity) {
     logger(ERROR, BRIGHT_RED) << "Coinbase transaction has wrong unlock time="
       << b.baseTransaction.unlockHeight
-      << ", expected " << (height + m_currency.minedMoneyUnlockWindow());
+      << ", expected " << maturity;
+    return false;
+  }
+  if (height != 0 && m_currency.compactPqActive(height) &&
+      b.baseTransaction.outputs.front().unlockHeight < b.baseTransaction.unlockHeight) {
+    logger(ERROR) << "Miner output unlocks before coinbase maturity";
     return false;
   }
   if (!check_outs_overflow(b.baseTransaction)) {
@@ -1978,7 +1984,7 @@ bool Blockchain::checkTransactionInputs(const Transaction& tx, const Crypto::Has
             << m_currency.pqDeliveryV2Height() << ")";
         return false;
       }
-      return checkPqInputs(tx, pmax_used_block_height);
+      return checkPqInputs(tx, pmax_used_block_height, height);
     } else if (tx.txType == TX_COMPACT_PQ) {
       return checkCompactPqInputs(tx,pmax_used_block_height,nullptr,validationHeight);
     } else if (tx.txType == TX_FREE_REG) {
@@ -2021,7 +2027,7 @@ const Blockchain::PqReferencedTx& Blockchain::pqReferencedTx(const Crypto::Hash&
   return cache.emplace(txid, std::move(entry)).first->second;
 }
 
-bool Blockchain::checkPqInputs(const Transaction& tx, uint32_t* pmax_used_block_height) {
+bool Blockchain::checkPqInputs(const Transaction& tx, uint32_t* pmax_used_block_height, uint32_t height) {
   std::lock_guard<decltype(m_blockchain_lock)> lk(m_blockchain_lock);
   if (pmax_used_block_height) *pmax_used_block_height = 0;
   // Discrete: PQ is active from genesis — no height gate needed.
@@ -2030,7 +2036,7 @@ bool Blockchain::checkPqInputs(const Transaction& tx, uint32_t* pmax_used_block_
   // transaction is being judged at, so a reorg across the activation boundary
   // re-evaluates against the rules of the height the block actually lands on.
   const PqSigningContext signing =
-      pqSigningContextForHeight(getCurrentBlockchainHeight(), m_currency.pqUpgradeHeights(),
+      pqSigningContextForHeight(height, m_currency.pqUpgradeHeights(),
                                 m_currency.genesisBlockHash());
 
   // Everything below reads the database once per input, so first refuse what
@@ -2086,7 +2092,7 @@ bool Blockchain::checkPqInputs(const Transaction& tx, uint32_t* pmax_used_block_
         // genesis Treasury Reserve batch, or any timelock) can only be spent
         // once their PER-OUTPUT lock has elapsed. Unmatured → treat as
         // unresolved so checkPqTransactionInputs rejects.
-        if (is_tx_spendheight_unlocked(o.unlockHeight)) {
+        if (isOutputUnlocked(o.unlockHeight, ref.block, ref.slot, height)) {
           r.exists = true;
           r.isPqOutput = true;  // "spendable by a PQ input" — true for both types
           r.isCoinbase = (ref.slot == 0);  // coinbase is always tx slot 0
@@ -2161,7 +2167,7 @@ void Blockchain::resolveCompactPqInputs(const Transaction& tx,uint32_t at,
         const auto parent=transactionByIndex(TransactionIndex{height,slot});
         if(i.prevOutIndex<parent.tx.outputs.size()){
           r.output=parent.tx.outputs[i.prevOutIndex];r.exists=true;
-          r.spendable=is_tx_spendheight_unlocked(r.output.unlockHeight,at) && !m_db.hasSpentKey(pqInputNullifierAsKeyImage(i));
+          r.spendable=isOutputUnlocked(r.output.unlockHeight, height, slot, at) && !m_db.hasSpentKey(pqInputNullifierAsKeyImage(i));
           highest=std::max(highest,height);
         }
       }catch(const std::exception&){r.exists=false;r.spendable=false;}
@@ -2448,17 +2454,25 @@ bool Blockchain::isPqAccountAlreadyRegistered(const Transaction& tx) {
   return m_db.hasPqAcctReg(getPqAccountIdentityHash(reg));
 }
 
-bool Blockchain::is_tx_spendheight_unlocked(uint64_t unlock_height) {
-  if (unlock_height == 0) return true;
-  if (unlock_height > m_currency.maxBlockHeight()) return false;
-  const uint32_t currentHeight = getCurrentBlockchainHeight();
-  return currentHeight - 1 + m_currency.lockedTxAllowedDeltaBlocks() >= unlock_height;
+bool Blockchain::is_tx_spendheight_unlocked(uint64_t unlockHeight) {
+  return is_tx_spendheight_unlocked(unlockHeight, getCurrentBlockchainHeight());
+}
+
+bool Blockchain::isOutputUnlocked(uint64_t unlockHeight, uint32_t originHeight,
+                                  uint16_t originSlot, uint32_t spendHeight) {
+  // Old outputs can predate enforcement at creation. Genesis uses its own
+  // treasury schedule. For ordinary rewards enforce the later of both locks.
+  if (originSlot == 0 && originHeight != 0 && m_currency.compactPqActive(spendHeight)) {
+    const uint64_t maturity = static_cast<uint64_t>(originHeight) + m_currency.minedMoneyUnlockWindow();
+    unlockHeight = std::max(unlockHeight, maturity);
+  }
+  return is_tx_spendheight_unlocked(unlockHeight, spendHeight);
 }
 
 bool Blockchain::is_tx_spendheight_unlocked(uint64_t unlock_height, uint32_t height) {
   if (unlock_height == 0) return true;
   if (unlock_height > m_currency.maxBlockHeight()) return false;
-  return height - 1 + m_currency.lockedTxAllowedDeltaBlocks() >= unlock_height;
+  return height != 0 && static_cast<uint64_t>(height) - 1 + m_currency.lockedTxAllowedDeltaBlocks() >= unlock_height;
 }
 
 // ─── addNewBlock / pushBlock / popBlock ──────────────────────────────────────
@@ -2557,9 +2571,9 @@ bool Blockchain::pushBlock(const Block& blockData, const Crypto::Hash& id,
     return false;
   }
   if (!pushBlock(blockData, transactions, id, bvc, prevalidatedProof)) {
-    saveTransactions(transactions);
     return false;
   }
+  for (const auto& txid : blockData.transactionHashes) m_tx_pool.eraseTransaction(txid);
   return true;
 }
 
@@ -2624,7 +2638,11 @@ bool Blockchain::pushBlock(const Block& blockData, const std::vector<Transaction
   auto longhashTimeStart = std::chrono::steady_clock::now();
   Crypto::Hash proof_of_work = NULL_HASH;
   
-  const bool inCheckpoint = m_checkpoints.is_in_checkpoint_zone(newHeight);
+  bool isCheckpoint = false;
+  if (!m_checkpoints.check_block(newHeight, blockHash, isCheckpoint)) {
+    bvc.m_verification_failed = true;
+    return false;
+  }
   if (newHeight == 0) {
     // Genesis is trusted by definition — its signature is an all-zero
     // placeholder that no key signs. Skip PoW/signature here exactly as
@@ -2632,14 +2650,7 @@ bool Blockchain::pushBlock(const Block& blockData, const std::vector<Transaction
     // verifies the ML-DSA signature inside checkProofOfWork, so genesis must be
     // exempted here rather than relying on a trivial difficulty pass.)
   }
-  else if (inCheckpoint) {
-    if (!m_checkpoints.check_block(newHeight, blockHash)) {
-      logger(ERROR, BRIGHT_RED) << "CHECKPOINT VALIDATION FAILED";
-      bvc.m_verification_failed = true;
-      return false;
-    }
-  }
-  else {
+  else if (!isCheckpoint) {
     const bool powValid = prevalidatedProof != nullptr
       ? (proof_of_work = prevalidatedProof->proofOfWork, check_hash(proof_of_work, currentDifficulty))
       : checkProofOfWork(m_cn_context, blockData, currentDifficulty, proof_of_work);
@@ -2805,10 +2816,9 @@ bool Blockchain::pushBlock(const Block& blockData, const std::vector<Transaction
         fee = inAmount - outAmount;
       }
 
-      // Under a confirmed checkpoint the block hash has already been verified by
-      // the network. Skip the expensive per-input validation (key-image domain
-      // check, output-key LMDB scans) - pushTransaction still records everything.
-      if ((!inCheckpoint || curTx.txType == TX_COMPACT_PQ) &&
+      // Only this exact, locally trusted block hash authenticates the body.
+      // A future checkpoint does not authenticate an intermediate tip.
+      if ((!isCheckpoint || curTx.txType == TX_COMPACT_PQ) &&
           !checkTransactionInputs(block.transactions.back().tx, nullptr, block.height)) {
         logger(INFO, BRIGHT_WHITE) << "Block " << blockHash
           << " has at least one transaction with wrong inputs: " << tx_id;
@@ -3725,18 +3735,8 @@ bool Blockchain::getBlockStats(const std::vector<uint32_t>& heights, std::vector
 
 bool Blockchain::loadTransactions(const Block& block, std::vector<Transaction>& transactions) {
   transactions.resize(block.transactionHashes.size());
-  size_t transactionSize;
-  uint64_t fee;
   for (size_t i = 0; i < block.transactionHashes.size(); ++i) {
-    if (!m_tx_pool.take_tx(block.transactionHashes[i], transactions[i], transactionSize, fee)) {
-      tx_verification_context context;
-      for (size_t j = 0; j < i; ++j) {
-        if (!m_tx_pool.add_tx(transactions[i - 1 - j], context, true)) {
-          throw std::runtime_error("Blockchain::loadTransactions, failed to add transaction to pool");
-        }
-      }
-      return false;
-    }
+    if (!m_tx_pool.getTransaction(block.transactionHashes[i], transactions[i])) return false;
   }
   return true;
 }

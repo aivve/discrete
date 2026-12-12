@@ -96,6 +96,21 @@ TEST_F(MinerKeyTest, ArmingLoadsCredentials) {
   m.stop();
 }
 
+TEST_F(MinerKeyTest, ThreadLimitsApplyBeforeReplacingCredentials) {
+  const uint64_t limit = std::max(2u, std::thread::hardware_concurrency());
+  EXPECT_TRUE(miner::validThreadCount(limit));
+  EXPECT_FALSE(miner::validThreadCount(limit + 1));
+  StubHandler handler(true);
+  miner m(currency, handler, logger);
+  EXPECT_FALSE(m.startPqWhenSynchronized({}, miningPublic(), miningSecret(), 0));
+  EXPECT_FALSE(m.pqKeysLoaded());
+  ASSERT_TRUE(m.startPq({}, miningPublic(), miningSecret(), 1));
+  EXPECT_FALSE(m.startPq({}, {}, {}, 1));
+  EXPECT_TRUE(m.pqKeysLoaded());
+  EXPECT_TRUE(m.stop());
+  EXPECT_TRUE(m.pqSpendSecretCleared());
+}
+
 TEST_F(MinerKeyTest, StopWipesTheSpendSecret) {
   StubHandler handler(true);
   miner m(currency, handler, logger);
