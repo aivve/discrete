@@ -121,7 +121,10 @@ bool isOfficialRemoteHost(const std::string& host) {
 }
 
 bool isTrustedByDefault(const std::string& host, bool authenticatedTransport) {
-  return authenticatedTransport && (isLoopbackHost(host) || isOfficialRemoteHost(host));
+  if (isLoopbackHost(host)) {
+    return true;  // our own machine; no network in between to impersonate it
+  }
+  return isOfficialRemoteHost(host) && authenticatedTransport;
 }
 
 }  // namespace Common

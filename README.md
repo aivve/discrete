@@ -76,14 +76,15 @@ number depends on the lookup, so wallets only do it through a daemon you trust:
 | Daemon | Trusted |
 |---|---|
 | In-process node | yes |
-| Loopback daemon or official Discrete endpoint | requires verified HTTPS |
+| Your own daemon (loopback) | yes |
+| Official Discrete endpoint | requires verified HTTPS |
 | Other daemon | requires verified HTTPS and explicit authorization |
 
 Sending to an account number through an untrusted daemon is refused before the
 transaction is built. To allow it, say so explicitly with `--trusted-daemon` on
 `simplewallet`, `greenwallet`, or `walletd`, and only for a daemon you run or
-otherwise trust. The flag requires verified HTTPS, including on loopback. If in
-doubt, use the recipient's full address.
+otherwise trust. The flag requires verified HTTPS. If in doubt, use the
+recipient's full address.
 
 ### Wallet service configuration
 

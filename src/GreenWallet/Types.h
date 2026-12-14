@@ -101,7 +101,7 @@ struct Config
     bool testnet = false;
 
     /* Authorize a custom remote daemon over verified HTTPS to resolve account
-       numbers. Loopback and official endpoints using verified HTTPS are trusted
+       numbers. Loopback and official verified-HTTPS endpoints are trusted
        automatically. Whoever resolves an account number decides where the
        payment lands, so transport authentication is also required. */
     bool trustedDaemon = false;
