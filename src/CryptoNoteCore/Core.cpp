@@ -827,7 +827,9 @@ void Core::acceptNetworkBlock(const Block& block, const std::vector<BinaryArray>
     }
     const bool accepted = m_blockchain.addNewBlockWithoutNotification(block, result, proof);
     if (!accepted || result.m_marked_as_orphaned || result.m_already_exists) {
-      if (!accepted && !result.m_already_exists) result.m_verification_failed = true;
+      if (!accepted && !result.m_already_exists && !result.m_storage_retry) {
+        result.m_verification_failed = true;
+      }
       return;
     }
     rollback.cancel();

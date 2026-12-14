@@ -196,6 +196,7 @@ namespace CryptoNote
     bool compactBlockPowFirst(const Block& block, CryptoNoteConnectionContext& context,
         std::optional<PrevalidatedBlockProof>& proof);
     void requestChainForOrphan(CryptoNoteConnectionContext& context);
+    void deferBlockSync(CryptoNoteConnectionContext& context);
 
     System::Dispatcher& m_dispatcher;
     ICore& m_core;

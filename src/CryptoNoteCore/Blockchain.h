@@ -445,7 +445,7 @@ namespace CryptoNote {
     // meaning we are doing initial block download and should batch commits.
     bool isSyncing() const;
     // Open a new LMDB write txn (+ enable MDB_NOSYNC) iff no batch is open.
-    void beginBatchIfNeeded();
+    bool beginBatchIfNeeded();
     // Increment batch counter; commit if batch is full or we've caught up.
     void commitBatchOrBlock(bool forceSingle = false);
 

@@ -1,6 +1,8 @@
 # Pinned native dependency build
 
-This opt-in Linux x86-64 build stages an independent source tree and verifies each dependency archive against [sources.json](sources.json). The regular CMake build continues to select the in-tree libraries. The staged build enables Compact-PQ and links the pinned Boost and OpenSSL static libraries.
+The regular CMake build uses the in-tree [LMDB 0.9.38](https://gitlab.com/openldap/openldap/-/tags/LMDB_0.9.38) sources from OpenLDAP revision `ddfd2e0c384b539ca9ee6734bacc99eb3539ce5e`. To upgrade an existing regular node, stop the old process completely, keep a backup of the data directory, and start the new regular binary with the same directory. Both versions use the same `data.mdb` format. LMDB updates its reader-lock format when it opens the environment with exclusive access.
+
+This opt-in Linux x86-64 build stages an independent source tree and verifies each dependency archive against [sources.json](sources.json). The staged build enables Compact-PQ and links the pinned Boost and OpenSSL static libraries. It uses the separate LMDB 1.0.4 data format described below.
 
 | Dependency | Version |
 | --- | --- |

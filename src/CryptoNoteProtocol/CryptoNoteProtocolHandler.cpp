@@ -391,6 +391,10 @@ int CryptoNoteProtocolHandler::handle_notify_new_block(int command, NOTIFY_NEW_B
 
   block_verification_context bvc{};
   m_core.acceptNetworkBlock(block, blobs, proof ? &*proof : nullptr, bvc, true);
+  if (bvc.m_storage_retry) {
+    deferBlockSync(context);
+    return 1;
+  }
   if (bvc.m_finality_fork) {
     logFinalityFork(context);
   }
@@ -804,6 +808,10 @@ int CryptoNoteProtocolHandler::processObjects(CryptoNoteConnectionContext& conte
 
     block_verification_context bvc{};
     m_core.acceptNetworkBlock(block_entry.block, block_entry.txs, proof ? &*proof : nullptr, bvc, false);
+    if (bvc.m_storage_retry) {
+      deferBlockSync(context);
+      return 1;
+    }
     if (bvc.m_finality_fork) {
       logFinalityFork(context);
     }
@@ -923,6 +931,14 @@ bool CryptoNoteProtocolHandler::on_idle() {
   return true;
 }
 
+void CryptoNoteProtocolHandler::deferBlockSync(CryptoNoteConnectionContext& context) {
+  // Timed sync will request the chain again from the last committed tip.
+  context.m_state = CryptoNoteConnectionContext::state_idle;
+  context.m_needed_objects.clear();
+  context.m_requested_objects.clear();
+  refreshSynchronization();
+}
+
 void CryptoNoteProtocolHandler::requestChainForOrphan(CryptoNoteConnectionContext& context) {
   context.m_state = CryptoNoteConnectionContext::state_synchronizing;
   refreshSynchronization();
@@ -1026,6 +1042,10 @@ int CryptoNoteProtocolHandler::doPushLiteBlock(NOTIFY_NEW_LITE_BLOCK::request ar
 
     block_verification_context bvc{};
     m_core.acceptNetworkBlock(b, have_txs, proof ? &*proof : nullptr, bvc, true);
+    if (bvc.m_storage_retry) {
+      deferBlockSync(context);
+      return 1;
+    }
     if (bvc.m_finality_fork) {
       logFinalityFork(context);
     }
