@@ -261,6 +261,9 @@ bool compactPqNextReserve(uint64_t current,const CompactPqDelta& d,uint64_t& nex
   return false;
 #endif
 }
+uint64_t compactPqReserveCeiling(bool active,uint64_t moneySupply,uint64_t alreadyGeneratedCoins){
+  return active?alreadyGeneratedCoins:moneySupply;
+}
 #ifdef DISCRETE_COMPACT_PQ
 bool makeCompactPqProof(Transaction& tx,const std::vector<CompactPqResolvedInput>& resolved,
  const Crypto::Hash& chain,const xds_cpq_witness& witness,const uint8_t coins[32],std::string* e){

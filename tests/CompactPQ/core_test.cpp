@@ -150,6 +150,26 @@ TEST(CompactCore,ActivationDefaultAndBoundary) {
   auto enabled=CurrencyBuilder(logger).compactPqActivationHeight(100).currency();
   EXPECT_FALSE(enabled.compactPqActive(99));EXPECT_TRUE(enabled.compactPqActive(100));EXPECT_TRUE(enabled.compactPqActive(101));
 }
+TEST(CompactCore,ReserveCeilingFollowsActivation) {
+  Logging::ConsoleLogger logger(Logging::ERROR);
+  const auto currency=CurrencyBuilder(logger).compactPqActivationHeight(100).currency();
+  const uint64_t supply=currency.moneySupply(),issued=supply/2;
+  // The comparison Blockchain::checkCompactPqInputs makes: next>ceiling rejects.
+  const auto allowed=[&](uint32_t height,uint64_t next){
+    return next<=compactPqReserveCeiling(currency.compactPqActive(height),supply,issued);
+  };
+  // Below activation the historical ceiling applies: a reserve above the
+  // coins issued so far is still allowed, up to the full eventual emission.
+  EXPECT_TRUE(allowed(99,issued+1));
+  EXPECT_TRUE(allowed(99,supply));
+  EXPECT_FALSE(allowed(99,supply+1));
+  // From activation the reserve may not exceed the coins actually issued
+  // through the parent block: at the bound passes, one atom above fails.
+  EXPECT_TRUE(allowed(100,issued));
+  EXPECT_FALSE(allowed(100,issued+1));
+  EXPECT_TRUE(allowed(101,issued));
+  EXPECT_FALSE(allowed(101,supply));
+}
 TEST(CompactCore,EmptyContextPreservesMldsaInteroperability) {
   const uint8_t message[3]={1,2,3},empty=0;
   auto signature=CryptoPQ::dsa_sign(keys.second,message,sizeof(message));

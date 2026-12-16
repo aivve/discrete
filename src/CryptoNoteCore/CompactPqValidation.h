@@ -38,6 +38,13 @@ bool checkCompactPqInputs(const Transaction&,const std::vector<CompactPqResolved
   const Crypto::Hash& chainId,uint64_t feeFloor,CompactPqDelta&,std::string* error=nullptr,
   bool* proofRejected=nullptr);
 bool compactPqNextReserve(uint64_t,const CompactPqDelta&,uint64_t&);
+// Ceiling on the hidden reserve after a compact transaction, gated on the
+// compact activation height itself: while compact amounts are not active the
+// ceiling is the full eventual emission (moneySupply); once they are active
+// it is the coins actually issued through the parent block
+// (alreadyGeneratedCoins). Decided 2026-12-15: the tightened rule shares the
+// hidden amounts' own hardfork, so it wakes up exactly when they do.
+uint64_t compactPqReserveCeiling(bool active,uint64_t moneySupply,uint64_t alreadyGeneratedCoins);
 bool compactPqSigningDigest(const Transaction&,const Crypto::Hash& chainId,size_t inputIndex,
   CryptoPQ::Hash256& digest);
 #ifdef DISCRETE_COMPACT_PQ

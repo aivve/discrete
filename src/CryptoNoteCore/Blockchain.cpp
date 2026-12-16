@@ -2166,7 +2166,17 @@ bool Blockchain::checkCompactPqInputs(const Transaction& tx,uint32_t* maxHeight,
   const uint64_t floor=parameters::compactPqFeeFloor(tx.inputs.size(),tx.outputs.size(),tx.extra.size());
   if(!CryptoNote::checkCompactPqInputs(tx,resolved,m_currency.genesisBlockHash(),floor,checked,&error))return false;
   uint64_t reserve,next;
-  if(!m_db.getCompactReserve(reserve) || !compactPqNextReserve(reserve,checked,next) || next>m_currency.moneySupply())return false;
+  if(!m_db.getCompactReserve(reserve) || !compactPqNextReserve(reserve,checked,next))return false;
+  // Reserve ceiling, gated on the compact activation height itself (see
+  // compactPqReserveCeiling): from activation the reserve may not exceed the
+  // coins issued through the parent block. The block being validated has no
+  // meta yet, and compact inputs can only spend outputs of earlier blocks, so
+  // no legitimate reserve can pass that bound. Below activation this function
+  // has already rejected the transaction, so the pre-activation branch of the
+  // ceiling is unreachable today and only keeps the old rule if that changes.
+  DbBlockMeta parentMeta{};
+  if(!m_db.getBlockMeta(at-1,parentMeta))return false;
+  if(next>compactPqReserveCeiling(m_currency.compactPqActive(at),m_currency.moneySupply(),parentMeta.alreadyGeneratedCoins))return false;
   if(delta)*delta=std::move(checked);
   if(maxHeight)*maxHeight=highest;return true;
 }
