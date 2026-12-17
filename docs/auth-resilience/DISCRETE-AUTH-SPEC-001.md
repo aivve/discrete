@@ -5,7 +5,7 @@
 | Status | Non-normative draft v0.6 |
 | Date | 2026-12-17 |
 | Scope | Surviving a cryptanalytic break of the primitives Discrete relies on, ML-DSA-65 first |
-| Based on | `master` `a39f0c2`, PQ wire format and ownership model docs, design reviews by Chi, Mira and Dado |
+| Based on | `master` `a39f0c2`, PQ wire format and ownership model docs, design reviews by Chi, Mira and Dado (v0.6 binding and QROM requirements: Chi) |
 | Changes in v0.6 | Section 8: commit-reveal rescue (v0.5, `386c253`) is replaced by a ξ-proof, a hash-only zero-knowledge proof of knowledge of ξ that signs the spending transaction. Commit-reveal stays as the fallback (8.3). |
 
 ## 1. Summary
@@ -329,12 +329,17 @@ In `RECOVERY_ONLY` a LEGACY input may take the RECOVERY path (7.1). Its witness 
 - **statement:** ρ = `spend_pub[0..32]`, where `spend_pub` is the key the output's
   `spendCommit` commits to, checked from `spend_pub` and `rho` as today;
 - **witness:** a 32-byte ξ with SHAKE256(ξ ‖ 0x06 ‖ 0x05)[0..32] = ρ;
-- **message:** digest v3 of the spending transaction (7.2), absorbed into the Fiat–Shamir
-  transcript after the domain `discrete-pq-xi-proof-v1` and chainId.
+- **bound context:** the Fiat–Shamir transcript absorbs, in this order,
+  `discrete-pq-xi-proof-v1` ‖ LE16(suiteId = `0x0102`) ‖ chainId ‖ SHA3-256(`spend_pub`)
+  ‖ LE32(keyRef) ‖ digest v3 (7.2). keyRef is the index of the first input of the group
+  the proof authorizes. A proof is valid only for the full key, network, suite version,
+  input group and transaction it was made for.
 
 ξ ‖ 0x06 ‖ 0x05 is 34 bytes, below the SHAKE256 rate of 136 bytes, and ρ is 32 bytes of
 the first squeeze. The relation is therefore a single Keccak-f[1600] permutation with a
-partly fixed input and a partly public output.
+partly fixed input and a partly public output. The circuit must encode SHAKE256 padding
+(domain bits `1111`, first pad byte `0x1F`), not SHA3-256 padding (`0x06`). The
+permutation is the same, so costs measured for SHA3-256 carry over; test vectors do not.
 
 Consensus rules:
 
@@ -357,8 +362,9 @@ Consensus rules:
 
 **Why this is enough.** A lattice break gives an attacker (s1, s2) and forged signatures,
 but not ξ: ξ is a SHAKE preimage. Producing a ξ-proof needs that preimage or a break of the
-proof system's soundness, and both rest on the hash alone. A proof is bound to its
-transaction's digest, so it cannot be copied into another transaction. Only the owner can
+proof system's soundness, and both rest on the hash alone. A proof is bound to the full
+`spend_pub` and to its transaction, so it cannot be copied into another transaction or
+reused for another key with the same ρ. Only the owner can
 spend, so there is nothing to race: the first valid spend wins, as for any double spend.
 ξ is never revealed, so the key is not burned. A payment that arrives at the old address
 later is spent the same way.
@@ -370,14 +376,18 @@ splits. These identifiers stay reserved and unused.
 
 ### 8.3 Proof system
 
-The construction is not chosen yet. It must meet all of these before Phase 1 code starts:
+Suite `0x0102` names the construction, which gets its own document,
+DISCRETE-XIPROOF-SPEC-001. A different construction gets a new suite id. The construction
+is not chosen yet. It must meet all of these before Phase 1 code starts:
 
 1. **Hash-only and transparent.** It rests on SHA3/SHAKE and Fiat–Shamir alone: no
    lattices, no pairings, no trusted setup.
 2. **Zero-knowledge.** Proofs reveal nothing about ξ, for at least 2^64 proofs per key.
-3. **Signature of knowledge.** Knowledge soundness with the message bound, argued in the
-   quantum random-oracle model, at NIST category 1 or better (category 3, matching
-   ML-DSA-65, preferred).
+3. **Signature of knowledge.** Knowledge soundness with the bound context of 8.2, argued in
+   the quantum random-oracle model, at NIST category 1 or better (category 3, matching
+   ML-DSA-65, preferred). It must hold after the adversary has seen many valid proofs
+   (strong unforgeability), not only for a single proof. A bound in the classical ROM is
+   not enough.
 4. **Verifiable by every node.** Proposed bounds: verification ≤ 50 ms on one core,
    ≤ 64 MiB of memory, and a proof of at most 128 KiB.
 5. **Reviewed.** Published, with an independent verifier implementation and shared test
@@ -393,7 +403,9 @@ Candidates:
 
 **Fallback.** If no construction meets 8.3 by Phase 1, the commit-reveal rescue of draft
 v0.5 (commit `386c253`, section 8) is the fallback. It needs only SHA3, but it needs
-commits, a maturity delay and a binding state.
+commits, a maturity delay and a binding state. It is a fallback for the specification,
+not a second consensus path: it would be activated by its own hard fork and only in place
+of the ξ-proof, never next to it.
 
 ### 8.4 Required tests
 
@@ -402,16 +414,17 @@ Written before any consensus code:
 - a RECOVERY-path legacy spend before `RECOVERY_ONLY`, or while the activation is below
   depth K, is rejected;
 - a NORMAL-path legacy spend in `RECOVERY_ONLY` is rejected;
-- a ξ-proof for another ρ, another digest (other outputs, fee or inputs) or another chainId
-  is rejected;
+- a ξ-proof for another ρ, another digest (other outputs, fee or inputs), another chainId,
+  another suiteId or another keyRef group is rejected;
+- a ξ-proof moved to a different `spend_pub` with the same ρ is rejected;
 - a ξ-proof copied from a mempool transaction into a new transaction is rejected;
 - a `keyRef` group whose inputs do not share `spend_pub` is rejected;
 - an output on a non-`ACTIVE` delivery suite is rejected;
 - a block above the verification-work cap is invalid;
 - the same outpoint spent on the NORMAL path and on the RECOVERY path conflicts by
   nullifier;
-- proof test vectors are verified by two independent implementations, starting from the
-  ξ → ρ vectors in 5.1.
+- proof test vectors use SHAKE256 padding and are verified by two independent
+  implementations, starting from the ξ → ρ vectors in 5.1.
 
 ## 9. Canaries
 
