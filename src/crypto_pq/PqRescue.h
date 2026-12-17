@@ -90,8 +90,9 @@ Hash256 rescueOutputRho(const Hash256& chainId, const Hash256& prevTxid,
 Hash256 policySpendCommit(const Hash256& policyHash, const Hash256& rho) noexcept;
 
 // The consensus state a confirmed reveal creates (spec 8.2 step 4): legacy key
-// H(spend_pub) is bound to destination D for good. commitHeight/commitIndex
-// locate the commit the reveal cites (block height, then position in block).
+// H(spend_pub) is bound to destination D, provisionally for a challenge window
+// and then for good (spec 8.3). commitHeight/commitIndex locate the commit the
+// reveal cites (block height, then position in block).
 struct RecoveryBinding {
   Hash256 legacyKeyId;
   Hash256 destPolicyHash;
@@ -99,10 +100,13 @@ struct RecoveryBinding {
   uint32_t commitIndex;
 };
 
-// Ordering rule for competing commits on one legacy key: the earliest commit
-// wins, by block height and then position in the block. True if `a` was
-// committed strictly before `b`. Only the commit location takes part, so a key
-// or destination can never be used to break a tie.
+// Ordering of two revealed commits on one legacy key: earlier block height,
+// then earlier position in the block. True if `a` was committed strictly before
+// `b`. Only the commit location takes part, so a key or destination can never
+// break a tie. This only compares commits that are already known; it is not the
+// binding rule. A commit is opaque until revealed, so the rule (spec 8.3) uses
+// this ordering inside a challenge window: during it, a reveal citing an earlier
+// commit replaces a provisional binding.
 bool recoveryCommitPrecedes(const RecoveryBinding& a, const RecoveryBinding& b) noexcept;
 
 }  // namespace CryptoPQ

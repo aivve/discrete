@@ -2,8 +2,8 @@
 
 | | |
 |---|---|
-| Status | Non-normative draft v0.3 |
-| Date | 2026-12-16 |
+| Status | Non-normative draft v0.4 |
+| Date | 2026-12-17 |
 | Scope | Surviving a cryptanalytic break of the primitives Discrete relies on, ML-DSA-65 first |
 | Based on | `master` `a39f0c2`, PQ wire format and ownership model docs, design reviews by Chi and Mira |
 
@@ -115,7 +115,7 @@ canary spend. Nodes revalidate the mempool at each activation height.
 ### 4.4 Delivery suites
 
 The delivery suite is given by the output type: `0x10` is ML-KEM-768 + ChaCha20-Poly1305
-with `out-context-v2`; `0x11` (coinbase) and `0x12` (rescue, section 8.5) have no
+with `out-context-v2`; `0x11` (coinbase) and `0x12` (rescue, section 8.2 step 6) have no
 delivery. A KEM break exposes privacy but cannot steal coins, so delivery suites only use
 `ACTIVE`, `DEPRECATED` and `RETIRED`.
 
@@ -132,6 +132,7 @@ accidental; it is now a rule:
 | the test exists but never runs | `PqDomainsTests` added to the CI security job | implemented |
 | import of a raw ML-DSA secret | no such path: wallets import only seedMaster or the mnemonic; keep it that way | verified |
 | third-party wallets (JS web wallet, hardware) | normative test vectors (section 5.1) in their test suites | open |
+| a consensus branch that predates the guard (the hidden-amounts branch still has random `dsa_keygen()`) | merge master into every consensus branch before its fork, so the guard and `PqDomainsTests` come with it | open |
 | a new signature scheme in the registry | admission rule: the public key must commit to a hash of its seed, or the scheme must carry a separate recovery commitment | spec rule |
 
 Consensus cannot verify that someone else's key is anchored; only the owner knows ξ. The
@@ -330,22 +331,23 @@ share one `spend_pub`.
    ξ_i, `spend_pub_i` and the legacy outpoints with their `rho`. Consensus checks
    ρ = SHAKE256(ξ_i ‖ 6 ‖ 5)[0..32], depth, that the commit block is on this chain, and
    each input's legacy `spendCommit`. Each input yields exactly one RescueOutput.
-4. **RecoveryBinding.** A confirmed reveal creates an immutable binding
-   H(spend_pub) → D, a consensus state separate from the UTXO set. The earliest commit
-   (block height, then position in block) followed by a valid reveal wins; a reveal citing
-   a later commit is invalid. If a reorg drops the reveal itself, anyone may re-include the
-   same transaction: its outputs are fully determined and pay D. Once bound, the normal
-   path for that `spend_pub` is disabled forever, whatever the suite state, because ξ
-   yields the full secret key. Later key rotation follows D's policy, never a new reveal.
+4. **RecoveryBinding.** A confirmed reveal creates a binding H(spend_pub) → D, a
+   consensus state separate from the UTXO set. It is provisional for a challenge window of
+   W blocks, during which a reveal citing an earlier commit for the same key replaces it,
+   and final afterwards (section 8.3). Once a key is bound, provisionally or finally, the
+   normal path for that `spend_pub` is disabled forever, whatever the suite state, because
+   ξ yields the full secret key. Later key rotation follows D's policy, never a new reveal.
 5. **Sweep.** Remaining outputs of a bound key can be moved by anyone holding their
    opening data: `rho_C` is public for coinbase; for ordinary outputs only the owner (or
    whoever broke ML-KEM) knows `rho`. The result can only be RescueOutputs paying D, so a
-   sweep can neither steal nor bury coins.
+   sweep can neither steal nor bury coins. While the binding is provisional, a sweep pays
+   the current D and its outputs join the binding's output set (8.3).
 6. **RescueOutput** (type `0x12`, no KEM delivery, like coinbase):
    `rho = SHA3-256("discrete-pq-rescue-output-v1" || chainId || legacyOutpoint || D)`,
    with `legacyOutpoint = prevTxid || LE32(prevOutIndex)` as in `inputsHash` and the nullifier,
    `spendCommit = SHA3-256("discrete-pq-policy-commit-v1" || D || rho)`,
-   `unlockHeight = 0`, amount = input amount minus a fee under a consensus cap. Owners find
+   `unlockHeight` = the end of the binding's challenge window (8.3), amount = input amount
+   minus a fee under a consensus cap. Owners find
    these outputs without KEM scanning, so rescue works even if ML-KEM is broken too.
    Privacy deliberately yields to guaranteed delivery.
 7. **Legacy only.** ξ-rescue never applies to policy outputs; otherwise a seed thief could
@@ -359,6 +361,78 @@ are preserved. Only an owner who both committed and revealed after the split is 
 reveal while their node sees a competing branch, and commits should be made early.
 
 Phase 2 outputs additionally carry amount openings or a balance proof in a sweep.
+
+### 8.3 Binding resolution
+
+**Why "earliest commit wins" needs more than an ordering.** A commit is an opaque hash.
+Consensus learns which keys a commit covers only when someone reveals against it, so
+commits can be compared only once revealed; `recoveryCommitPrecedes` orders two known
+commits and is not a rule by itself. Before the owner's first reveal, only the owner knows
+ξ, so only the owner can commit to their keys. (Seed theft is out of scope: ξ-rescue
+cannot help against it.) A reveal must cite a commit at depth ≥ K, so the owner's commit
+always precedes the owner's reveal, and therefore precedes any commit made by someone who
+learned ξ from that reveal. The threat is censorship: the owner's reveal R1 (citing C1)
+is kept out of blocks, an attacker commits C2 → D′ after ξ becomes public, waits K blocks
+and gets R2 mined. Without a further rule, R2 would bind the key to D′ irreversibly,
+because consensus cannot see that C1 covers the same key.
+
+**State per legacy key** k = H(spend_pub): `UNBOUND` → `PROVISIONAL(D, loc, h_w)` →
+`FINAL(D)`, where `loc` = (commit height, position in block) of the cited commit and
+`h_w` is the height at which the current challenge window started.
+
+1. **Create.** A valid reveal for an `UNBOUND` key, in a block at height h, creates
+   `PROVISIONAL(D, loc, h)`. Its RescueOutputs are created at once, with
+   `unlockHeight = h + W`. The set of RescueOutputs created under a binding, by its reveal
+   and by later sweeps, is the binding's output set.
+2. **Challenge.** While `PROVISIONAL` (block height < h_w + W), a valid reveal for the
+   same key that cites a commit strictly earlier than `loc` (`recoveryCommitPrecedes`)
+   replaces the binding with `PROVISIONAL(D2, loc2, h)`, h being the challenge's height.
+   The challenge transaction consumes the whole output set of the replaced binding, with no
+   signature, authorized by the challenge itself, and creates for each consumed output a
+   RescueOutput paying D2: same legacy outpoint, rho recomputed with D2, the same amount
+   minus a fee under the cap, `unlockHeight = h + W`. A challenge that omits any output of
+   the set is invalid. Each challenge cites a strictly earlier commit, so the number of
+   challenges per key is bounded by the number of commits covering it.
+3. **Finalize.** At height h_w + W without a successful challenge the binding becomes
+   `FINAL(D)`. It is irreversible: no reveal for k is valid afterwards, whatever commit it
+   cites. The output set becomes spendable under D's policy.
+4. **One reveal per key per block.** A block that contains two reveals for the same key
+   is invalid. The mempool keeps, per key, the reveal citing the earliest commit and
+   replaces the others. Nodes relay a reveal that would challenge a provisional binding
+   even when the key already has a binding.
+5. **Duplicates and reorgs.** A reveal citing the same commit as the key's current binding
+   is invalid (it would duplicate outputs). If a reorg drops a binding's reveal, the
+   identical transaction can be re-included: its outputs are fully determined. Both the
+   depth rule of 8.2 step 2 and the activation depth apply to challenges too.
+
+**What W buys.** Anyone can submit the owner's reveal, because it can only pay D, so the
+owner need not stay online. To win, an attacker must keep every reveal citing the owner's
+earlier commit out of the chain for K + W blocks, which needs a majority of the hash rate
+for that whole time. W sets that cost; the owner pays for it with W blocks of delay on
+rescued coins. Proposed: W = 6720 (about seven days at 90 s). Wallets rebroadcast their
+reveal until the binding is final, watch for provisional bindings of their keys that cite
+a later commit, and challenge automatically.
+
+**Not covered.** An attacker holding a majority of the hash rate for K + W blocks; seed
+theft; network splits deeper than the finality rule (see the note above).
+
+**Required negative tests**, written before any consensus code:
+
+- a reveal citing a later commit than the current provisional binding is rejected;
+- a challenge citing an earlier commit during the window replaces the binding and
+  re-creates the whole output set paying the new D;
+- a challenge that omits an output of the set is rejected;
+- a challenge at or after h_w + W is rejected, and the binding is final;
+- two reveals for the same key in one block make the block invalid;
+- a reveal citing the binding's own commit again is rejected;
+- a reveal whose commit is below depth K, not on this chain, or before the
+  `RECOVERY_ONLY` activation is final, is rejected;
+- a reveal with a wrong leaf count, a tampered Merkle sibling, or ξ that does not match
+  `spend_pub` is rejected;
+- a normal-path spend of a key in `PROVISIONAL` or `FINAL` is rejected;
+- a sweep paying anything other than the current D is rejected;
+- a RescueOutput spent before its `unlockHeight` is rejected;
+- re-inclusion of a dropped reveal after a reorg yields the same binding and outputs.
 
 ## 9. Canaries
 
@@ -422,8 +496,15 @@ mining continues. A forgeable block signature makes outsourcing and pools possib
 (non-outsourceability and the rev D delegation tiers stop holding), but yespower stays
 intact. Block signing gets its own registry entry and migration spec.
 
-**Hidden amounts (Phase 2).** Ownership is orthogonal to amounts: Phase 2 outputs are
-born as policy outputs; `discrete-pq-ct-mask-v1` stays separate. Amount commitments get a
+**Hidden amounts (Phase 2).** Ownership is orthogonal to amounts. Hidden outputs launch
+with legacy authorization: `spendCommit` over `spend_pub` (suite `0x0001`), with the input
+revealing `authPub` and `rho` under an ML-DSA signature, as the current hidden-amounts
+implementation does. They are therefore covered by ξ-rescue. A reveal or sweep of a hidden
+output must open its amount (or prove it under an independent suite), and the
+RescueOutput carries the plain amount, so a rescue reveals amounts: privacy yields to
+recovery, as it does for delivery. Requiring policy outputs from launch would block
+hidden amounts on RECOVERABLE (12.1 layer 3); once RECOVERABLE ships, new hidden outputs
+move to policy commitments in a separate change. `discrete-pq-ct-mask-v1` stays separate. Amount commitments get a
 third axis, a commitment suite with the same states; the `alreadyGeneratedCoins` reserve
 cap becomes its invariant. Turnstile: leaving a commitment suite that is `DEPRECATED` or
 `RECOVERY_ONLY` requires opening the amount or proving it under an independent suite, so
@@ -471,8 +552,8 @@ outputs (contradicts "no confiscation").
 
 - **Timing.** The wallet adds its rescue commit to its first ordinary outgoing
   transaction, and again whenever its key set grows past what the last commit covers. The
-  earliest commit for a key wins (8.2 step 4), so the first commit for a key is effectively
-  final. Its destination D must therefore be final too: SLH-DSA key derivation from
+  earliest commit for a key wins (8.3: a later one is replaced by a challenge), so the
+  first commit for a key is effectively final. Its destination D must therefore be final too: SLH-DSA key derivation from
   `discrete-pq-recovery-root-v1` (6.4) and the SINGLE policy encoding (6.1) must be frozen
   before any wallet commits.
 - **Key coverage.** One root covers the main key and deposit keys `0..N-1`, with N above
@@ -510,7 +591,8 @@ Once a reveal binds `H(spend_pub)` to D, the legacy key is public and dead for n
 
 ### 12.4 Other open questions
 
-
+- The challenge window W of 8.3 (proposed 6720 blocks, about seven days), and whether a
+  successful challenge should restart the window (8.3 says yes) or keep its end.
 - How `TX_PQ_V2` / transcript v2 map onto the activation table.
 - Final K and the relation to first-seen finality.
 - Coinbase option A or B.
@@ -529,7 +611,7 @@ Once a reveal binds `H(spend_pub)` to D, the legacy key is public and dead for n
 | Phase | Content | Consensus change |
 |---|---|---|
 | 0 (this branch) | hash-anchor guard and tests (merged in PR #9); this spec; registry scaffolding with every primitive and suite `ACTIVE`; NUMS canary key derivation; rescue commit/reveal and RescueOutput construction as a library with test vectors, not wired into validation | none |
-| 1 | dormant hard fork together with `PQ_TRANSCRIPT_V2_HEIGHT`: registry, `RECOVERY_ONLY`, `TX_RESCUE_COMMIT`/`REVEAL`, RescueOutput `0x12`, SINGLE on `0x0101`, NUMS canary | yes, dormant |
+| 1 | dormant hard fork together with `PQ_TRANSCRIPT_V2_HEIGHT`: registry, `RECOVERY_ONLY`, `TX_RESCUE_COMMIT`/`REVEAL`, RescueOutput `0x12`, RecoveryBinding with challenge window (8.3), SINGLE on `0x0101`, NUMS canary; consensus work starts after the 8.3 negative tests exist | yes, dormant |
 | 2 | wallet `rescue` command and default early commit (12.2); testnet drill with forced activation; emergency release kit where manual activation is a height choice | none |
 | next | RECOVERABLE policy outputs for new coins (12.1 layer 3) | yes |
 | later | VAULT and GUARDED policy outputs, STARK proof of knowledge of ξ (research), ceremony canary, Phase 2 with commitment suite and turnstile | yes |
