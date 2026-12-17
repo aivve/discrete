@@ -2,11 +2,11 @@
 
 | | |
 |---|---|
-| Status | Non-normative draft v0.5 |
+| Status | Non-normative draft v0.6 |
 | Date | 2026-12-17 |
 | Scope | Surviving a cryptanalytic break of the primitives Discrete relies on, ML-DSA-65 first |
 | Based on | `master` `a39f0c2`, PQ wire format and ownership model docs, design reviews by Chi, Mira and Dado |
-| Changes in v0.5 | 8.3: the provisional binding and challenge window are replaced by "first mature reveal binds" with commit maturity K_C |
+| Changes in v0.6 | Section 8: commit-reveal rescue (v0.5, `386c253`) is replaced by a ξ-proof, a hash-only zero-knowledge proof of knowledge of ξ that signs the spending transaction. Commit-reveal stays as the fallback (8.3). |
 
 ## 1. Summary
 
@@ -21,9 +21,10 @@ This holds for every key the reference code has ever produced, back to genesis
 break is proven or a height is scheduled:
 
 1. a registry of primitives and suites with a `RECOVERY_ONLY` state;
-2. a commit-reveal rescue that proves knowledge of ξ;
+2. a RECOVERY path for legacy outputs whose witness is a zero-knowledge proof of knowledge
+   of ξ that signs the transaction (a ξ-proof);
 3. a NUMS canary that activates `RECOVERY_ONLY` automatically on a proven forgery;
-4. a hash-based (SLH-DSA) destination for rescued coins.
+4. a hash-based (SLH-DSA) suite for coins moved after a break.
 
 Policy outputs (recoverable, vault, guarded) are optional extras on top.
 
@@ -77,6 +78,7 @@ Non-goals:
 | `0x01` | ML-DSA-65 | suites `0x0001`, `0x0002`, DiscretePower block signatures |
 | `0x02` | SLH-DSA-SHAKE-192s | suite `0x0101` |
 | `0x03` | ML-KEM-768 | delivery suite `0x10` |
+| `0x04` | ξ-proof system (8.3, not chosen yet) | suite `0x0102` |
 
 An emergency transition (canary or manual activation) is declared for a primitive and
 applies atomically to every suite built on it. A suite's effective state is the worst of
@@ -88,9 +90,10 @@ its primitives' states and its own scheduled state.
 |---|---|---|---|
 | `0x0001` | `LEGACY_MLDSA65` | ML-DSA-65, domain `discrete-pq-spend-commit-v1` | every existing output; no recovery key |
 | `0x0002` | `MLDSA65` | ML-DSA-65 (FIPS 204) | primary key in a policy |
-| `0x0101` | `SLHDSA_SHAKE_192S` | SLH-DSA-SHAKE-192s (FIPS 205) | rescue destination, recovery key, vault second key |
+| `0x0101` | `SLHDSA_SHAKE_192S` | SLH-DSA-SHAKE-192s (FIPS 205) | default destination after a break, recovery key, vault second key |
+| `0x0102` | `XI_PROOF` | ξ-proof over ρ (section 8) | RECOVERY path of legacy outputs |
 
-`0x0003–0x00FF` are reserved for future primary schemes, `0x0102–0x01FF` for hash-based
+`0x0003–0x00FF` are reserved for future primary schemes, `0x0103–0x01FF` for hash-based
 recovery schemes.
 
 ### 4.3 Ownership states
@@ -116,8 +119,7 @@ canary spend. Nodes revalidate the mempool at each activation height.
 ### 4.4 Delivery suites
 
 The delivery suite is given by the output type: `0x10` is ML-KEM-768 + ChaCha20-Poly1305
-with `out-context-v2`; `0x11` (coinbase) and `0x12` (rescue, section 8.2 step 6) have no
-delivery. A KEM break exposes privacy but cannot steal coins, so delivery suites only use
+with `out-context-v2`; `0x11` (coinbase) has no delivery. `0x12` stays reserved. A KEM break exposes privacy but cannot steal coins, so delivery suites only use
 `ACTIVE`, `DEPRECATED` and `RETIRED`.
 
 ## 5. Spend-key hash anchor (derivation invariant)
@@ -182,7 +184,7 @@ Unknown `version`, `template` or suite values are rejected at spend time.
 
 | Template | Normal path | Recovery path (`RECOVERY_ONLY` only) | Use |
 |---|---|---|---|
-| `0x01` RECOVERABLE | primary signature | recovery signature | one-transaction rescue without revealing ξ |
+| `0x01` RECOVERABLE | primary signature | recovery signature | recovery with an established SLH-DSA signature |
 | `0x02` VAULT | primary **and** recovery signatures | recovery signature | cold storage with an offline key |
 | `0x04` SINGLE | primary signature | — | rescue destination on `0x0101` |
 | `0x05` GUARDED | primary alone, but only into an unvaulting output with `unlockHeight = h + T` | recovery key may claw back before `h + T`, ignoring `unlockHeight` | daily key plus cold claw-back key |
@@ -211,7 +213,7 @@ An independent recovery key protects against theft of the main seed only if all 
    the daemon, so a mining machine is always hot.
 2. **The recovery key is needed on the normal path:** VAULT or GUARDED. RECOVERABLE does
    not help: the thief simply spends with the main key.
-3. **No bypass:** ξ-rescue never applies to policy outputs, and the keys behind an H-I-A-C
+3. **No bypass:** the ξ-proof never applies to policy outputs, and the keys behind an H-I-A-C
    number cannot be changed with the main key alone. The registry is immutable today;
    this is a binding rule for any future rotation.
 4. **Everything under the same policy:** change and deposit addresses use the same
@@ -235,6 +237,8 @@ view key), and simultaneous theft of both secrets.
 | `rho` | 32 | always |
 | `sigPrimary` | suite-defined (3309 for ML-DSA-65, 16 224 for SLH-DSA-192s) | NORMAL |
 | `sigRecovery` | suite-defined (16 224) | RECOVERY, and NORMAL for VAULT |
+| `spendPub` | 1952 | LEGACY, both paths |
+| `xiProof` | proof-system-defined (8.3) | LEGACY, RECOVERY |
 
 ### 7.2 Digest v3 and nullifier v2
 
@@ -250,7 +254,7 @@ nullifier_v2 = SHA3-256("discrete-pq-nullifier-v2" || policyHash || rho || prevT
 ```
 
 Every outpoint has exactly one nullifier, fixed by the form of its output (legacy → v1,
-policy → v2), whatever path spends it, including rescue reveals and sweeps.
+policy → v2), whatever path spends it.
 
 ### 7.3 Policy input verification
 
@@ -283,11 +287,18 @@ bool verifyPolicyInput(const PqInputV3& in, const Output& prev, uint32_t h,
 }
 ```
 
-A LEGACY input verifies as today, plus: suite `0x0001` is `ACTIVE`, or `DEPRECATED` with
-the output created below the deprecation height, and no RecoveryBinding exists for its
-`spend_pub`.
+A LEGACY input on the NORMAL path verifies as today, plus: suite `0x0001` is `ACTIVE`, or
+`DEPRECATED` with the output created below the deprecation height. On the RECOVERY path it
+verifies `spendCommit` from `spendPub` and `rho` as today, then the ξ-proof over
+ρ = `spendPub[0..32]` and the digest instead of the ML-DSA signature (8.2).
 
-## 8. Rescue of legacy outputs (ξ-rescue)
+## 8. Rescue of legacy outputs (ξ-proof)
+
+The owner proves knowledge of ξ without revealing it, and the proof signs the spending
+transaction. Every legacy output already carries the public half: ρ is the first 32 bytes
+of its `spend_pub`. A ξ-proof is therefore a hash-based signature whose public key has
+been on chain since genesis. Rescue needs no commit, no reveal, no binding state and no
+waiting period.
 
 ### 8.1 Which outputs can be rescued
 
@@ -308,130 +319,99 @@ patched `crypto_sign_keypair_derand` in vendored liboqs 0.13.0 computes
 | lost seed | no | lost without any break too |
 
 Many outputs on one key is the norm: all non-deposit outputs and all coinbase of a wallet
-share one `spend_pub`.
+share one `spend_pub`, so one proof covers them all.
 
-### 8.2 Protocol
+### 8.2 Rule
 
-1. **Commit.** C = SHA3-256(`discrete-pq-rescue-commit-v1` ‖ chainId ‖ root ‖ D), where
-   root is the Merkle root over pairs (ξ_i, H(spend_pub_i)) for the main and deposit keys
-   and D is the destination `policyHash` (SINGLE on `0x0101`). Tree:
-   `leaf_i = SHA3-256("discrete-pq-rescue-leaf-v1" || xi_i || SHA3-256(spend_pub_i))`,
-   `node = SHA3-256("discrete-pq-rescue-node-v1" || left || right)`, an odd node is
-   promoted unchanged (never duplicated), and
-   `root = SHA3-256("discrete-pq-rescue-root-v1" || LE32(n) || treeRoot)`. While the suite is
-   `ACTIVE`, a commit rides as an extra-field tag in an ordinary fee-paying transaction.
-   A standalone `TX_RESCUE_COMMIT` (`0x05`) with no inputs and `TX_FREE_REG`-style PoW is
-   accepted only in `RECOVERY_ONLY`, when the owner has no spendable coins. Node state per
-   commit: 32-byte hash and height. Committing early, long before any crisis, removes the
-   race entirely.
-2. **Depth.** A reveal is valid only when the `RECOVERY_ONLY` activation (canary block or
-   manual activation height) is at depth ≥ K = 2 × `CRYPTONOTE_FINALITY_DEPTH` = 20 and
-   the cited commit is at depth ≥ K_C, the commit maturity (8.3, proposed 6720). Both are
-   counted in the candidate block's parent chain. No node accepts a reorg deeper than 10
-   blocks, so neither can disappear. Nodes do not relay premature reveals; wallets never
-   build them.
-3. **Reveal.** `TX_RESCUE_REVEAL` (`0x06`) carries the commit's block id, a Merkle proof,
-   ξ_i, `spend_pub_i` and the legacy outpoints with their `rho`. Consensus checks
-   ρ = SHAKE256(ξ_i ‖ 6 ‖ 5)[0..32], depth, that the commit block is on this chain, and
-   each input's legacy `spendCommit`. Each input yields exactly one RescueOutput.
-4. **RecoveryBinding.** The first valid reveal for a key creates a binding
-   H(spend_pub) → D, a consensus state separate from the UTXO set. The binding is final at
-   once (section 8.3). Once a key is bound, the normal path for that `spend_pub` is
-   disabled forever, whatever the suite state, because ξ yields the full secret key. Later
-   key rotation follows D's policy, never a new reveal.
-5. **Sweep.** Remaining outputs of a bound key can be moved by anyone holding their
-   opening data: `rho_C` is public for coinbase; for ordinary outputs only the owner (or
-   whoever broke ML-KEM) knows `rho`. The result can only be RescueOutputs paying D, so a
-   sweep can neither steal nor bury coins. A sweep needs no commit of its own.
-6. **RescueOutput** (type `0x12`, no KEM delivery, like coinbase):
-   `rho = SHA3-256("discrete-pq-rescue-output-v1" || chainId || legacyOutpoint || D)`,
-   with `legacyOutpoint = prevTxid || LE32(prevOutIndex)` as in `inputsHash` and the nullifier,
-   `spendCommit = SHA3-256("discrete-pq-policy-commit-v1" || D || rho)`,
-   `unlockHeight = 0`, amount = input amount minus a fee under a consensus cap. Owners find
-   these outputs without KEM scanning, so rescue works even if ML-KEM is broken too.
-   Privacy deliberately yields to guaranteed delivery.
-7. **Legacy only.** ξ-rescue never applies to policy outputs; otherwise a seed thief could
-   bypass a vault.
-8. **No expiry.**
+In `RECOVERY_ONLY` a LEGACY input may take the RECOVERY path (7.1). Its witness is a
+ξ-proof instead of an ML-DSA signature:
 
-Network splits: K protects only within the finality rule. If the network splits deeper
-than 10 blocks and is stitched manually, bindings whose commit lies in the common prefix
-are preserved. Only an owner who revealed after the split is at risk: ξ is public, and on a
-branch where the owner's reveal never landed an attacker commit can mature after K_C. Hence wallets do not
-reveal while their node sees a competing branch, and commits should be made early.
+- **statement:** ρ = `spend_pub[0..32]`, where `spend_pub` is the key the output's
+  `spendCommit` commits to, checked from `spend_pub` and `rho` as today;
+- **witness:** a 32-byte ξ with SHAKE256(ξ ‖ 0x06 ‖ 0x05)[0..32] = ρ;
+- **message:** digest v3 of the spending transaction (7.2), absorbed into the Fiat–Shamir
+  transcript after the domain `discrete-pq-xi-proof-v1` and chainId.
 
-Phase 2 outputs additionally carry amount openings or a balance proof in a sweep.
+ξ ‖ 0x06 ‖ 0x05 is 34 bytes, below the SHAKE256 rate of 136 bytes, and ρ is 32 bytes of
+the first squeeze. The relation is therefore a single Keccak-f[1600] permutation with a
+partly fixed input and a partly public output.
 
-### 8.3 Binding resolution
+Consensus rules:
 
-**Rule: the first mature reveal binds.** A commit is an opaque hash, so consensus cannot
-rank unopened commits by owner, and "earliest commit wins" cannot be enforced. No ranking
-is needed. Before the owner's first reveal, only the owner knows ξ, so only the owner can
-commit to their keys. (Seed theft is out of scope: ξ-rescue cannot help against it.) An
-attacker learns ξ from the owner's reveal at the earliest, so the attacker's commit comes
-after it. The rule makes such a commit too young to use for as long as the owner's reveal
-could plausibly be kept out of the chain.
+1. **When.** Valid only while suite `0x0001` is `RECOVERY_ONLY` with its activation at
+   depth ≥ K = 2 × `CRYPTONOTE_FINALITY_DEPTH` = 20 (9.1 rule 3), and the ξ-proof suite
+   `0x0102` is `ACTIVE`.
+2. **Grouping.** Legacy inputs with the same `spend_pub` share one ξ-proof through
+   `keyRef`, as ML-DSA inputs share one signature.
+3. **Outputs.** Any outputs on `ACTIVE` delivery suites, as on the policy recovery path
+   (`allOutputsUseActiveDeliverySuites`). Wallets pay to their SINGLE policy address on
+   `0x0101` by default.
+4. **Nullifiers.** Unchanged: a legacy outpoint keeps its v1 nullifier on either path, so
+   a double spend across paths is impossible.
+5. **Cost.** A ξ-proof counts toward a per-block verification-work cap, and its fee is
+   priced by verification weight. Nodes check activation, `spendCommit`, `keyRef` and
+   the fee before verifying any proof.
+6. **Legacy only.** Policy outputs recover through their recovery key (7.3). A ξ-proof
+   never applies to them; otherwise a seed thief could bypass a vault (6.5).
+7. **No expiry.**
 
-**State per legacy key** k = H(spend_pub): `UNBOUND` → `BOUND(D)`.
+**Why this is enough.** A lattice break gives an attacker (s1, s2) and forged signatures,
+but not ξ: ξ is a SHAKE preimage. Producing a ξ-proof needs that preimage or a break of the
+proof system's soundness, and both rest on the hash alone. A proof is bound to its
+transaction's digest, so it cannot be copied into another transaction. Only the owner can
+spend, so there is nothing to race: the first valid spend wins, as for any double spend.
+ξ is never revealed, so the key is not burned. A payment that arrives at the old address
+later is spent the same way.
 
-1. **Maturity.** A reveal is valid only if the commit it cites (block id, position in
-   block) is at depth ≥ K_C in the candidate block's parent chain and the
-   `RECOVERY_ONLY` activation is at depth ≥ K (8.2 step 2). The check is a lookup of
-   one commit; unopened commits are never scanned or compared.
-2. **Bind.** A valid reveal for an `UNBOUND` key, in a block at height h, sets
-   `BOUND(D)`. The binding is final at once. Its RescueOutputs have `unlockHeight = 0`
-   and are spendable under D's policy as soon as they are confirmed.
-3. **Bound is final.** A reveal for a `BOUND` key is invalid, whatever commit it cites.
-   Remaining outputs of the key move only by sweep to D (8.2 step 5). A block whose
-   transactions reveal the same key twice is invalid. The mempool treats two reveals for
-   one key as conflicting spends: the first seen stays, the other is rejected.
-4. **Reorgs.** The binding is one state entry per key, with deterministic apply and
-   undo. Detaching a block restores the key's state, its spent outputs and the pool
-   together. A dropped reveal can be re-included unchanged, because its outputs are fully
-   determined, and it yields the same binding and outputs.
+**What it removes.** The commit and reveal transactions (`0x05`, `0x06`), the RescueOutput
+type `0x12`, the RecoveryBinding state, commit maturity, ordering of commits, the
+censorship assumption, default early commits in wallets, and special rules for network
+splits. These identifiers stay reserved and unused.
 
-**What K_C buys.** Anyone can submit the owner's reveal, because it can only pay D, so
-the owner need not stay online. Once the owner's reveal is `CRYPTONOTE_FINALITY_DEPTH`
-blocks deep it is permanent. If the reveal is broadcast while the tip is at height t, an
-attacker who reads ξ from it commits at height t + 1 at the earliest and can reveal only at t + 1 + K_C. To win, the attacker must keep every
-copy of the owner's reveal out of the chain, or below finality depth, for about K_C
-blocks, which needs a majority of the hash rate for that whole time. K_C sets that cost.
-Proposed: K_C = 6720 (about seven days at 90 s). Wallets rebroadcast their reveal until it
-is final.
+### 8.3 Proof system
 
-**What the owner pays.** A commit must be K_C deep before it can be revealed. A wallet that
-committed early (12.2) has a mature commit long before any break: it reveals as soon as
-the activation is K deep, and its coins are free at once. An owner who commits only after
-a break waits K_C, the same delay a challenge window of the same length would impose.
+The construction is not chosen yet. It must meet all of these before Phase 1 code starts:
 
-**Why not a challenge window.** Draft v0.4 bound provisionally for W blocks and let a
-reveal citing an earlier commit replace the binding. It buys the same censorship cost
-(K + W) but needs a provisional state, a signature-less move of the whole output set to the
-new D, locked RescueOutputs and a rule on whether a challenge restarts the window. A longer commit maturity gets the same guarantee from one
-parameter, and early committers are not delayed at all.
+1. **Hash-only and transparent.** It rests on SHA3/SHAKE and Fiat–Shamir alone: no
+   lattices, no pairings, no trusted setup.
+2. **Zero-knowledge.** Proofs reveal nothing about ξ, for at least 2^64 proofs per key.
+3. **Signature of knowledge.** Knowledge soundness with the message bound, argued in the
+   quantum random-oracle model, at NIST category 1 or better (category 3, matching
+   ML-DSA-65, preferred).
+4. **Verifiable by every node.** Proposed bounds: verification ≤ 50 ms on one core,
+   ≤ 64 MiB of memory, and a proof of at most 128 KiB.
+5. **Reviewed.** Published, with an independent verifier implementation and shared test
+   vectors.
 
-**Assumption.** The owner's reveal reaches finality depth within K_C − 10 blocks of being
-broadcast. **Not covered:** an attacker holding a majority of the hash rate for about
-K_C blocks; seed theft; network splits deeper than the finality rule (see the note
-above).
+Candidates:
 
-**Required negative tests**, written before any consensus code:
+| Family | Status for this relation |
+|---|---|
+| VOLE-in-the-head with QuickSilver (FAEST family) | OneVec (ePrint 2026/3220, Dec 2026) proves a SHA3-256 preimage in about 16.5 KB, but its reported verification takes about 18 s and 12 GB on 18 threads. That fails rule 4; faster parameter sets trade size for speed and must be benchmarked. The construction is new and unreviewed. |
+| FRI-based STARK over one Keccak-f[1600] | larger proofs and fast verification; needs zero-knowledge masking |
+| MPC-in-the-head (ZKBoo/KKW) | simplest and oldest; largest proofs |
 
-- a reveal whose commit is below depth K_C (in particular at depth K_C − 1), not on this
-  chain, or whose `RECOVERY_ONLY` activation is below depth K, is rejected;
-- a reveal for a `BOUND` key is rejected, whatever commit it cites, including the
-  binding's own commit;
-- a block that reveals the same key twice is invalid, and the mempool keeps only the first
-  reveal per key;
-- a reveal with a wrong leaf count, a tampered Merkle sibling, or ξ that does not match
-  `spend_pub` is rejected;
-- a normal-path spend of a `BOUND` key is rejected;
-- a sweep paying anything other than the key's D is rejected;
-- a reveal is accepted at exactly depth K_C, and its RescueOutputs are spendable under D in
-  the next block;
-- detaching the binding block restores `UNBOUND`, the spent outputs and the pool;
-  re-including the dropped reveal yields the same binding and outputs, and a restart
-  with full replay yields the same state.
+**Fallback.** If no construction meets 8.3 by Phase 1, the commit-reveal rescue of draft
+v0.5 (commit `386c253`, section 8) is the fallback. It needs only SHA3, but it needs
+commits, a maturity delay and a binding state.
+
+### 8.4 Required tests
+
+Written before any consensus code:
+
+- a RECOVERY-path legacy spend before `RECOVERY_ONLY`, or while the activation is below
+  depth K, is rejected;
+- a NORMAL-path legacy spend in `RECOVERY_ONLY` is rejected;
+- a ξ-proof for another ρ, another digest (other outputs, fee or inputs) or another chainId
+  is rejected;
+- a ξ-proof copied from a mempool transaction into a new transaction is rejected;
+- a `keyRef` group whose inputs do not share `spend_pub` is rejected;
+- an output on a non-`ACTIVE` delivery suite is rejected;
+- a block above the verification-work cap is invalid;
+- the same outpoint spent on the NORMAL path and on the RECOVERY path conflicts by
+  nullifier;
+- proof test vectors are verified by two independent implementations, starting from the
+  ξ → ρ vectors in 5.1.
 
 ## 9. Canaries
 
@@ -460,7 +440,7 @@ Consensus rules:
    `rho_out`. Anyone may fund it; the treasury may seed a bounty.
 3. If the block at height h contains a valid spend of a canary output, its primitive
    enters `RECOVERY_ONLY` from h + 1, atomically for all suites on it. Until that block is
-   at depth K the activation is not final and reveals are forbidden.
+   at depth K the activation is not final and RECOVERY-path spends are forbidden.
 4. Manual activation by hard fork remains for breaks the canary does not catch.
 
 ### 9.2 Limits
@@ -482,12 +462,10 @@ t_i is well formed (lattice ZK, e.g. LaZer).
 
 ## 10. Coinbase, DiscretePower and hidden amounts
 
-**Coinbase.** Today coinbase `spendCommit` derives from `signerSpendPub` and a
-deterministic `rho_C`. Option A: coinbase extra tag `0x08` carries the producer's policy
-(70 bytes); consensus requires `primaryKeyHash = H(signerSpendPub)` while ML-DSA is
-`ACTIVE`, and in `RECOVERY_ONLY` accepts any policy on an `ACTIVE` suite (e.g. SLH-DSA),
-bound to the block by the block signature over extra. Option B: keep coinbase legacy and
-rescue it by sweep to D after a binding.
+**Coinbase.** Coinbase stays as it is: `spendCommit` derives from `signerSpendPub` and a
+deterministic `rho_C`. After a break a coinbase output is spent on the RECOVERY path with
+a ξ-proof, like any legacy output, so neither the coinbase format nor its validation
+changes. Extra tag `0x08` stays reserved.
 
 **DiscretePower.** Block signatures are ML-DSA-65 over the DiscretePower digest. Block and
 coinbase validity do not depend on suite state; `RECOVERY_ONLY` restricts spends only, so
@@ -498,10 +476,10 @@ intact. Block signing gets its own registry entry and migration spec.
 **Hidden amounts (Phase 2).** Ownership is orthogonal to amounts. Hidden outputs launch
 with legacy authorization: `spendCommit` over `spend_pub` (suite `0x0001`), with the input
 revealing `authPub` and `rho` under an ML-DSA signature, as the current hidden-amounts
-implementation does. They are therefore covered by ξ-rescue. A reveal or sweep of a hidden
-output must open its amount (or prove it under an independent suite), and the
-RescueOutput carries the plain amount, so a rescue reveals amounts: privacy yields to
-recovery, as it does for delivery. Requiring policy outputs from launch would block
+implementation does. They are therefore covered by the ξ-proof, which replaces only the
+signature. Amounts stay hidden after an ML-DSA break, because the balance and range proofs
+are untouched; only a break of the commitment suite forces amounts open (the turnstile
+below). Requiring policy outputs from launch would block
 hidden amounts on RECOVERABLE (12.1 layer 3); once RECOVERABLE ships, new hidden outputs
 move to policy commitments in a separate change. `discrete-pq-ct-mask-v1` stays separate. Amount commitments get a
 third axis, a commitment suite with the same states; the `alreadyGeneratedCoins` reserve
@@ -521,7 +499,7 @@ framing:
 | RECOVERABLE, normal | 1176 B | ≈ 5401 B |
 | RECOVERABLE or VAULT, recovery | 1176 B | ≈ 16 412 B |
 | VAULT, normal | 1176 B | ≈ 21 673 B |
-| ξ-rescue | — | commit ≈ 32 B (+ PoW in `RECOVERY_ONLY`); reveal ≈ 1984 B + 68 B per outpoint |
+| legacy, RECOVERY path (ξ-proof) | 1176 B | ≈ 2020 B + one proof per `spend_pub` (8.3, ≤ 128 KiB) |
 
 SLH-DSA-192s verification is much slower than ML-DSA-65; vault fee and DoS rules need
 benchmarks. SLH-DSA-SHAKE-192s is recommended (category 3, matching ML-DSA-65, one hash
@@ -529,91 +507,65 @@ family); SHAKE-128s halves the signature (7856 B) at category 1.
 
 ## 12. Open questions
 
-### 12.1 Decided layering (2026-12-16)
+### 12.1 Decided layering (2026-12-17)
 
-Rescue is built in layers, each covering what the previous one cannot:
+Rescue is built in layers:
 
-1. **ξ commit-reveal** (section 8) in the Phase 1 dormant hard fork. It needs only hashes
-   and covers every output back to genesis.
-2. **Wallets commit early by default** (12.2), so in practice no owner is exposed to the
-   reveal race when a break comes.
-3. **RECOVERABLE policy outputs for new coins** (section 6) next. A break then costs one
-   SLH-DSA signature, ξ is never revealed and the key is not burned. Legacy outputs still
-   need layer 1.
+1. **ξ-proof RECOVERY path** (section 8) in the Phase 1 dormant hard fork. It rests on
+   hashes only, covers every output back to genesis and needs nothing from owners before
+   a break.
+2. **RECOVERABLE policy outputs for new coins** (section 6), optional. Recovery then uses
+   an established SLH-DSA signature instead of a young proof system.
 
-A hash-based STARK proof of knowledge of ξ (one transaction, ξ stays secret) stays a
-research item and is not scheduled. Rejected: always-on hybrid ML-DSA + SLH-DSA
-signatures (about 16 KB more per input, forever), stateful hash signatures such as
-XMSS/LMS (state reuse after a wallet restore leaks the key), and any freeze of legacy
-outputs (contradicts "no confiscation").
+Commit-reveal (draft v0.5, `386c253`) is the fallback if no proof system meets 8.3.
+Rejected: always-on hybrid ML-DSA + SLH-DSA signatures (about 16 KB more per input,
+forever), stateful hash signatures such as XMSS/LMS (state reuse after a wallet restore
+leaks the key), and any freeze of legacy outputs (contradicts "no confiscation").
 
-### 12.2 Default early commit
+### 12.2 Before a break
 
-- **Timing.** The wallet adds its rescue commit to its first ordinary outgoing
-  transaction, and again whenever its key set grows past what the last commit covers. An
-  early commit is mature long before any break, so it is the one the wallet reveals, and
-  the first reveal binds for good (8.3). Its destination D must therefore be final too: SLH-DSA key derivation from
-  `discrete-pq-recovery-root-v1` (6.4) and the SINGLE policy encoding (6.1) must be frozen
-  before any wallet commits.
-- **Key coverage.** One root covers the main key and deposit keys `0..N-1`, with N above
-  the wallet's highest used index plus its lookahead window. A key outside every commit
-  needs a new commit, and no earlier commit can exist for it, so a later commit is safe.
-- **Encoding before the fork.** `parseTransactionExtra` has no default case: an unknown
-  tag byte is consumed and parsing resumes at the next byte, so the payload after a bare
-  `0x09` would be read as further tags. Depending on the payload bytes that fails the
-  parse, which drops a real payment id, or invents a fake public key, nonce or payment id.
-  A bare `0x09` therefore must not appear on chain before Phase 1. Before the fork a
-  commit can ride in `TX_EXTRA_NONCE` (`0x02`, length-prefixed, ignored by today's
-  parsers), with its own nonce sub-tag. It must not use sub-tag `0x00`, which is the
-  payment id. Phase 1 then accepts commits found in blocks before the fork, provided the
-  carrier is frozen first. Open: freeze the nonce carrier now and let wallets commit
-  before Phase 1, or wait for a length-prefixed `0x09` that Phase 1 defines.
-- **Cost and privacy.** About 35 bytes in an ordinary transaction, inside the 3200-byte
-  free extra allowance, so no extra fee. The commit is a hash and reveals nothing. It marks
-  a transaction as "made by a committing wallet", which says little once every wallet does
-  it.
+Owners do nothing. A wallet only has to be able to derive ξ from its seed, as every
+reference wallet already does (8.1). There are no early commits and no extra on-chain
+data. SLH-DSA key derivation from `discrete-pq-recovery-root-v1` (6.4) and the SINGLE
+policy encoding (6.1) must be frozen before the Phase 1 release, because wallets start
+receiving to SINGLE addresses at `RECOVERY_ONLY`.
 
-### 12.3 Addresses after a binding
+### 12.3 Addresses after a break
 
-Once a reveal binds `H(spend_pub)` to D, the legacy key is public and dead for normal use.
+ξ stays secret, so a legacy key is not burned: its owner keeps spending it on the RECOVERY
+path, and payments that arrive later are not lost.
 
-- **Payments that arrive later** at the bound key can be swept only to D (8.2 step 5).
-  The sender knows the output's `rho` and can sweep it too, but only to D, so nothing is
-  lost. The fee cap applies.
-- **Account numbers.** An H-I-A-C record keeps pointing at the bound key, because the
-  registry is immutable. Open: should resolution of a bound key return D's address v2, or
-  should wallets refuse to pay it? Either way, nothing may let the bound key's holder change
-  the record (6.5 rule 3).
-- **Wallets** switch receiving to the policy address for D after a reveal, refuse to build
-  outputs to a bound key, and from `RECOVERY_ONLY` onwards refuse to build outputs to any
-  legacy-suite address.
+- **Wallets** switch receiving to their SINGLE address on `0x0101` at `RECOVERY_ONLY` and
+  refuse to build outputs to legacy-suite addresses, because each later spend costs a
+  ξ-proof.
+- **Account numbers.** An H-I-A-C record keeps pointing at the legacy key, because the
+  registry is immutable. Paying it stays safe. Open: should resolution return the
+  owner's SINGLE address instead? Nothing may let anyone but the key's owner change the
+  record (6.5 rule 3).
 
 ### 12.4 Other open questions
 
-- The commit maturity K_C of 8.3 (proposed 6720 blocks, about seven days).
-- Should the binding be keyed on H(spend_pub), as now, or on ρ?
+- The proof system and its parameters (8.3), the verification-work cap per block and the
+  fee weight of a ξ-proof.
 - How `TX_PQ_V2` / transcript v2 map onto the activation table.
 - Final K and the relation to first-seen finality.
-- Coinbase option A or B.
-- RescueOutput fee cap and minimum amount.
 - SLH-DSA-SHAKE-192s or 128s.
 - Do the LaZer/LNP22 parameters for hidden amounts grow the ring degree n? The Anthropic
   result scales along that axis.
 - Ceremony canary (9.3), a canary ladder with reduced (k, l), and whether to add a
   BitMEX-style look-back window before a trigger.
-- Hash-based STARK proof of knowledge of ξ as a future alternative to commit-reveal: no
-  reveal of ξ, one transaction, no prior commit.
 - Inheritance template `0x03`.
 
 ## 13. Roadmap
 
 | Phase | Content | Consensus change |
 |---|---|---|
-| 0 (this branch) | hash-anchor guard and tests (merged in PR #9); this spec; registry scaffolding with every primitive and suite `ACTIVE`; NUMS canary key derivation; rescue commit/reveal and RescueOutput construction as a library with test vectors, not wired into validation | none |
-| 1 | dormant hard fork together with `PQ_TRANSCRIPT_V2_HEIGHT`: registry, `RECOVERY_ONLY`, `TX_RESCUE_COMMIT`/`REVEAL`, RescueOutput `0x12`, RecoveryBinding with commit maturity K_C (8.3), SINGLE on `0x0101`, NUMS canary; consensus work starts after the 8.3 negative tests exist | yes, dormant |
-| 2 | wallet `rescue` command and default early commit (12.2); testnet drill with forced activation; emergency release kit where manual activation is a height choice | none |
-| next | RECOVERABLE policy outputs for new coins (12.1 layer 3) | yes |
-| later | VAULT and GUARDED policy outputs, STARK proof of knowledge of ξ (research), ceremony canary, Phase 2 with commitment suite and turnstile | yes |
+| 0 (this branch) | hash-anchor guard and tests (merged in PR #9); this spec; registry scaffolding with every primitive and suite `ACTIVE`; NUMS canary key derivation; the v0.5 commit/reveal library with test vectors, kept as the fallback and not wired into validation | none |
+| 0.5 | proof-system selection: benchmark the candidates of 8.3 against its rules, an independent verifier, proof test vectors | none |
+| 1 | dormant hard fork together with `PQ_TRANSCRIPT_V2_HEIGHT`: registry, `RECOVERY_ONLY`, the LEGACY RECOVERY path with ξ-proof (8.2), SINGLE on `0x0101`, NUMS canary; consensus work starts after the 8.4 tests exist | yes, dormant |
+| 2 | wallet `rescue` command; testnet drill with forced activation; emergency release kit where manual activation is a height choice | none |
+| next | RECOVERABLE policy outputs for new coins (12.1 layer 2) | yes |
+| later | VAULT and GUARDED policy outputs, ceremony canary, Phase 2 with commitment suite and turnstile | yes |
 
 ## References
 
@@ -622,3 +574,5 @@ Once a reveal binds `H(spend_pub)` to D, the legacy key is public and dead for n
 - BitMEX Research, "Avoiding An Unnecessary Quantum Freeze": https://www.bitmex.com/blog/Avoiding-An-Unnecessary-Quantum-Freeze
 - CIRG, "Initial Assessment of Anthropic's Findings on Lattice Cryptography" (2026-11-30): https://cirg.org
 - Discrete PQ wire format and ownership model: https://docs.discrete.cash
+- Baum et al., "Publicly Verifiable Zero-Knowledge and Post-Quantum Signatures from VOLE-in-the-Head": https://eprint.iacr.org/2023/996
+- Gligoroski, "OneVec: Compact Zero-Knowledge Preimage Proofs for SHA3-256 and Ascon-Hash256": https://eprint.iacr.org/2026/3220
