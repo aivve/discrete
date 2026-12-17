@@ -497,7 +497,7 @@ TEST(WalletLedger, RespectsPerOutputUnlockHeight) {
 // Historical miner outputs carry the original raw lock through a fork and reorg.
 TEST(WalletLedger, HistoricalRewardMaturityAcrossActivationAndReload) {
     Logging::LoggerGroup logger;
-    const auto currency = CurrencyBuilder(logger).compactPqActivationHeight(100)
+    const auto currency = CurrencyBuilder(logger).pqTranscriptV2Height(100)
         .minedMoneyUnlockWindow(10).lockedTxAllowedDeltaBlocks(1).currency();
     const auto owner = derivePqWalletKeys(spendSecret(9, 1));
     const auto sender = derivePqWalletKeys(spendSecret(7, 3));

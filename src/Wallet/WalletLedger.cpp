@@ -460,8 +460,10 @@ bool WalletLedger::isSpendable(const PqWalletOutput& o) const {
   if (o.spent || o.height == UNCONFIRMED_HEIGHT || o.unlockHeight > m_lastScannedHeight) {
     return false;
   }
+  // Mirrors Blockchain::isOutputUnlocked: the reward maturity floor applies from
+  // the transcript-v2 upgrade.
   if (!m_currency || o.height == 0 || o.observedTransfer ||
-      !m_currency->compactPqActive(m_lastScannedHeight == UINT32_MAX ? UINT32_MAX : m_lastScannedHeight + 1)) {
+      (m_lastScannedHeight == UINT32_MAX ? UINT32_MAX : m_lastScannedHeight + 1) < m_currency->pqUpgradeHeights().transcriptV2) {
     return true;
   }
 #ifdef DISCRETE_COMPACT_PQ

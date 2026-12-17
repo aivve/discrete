@@ -67,8 +67,36 @@ when you give `--rpc-bind-port`, so it has no default port on either network.
 discreted --testnet
 simplewallet --testnet --generate-new-wallet alice.wallet
 simplewallet --testnet --wallet-file alice.wallet
-walletd --testnet --config wallet.conf --container-file pay.wallet --generate-container
-walletd --testnet --config wallet.conf --container-file pay.wallet
+```
+
+For `walletd`, create an owner-only `walletd-testnet.conf` before adding any
+secrets. On Linux or macOS, set mode `0600`:
+
+```sh
+(umask 077; touch walletd-testnet.conf) && chmod 600 walletd-testnet.conf
+```
+
+On Windows, restrict the file's permissions to the walletd account. Add the
+following settings and replace the two password placeholders with separate secrets:
+
+```ini
+container-file=pay.wallet
+container-password=replace-with-wallet-password
+bind-address=127.0.0.1
+rpc-user=walletd
+rpc-password=replace-with-rpc-password
+```
+
+Create the wallet offline:
+
+```sh
+walletd --testnet --config walletd-testnet.conf --generate-container
+```
+
+Once the testnet daemon is running, start the authenticated wallet RPC server:
+
+```sh
+walletd --testnet --config walletd-testnet.conf
 ```
 
 Create `wallet.conf` with access restricted to your user. Set `container-password`

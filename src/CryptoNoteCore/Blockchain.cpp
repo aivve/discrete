@@ -1179,6 +1179,17 @@ bool Blockchain::prevalidate_miner_transaction(const Block& b, uint32_t height) 
     logger(ERROR) << "Miner output unlocks before coinbase maturity";
     return false;
   }
+  // Spends are gated by each output's own unlockHeight, not by the transaction's.
+  // From the upgrade a reward output may not unlock before the reward matures.
+  if (height != 0 && height >= m_currency.pqUpgradeHeights().transcriptV2) {
+    for (const auto& o : b.baseTransaction.outputs) {
+      if (o.unlockHeight < b.baseTransaction.unlockHeight) {
+        logger(ERROR, BRIGHT_RED) << "Coinbase output unlocks at " << o.unlockHeight
+          << ", before the reward matures at " << b.baseTransaction.unlockHeight;
+        return false;
+      }
+    }
+  }
   if (!check_outs_overflow(b.baseTransaction)) {
     logger(ERROR, BRIGHT_RED) << "The miner transaction has money overflow in block "
       << get_block_hash(b);
@@ -2042,9 +2053,21 @@ const Blockchain::PqReferencedTx& Blockchain::pqReferencedTx(const Crypto::Hash&
   return cache.emplace(txid, std::move(entry)).first->second;
 }
 
+namespace {
+// Reason the last checkPqInputs call on this thread refused a transaction. The
+// pool reads it right after its own call, on the same thread, to tell the
+// submitter why; thread-local so concurrent checks cannot mix up reasons.
+thread_local std::string t_lastPqInputRejection;
+}
+
+std::string Blockchain::lastInputRejectionReason() const {
+  return t_lastPqInputRejection;
+}
+
 bool Blockchain::checkPqInputs(const Transaction& tx, uint32_t* pmax_used_block_height, uint32_t height) {
   std::lock_guard<decltype(m_blockchain_lock)> lk(m_blockchain_lock);
   if (pmax_used_block_height) *pmax_used_block_height = 0;
+  t_lastPqInputRejection.clear();
   // Discrete: PQ is active from genesis — no height gate needed.
 
   // Which signing transcript applies is a function of the height this
@@ -2067,6 +2090,7 @@ bool Blockchain::checkPqInputs(const Transaction& tx, uint32_t* pmax_used_block_
         !(signing.groupedAuth && signing.useV2)) {
       logger(INFO, BRIGHT_WHITE) << "PQ input check failed (key-reference inputs are not active "
                                     "at this height) for tx " << getObjectHash(tx);
+      t_lastPqInputRejection = "key-reference inputs are not active at this height";
       return false;
     }
   }
@@ -2083,6 +2107,7 @@ bool Blockchain::checkPqInputs(const Transaction& tx, uint32_t* pmax_used_block_
     std::memcpy(&img, &nf, sizeof(img));
     if (m_db.hasSpentKey(img)) {
       logger(DEBUGGING) << "PQ nullifier already spent in blockchain: " << Common::podToHex(nf);
+      t_lastPqInputRejection = "an input is already spent";
       return false;
     }
   }
@@ -2124,6 +2149,7 @@ bool Blockchain::checkPqInputs(const Transaction& tx, uint32_t* pmax_used_block_
   std::string err;
   if (!checkPqTransactionInputs(tx, resolved, parameters::MINIMUM_FEE, nullptr, &err, signing)) {
     logger(INFO, BRIGHT_WHITE) << "PQ input check failed (" << err << ") for tx " << getObjectHash(tx);
+    t_lastPqInputRejection = err;
     return false;
   }
 
@@ -2485,9 +2511,13 @@ bool Blockchain::is_tx_spendheight_unlocked(uint64_t unlockHeight) {
 
 bool Blockchain::isOutputUnlocked(uint64_t unlockHeight, uint32_t originHeight,
                                   uint16_t originSlot, uint32_t spendHeight) {
-  // Old outputs can predate enforcement at creation. Genesis uses its own
-  // treasury schedule. For ordinary rewards enforce the later of both locks.
-  if (originSlot == 0 && originHeight != 0 && m_currency.compactPqActive(spendHeight)) {
+  // A reward created before the upgrade may carry an output lock shorter than
+  // its maturity (consensus did not check it). From the transcript-v2 upgrade a
+  // reward output (slot 0, not genesis, whose treasury batches have their own
+  // schedule) is spendable only once both its own lock and the maturity window
+  // have passed. Same trigger as master, so both agree until the compact fork.
+  if (originSlot == 0 && originHeight != 0 &&
+      spendHeight >= m_currency.pqUpgradeHeights().transcriptV2) {
     const uint64_t maturity = static_cast<uint64_t>(originHeight) + m_currency.minedMoneyUnlockWindow();
     unlockHeight = std::max(unlockHeight, maturity);
   }
@@ -2671,8 +2701,13 @@ bool Blockchain::pushBlock(const Block& blockData, const std::vector<Transaction
   auto longhashTimeStart = std::chrono::steady_clock::now();
   Crypto::Hash proof_of_work = NULL_HASH;
   
+  // Only a block AT a checkpoint height is authenticated by the checkpoint. The
+  // blocks between two checkpoints are not: a later checkpoint is checked only
+  // once its height is reached, so skipping their proof of work and input checks
+  // would let a peer commit forged blocks to the main chain of a syncing node.
   bool isCheckpoint = false;
-  if (!m_checkpoints.check_block(newHeight, blockHash, isCheckpoint)) {
+  if (newHeight != 0 && !m_checkpoints.check_block(newHeight, blockHash, isCheckpoint)) {
+    logger(ERROR, BRIGHT_RED) << "CHECKPOINT VALIDATION FAILED";
     bvc.m_verification_failed = true;
     return false;
   }
@@ -2853,8 +2888,10 @@ bool Blockchain::pushBlock(const Block& blockData, const std::vector<Transaction
         fee = inAmount - outAmount;
       }
 
-      // Only this exact, locally trusted block hash authenticates the body.
-      // A future checkpoint does not authenticate an intermediate tip.
+      // A block whose hash matches a checkpoint has already been verified by the
+      // network. Skip the expensive per-input validation for it alone; a later
+      // checkpoint does not authenticate the blocks before it. Compact PQ
+      // transactions are always validated in full.
       if ((!isCheckpoint || curTx.txType == TX_COMPACT_PQ) &&
           !checkTransactionInputs(block.transactions.back().tx, nullptr, block.height)) {
         logger(INFO, BRIGHT_WHITE) << "Block " << blockHash

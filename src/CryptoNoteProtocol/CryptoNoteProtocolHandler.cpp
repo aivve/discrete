@@ -45,6 +45,7 @@
 #include "CryptoNoteCore/VerificationContext.h"
 #include "CryptoNoteProtocol/SyncPowThreadCount.h"
 #include "P2p/LevinProtocol.h"
+#include "version.h"
 
 #include "crypto/random.h"
 
@@ -400,6 +401,7 @@ int CryptoNoteProtocolHandler::handle_notify_new_block(int command, NOTIFY_NEW_B
   }
   if (bvc.m_verification_failed) {
     logger(Logging::DEBUGGING) << context << "Block verification failed, dropping connection";
+    noteRejectedChain(context, get_current_blockchain_height() + 1);
     m_p2p->drop_connection(context, true);
     return 1;
   }
@@ -746,6 +748,9 @@ int CryptoNoteProtocolHandler::processObjects(CryptoNoteConnectionContext& conte
       const size_t index = nextToSubmit++;
       const Block& sourceBlock = blocks[index].block;
       const uint32_t declaredHeight = get_block_height(sourceBlock);
+      // Chain application skips proof of work only for genesis and for a block
+      // whose hash matches the checkpoint at its height. Every other block,
+      // including those between checkpoints, is checked, so prevalidate it here.
       Crypto::Hash checkpoint;
       if (declaredHeight == 0 || (m_core.tryGetCheckpoint(declaredHeight, checkpoint) &&
                                   get_block_hash(sourceBlock) == checkpoint)) {
@@ -817,6 +822,7 @@ int CryptoNoteProtocolHandler::processObjects(CryptoNoteConnectionContext& conte
     }
     if (bvc.m_verification_failed) {
       logger(Logging::DEBUGGING) << context << "Block verification failed, dropping connection";
+      noteRejectedChain(context, block_entry.block);
       m_p2p->drop_connection(context, true);
       return 1;
     } else if (bvc.m_marked_as_orphaned) {
@@ -1051,6 +1057,7 @@ int CryptoNoteProtocolHandler::doPushLiteBlock(NOTIFY_NEW_LITE_BLOCK::request ar
     }
     if (bvc.m_verification_failed) {
       logger(Logging::DEBUGGING) << context << "Lite block verification failed, dropping connection";
+      noteRejectedChain(context, get_current_blockchain_height() + 1);
       m_p2p->drop_connection(context, true);
       return 1;
     }
@@ -1493,6 +1500,96 @@ void CryptoNoteProtocolHandler::logFinalityFork(const CryptoNoteConnectionContex
     << "sync; if it is behind, check the current tip on the official block explorer and run "
     << "'resync_to_majority --confirm' to rejoin the main chain. "
     << "See: https://docs.discrete.cash/#/operators/finality-recovery";
+}
+
+// ─── Outdated-node warning ───────────────────────────────────────────────────
+//
+// After the network activates an upgrade, a node without it refuses the first
+// block that uses the new rules, drops the peer, reconnects, and does it again,
+// with nothing in its output saying why it never catches up. Raise a warning
+// once this node has refused a longer chain REJECTED_CHAIN_MIN_REJECTIONS times
+// while its own tip stayed put for REJECTED_CHAIN_MIN_STALL_TARGETS block
+// targets. Any progress of our own chain clears it, so a peer that feeds us
+// invalid blocks cannot raise it while honest peers keep us moving.
+namespace {
+const uint32_t REJECTED_CHAIN_MIN_REJECTIONS = 3;
+const uint64_t REJECTED_CHAIN_MIN_STALL_TARGETS = 2;
+const std::chrono::minutes REJECTED_CHAIN_REWARN_INTERVAL(10);
+}
+
+void CryptoNoteProtocolHandler::noteRejectedChain(const CryptoNoteConnectionContext& context, const Block& block) {
+  uint32_t height = get_current_blockchain_height() + 1;
+  if (!block.baseTransaction.inputs.empty() && block.baseTransaction.inputs[0].type() == typeid(BaseInput)) {
+    height = boost::get<BaseInput>(block.baseTransaction.inputs[0]).blockIndex;
+  }
+  noteRejectedChain(context, height);
+}
+
+bool CryptoNoteProtocolHandler::rejectedChainActiveLocked(uint32_t currentTopIndex,
+                                                          std::chrono::steady_clock::time_point now) const {
+  const RejectedChainTracker& t = m_rejectedChain;
+  if (!t.tracking || t.localTopIndex != currentTopIndex || t.rejections < REJECTED_CHAIN_MIN_REJECTIONS) {
+    return false;
+  }
+  const auto minStall = std::chrono::seconds(REJECTED_CHAIN_MIN_STALL_TARGETS * m_currency.difficultyTarget());
+  return now - t.firstRejection >= minStall;
+}
+
+void CryptoNoteProtocolHandler::noteRejectedChain(const CryptoNoteConnectionContext& context, uint32_t blockHeight) {
+  const uint32_t topIndex = get_current_blockchain_height();
+  // Only a peer that claims a longer chain than ours tells us anything here.
+  if (context.m_remote_blockchain_height == 0 || context.m_remote_blockchain_height - 1 <= topIndex) {
+    return;
+  }
+
+  const auto now = std::chrono::steady_clock::now();
+  std::lock_guard<std::mutex> lock(m_rejectedChainMutex);
+  RejectedChainTracker& t = m_rejectedChain;
+  if (!t.tracking || t.localTopIndex != topIndex) {
+    t = RejectedChainTracker();
+    t.tracking = true;
+    t.localTopIndex = topIndex;
+    t.rejectedBlockHeight = blockHeight;
+    t.firstRejection = now;
+  }
+  ++t.rejections;
+  t.peerIps.insert(context.m_remote_ip);
+  t.offeredTopIndex = std::max(t.offeredTopIndex, context.m_remote_blockchain_height - 1);
+  t.rejectedBlockHeight = std::min(t.rejectedBlockHeight, blockHeight);
+
+  if (!rejectedChainActiveLocked(topIndex, now) ||
+      (t.warned && now - t.lastWarning < REJECTED_CHAIN_REWARN_INTERVAL)) {
+    return;
+  }
+  t.warned = true;
+  t.lastWarning = now;
+  const auto stalledMinutes = std::chrono::duration_cast<std::chrono::minutes>(now - t.firstRejection).count();
+  logger(Logging::WARNING, Logging::BRIGHT_RED)
+    << "UPGRADE REQUIRED? Peers offer a longer chain (tip " << t.offeredTopIndex << ") whose block "
+    << t.rejectedBlockHeight << " this node rejects: refused " << t.rejections << " times from "
+    << t.peerIps.size() << (t.peerIps.size() == 1 ? " peer" : " peers") << ", stuck at height " << topIndex
+    << " for " << stalledMinutes << " min. If the network has activated an upgrade, this node is running "
+    << "an outdated version (" << PROJECT_VERSION_LONG << "): install the latest release and restart.";
+}
+
+RejectedChainState CryptoNoteProtocolHandler::getRejectedChainState() const {
+  const uint32_t topIndex = const_cast<CryptoNoteProtocolHandler*>(this)->get_current_blockchain_height();
+  const auto now = std::chrono::steady_clock::now();
+  std::lock_guard<std::mutex> lock(m_rejectedChainMutex);
+  RejectedChainState state;
+  if (!rejectedChainActiveLocked(topIndex, now)) {
+    return state;
+  }
+  const RejectedChainTracker& t = m_rejectedChain;
+  state.active = true;
+  state.localTopIndex = t.localTopIndex;
+  state.rejectedBlockHeight = t.rejectedBlockHeight;
+  state.offeredTopIndex = t.offeredTopIndex;
+  state.rejections = t.rejections;
+  state.peers = static_cast<uint32_t>(t.peerIps.size());
+  state.stalledSeconds = static_cast<uint64_t>(
+    std::chrono::duration_cast<std::chrono::seconds>(now - t.firstRejection).count());
+  return state;
 }
 
 bool CryptoNoteProtocolHandler::addObserver(ICryptoNoteProtocolObserver* observer) {

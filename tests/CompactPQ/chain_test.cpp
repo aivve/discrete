@@ -437,7 +437,7 @@ TEST(CompactChain,ReadinessTracksCanonicalTipAndCheckpoint) {
 
 TEST(CompactChain,RewardMaturityUsesOriginAndSpendHeight) {
   Logging::ConsoleLogger logger(Logging::ERROR);
-  const auto currency = CurrencyBuilder(logger).testnet(true).compactPqActivationHeight(15).currency();
+  const auto currency = CurrencyBuilder(logger).testnet(true).pqTranscriptV2Height(15).currency();
   System::Dispatcher dispatcher;
   Core core(currency, nullptr, logger, dispatcher);
   auto& chain = core.get_blockchain_storage();
