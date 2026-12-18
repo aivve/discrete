@@ -12,7 +12,7 @@ commit-and-open MPC-in-the-head as a comparison.
 | `gen_xi_proof_vectors.py` | generator; stdlib plus `dilithium-py` for full ML-DSA-65 keys |
 | `xi_proof_relation.json` | the relation ρ_key = SHAKE256(ξ ‖ 06 ‖ 05)[0..32]: 3 valid witnesses, 4 cases where no proof may exist |
 | `xi_proof_transcript.json` | the bound context of 8.2: a base context and 6 single-field mutations |
-| `bench_xi_proof.py` | one-core harness: proof bytes, verifier wall time, peak RSS per case |
+| `bench_xi_proof.py` | one-core harness with a strict run contract: proof bytes, CLI and in-process verifier time, peak RSS, block replay |
 
 Regenerate with `python3 -I gen_xi_proof_vectors.py`. The generator asserts every value
 below before it writes anything.
@@ -45,19 +45,54 @@ Each must be rejected.
 
 ## Candidate interface
 
-- **Prover:** reads `{"xi","rho_key","context"}` (hex) on stdin, writes raw proof bytes to
-  stdout, exits non-zero if the witness does not satisfy the relation.
-- **Verifier:** reads `{"rho_key","context","proof"}` (hex) on stdin, prints one JSON line
-  `{"result":"accept"|"reject","stage":"…"}` and exits 0. `stage` says where a reject
-  happened: `decode` or `precheck` for early rejects, `full` for a complete verification.
+All messages are one JSON object on stdin, hex for byte strings.
 
-```
-python3 -I bench_xi_proof.py --prover "./prove" --verifier "./verify" --core 0 --repeat 5 --out results.json
-python3 -I bench_xi_proof.py --selftest
-```
+**Prover**
 
-The self-test runs an insecure toy candidate whose "proof" contains ξ. It only checks the
-harness.
+- `{"op":"prove","xi","rho_key","context"}`: write the raw proof bytes to stdout and exit 0.
+- `{"op":"well_formed_invalid", …}`: same input; write a proof that decodes and reaches the
+  full verifier but must be rejected there (for example, one corrupted response inside a
+  well-formed proof).
+- If the witness does not satisfy the statement, write nothing and exit **2**. Any other
+  non-zero exit is a crash.
+
+**Verifier**
+
+- `{"op":"noop"}`: print `{"result":"noop"}` without verifying anything (start-up cost).
+- `{"op":"verify","rho_key","context","proof"}`: print
+  `{"result":"accept"|"reject","stage":"…","verify_ns":N}`.
+- `{"op":"verify_block","items":[{"rho_key","context","proof"},…]}`: print
+  `{"results":["accept"|"reject",…],"verify_ns":N}`.
+- `stage` says where a reject happened: `decode` or `precheck` for early rejects, `full`
+  for a complete verification. `verify_ns` is the in-process verification time; it is
+  optional but needed for qualification.
+
+## Run contract
+
+A run fails, and the harness exits non-zero, on any of these:
+
+- a missing proof for a valid witness, a missing row or a transcript or block section that
+  could not run;
+- a prover exit other than 0 for a valid witness, or other than 2 (with no output) for an
+  invalid one;
+- a verifier exit other than 0, a response that is not exactly one JSON line with the
+  required keys, an unknown result, or results that differ between repeats;
+- a crash or a timeout (`--timeout`, default 120 s per process);
+- a well-formed invalid proof that is not rejected at stage `full`;
+- any verdict other than the expected one.
+
+`--selftest` runs an insecure toy candidate that must pass, then six broken candidates
+that must each fail the run: a valid prover that exits 3, a verifier that prints accept
+and exits 5, a crash on an invalid witness, two response lines, a well-formed invalid
+proof rejected at decode, and a verifier that hangs.
+
+## Block replay
+
+The harness builds a bounded block of `--block-proofs` items (default 16): half with
+distinct keys, half one key under repeated keyRefs, each with its own digest. It sends
+them in one `verify_block` call and records CLI wall time, in-process time and peak RSS.
+The per-block proof-byte and verification-unit ceilings are not fixed yet (spec 8.2 rule
+5); set `--block-proofs` to the proposed ceiling for the qualifying run.
 
 ## What to report
 
@@ -65,8 +100,11 @@ harness.
   rejects (`decode`, `precheck`) and rejects after full verification are listed
   separately.
 - Prover wall time and peak RSS for the valid cases.
-- The `noop/garbage` row measures process start-up. Subtract it, or also report in-process
-  verifier timings.
+- Raw CLI wall time and in-process `verify_ns` side by side. `startup/noop` measures
+  process start-up alone.
+- The block replay row for both profiles.
+- The SHA3-256 of both fixture files, which the harness records, so everyone runs the same
+  pinned fixture.
 - Host: CPU model, the core used, and `shake256_200k_calls_s`, a one-core SHAKE256
   yardstick, so results from different machines can be compared. Prefer a low-end x86-64
   core with a fixed frequency.
