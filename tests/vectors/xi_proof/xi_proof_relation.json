@@ -1,0 +1,58 @@
+{
+  "spec": "DISCRETE-AUTH-SPEC-001 v0.6 section 8.2",
+  "relation": "rho_key == SHAKE256(xi || 0x06 || 0x05)[0..32], |xi| = 32",
+  "note": "xi || 06 05 is 34 bytes, one SHAKE256 block (rate 136): a single Keccak-f[1600] permutation with SHAKE256 padding (first pad byte 0x1F, final byte 0x80).",
+  "keygen_crosscheck": "dilithium-py key_derive matches the liboqs deposit-key vector of spec 5.1",
+  "valid": [
+    {
+      "id": "valid/dado-fixture",
+      "xi": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "rho_key": "48683d91978e31eb3dddb8b0473482d2b88a5f625949fd8f58a561e696bd4c27",
+      "expect": "accept"
+    },
+    {
+      "id": "valid/spec-5.1-main",
+      "xi": "56e791279e5d6af0ffd876fb54bc739d8ea53c59f15a9bdb3c587c333a92c17a",
+      "rho_key": "05cdbf2bc06e0c0c1e11efd24b4defe7253055512d80479a7a09884c484cea27",
+      "expect": "accept"
+    },
+    {
+      "id": "valid/spec-5.1-deposit-7",
+      "xi": "e7e984ab361ae47440fb5e7842cf5112165c90e1915a4805eea51c669c123d68",
+      "rho_key": "133ac8cf3eff208063bf0705f8e09f74ca32fa26a9943ed93654eb7aefecb10d",
+      "expect": "accept"
+    }
+  ],
+  "invalid": [
+    {
+      "id": "invalid/suffix-0506",
+      "why": "statement is SHAKE256(xi || 05 06): a candidate that swaps the keygen suffix would prove it, a correct one cannot. The correct rho_key for this xi is in correct_rho_key.",
+      "xi": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "rho_key": "33007cb7a851681cf445c941d52a3ccea829d6f486ffcc95e20cc44e98169ae2",
+      "correct_rho_key": "48683d91978e31eb3dddb8b0473482d2b88a5f625949fd8f58a561e696bd4c27",
+      "expect": "no-proof"
+    },
+    {
+      "id": "invalid/sha3-256-padding",
+      "why": "statement is SHA3-256(xi || 06 05): same permutation, padding 0x06 instead of 0x1F. A candidate with SHA3 padding would prove it, a correct one cannot.",
+      "xi": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "rho_key": "cf03122e633e8b4c49e0c7e8f3327ef50a2986d3c4fcb0a9a684b8384c8fcc3a",
+      "correct_rho_key": "48683d91978e31eb3dddb8b0473482d2b88a5f625949fd8f58a561e696bd4c27",
+      "expect": "no-proof"
+    },
+    {
+      "id": "invalid/xi-bit-flip",
+      "why": "witness with bit 0 of byte 0 flipped",
+      "xi": "010102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "rho_key": "48683d91978e31eb3dddb8b0473482d2b88a5f625949fd8f58a561e696bd4c27",
+      "expect": "no-proof"
+    },
+    {
+      "id": "invalid/xi-31-bytes",
+      "why": "31-byte witness; xi is exactly 32 bytes",
+      "xi": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e",
+      "rho_key": "48683d91978e31eb3dddb8b0473482d2b88a5f625949fd8f58a561e696bd4c27",
+      "expect": "no-proof"
+    }
+  ]
+}
