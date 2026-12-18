@@ -1,0 +1,6 @@
+proof size 47018
+prove rc=0 8.0 ms
+verify rc=0 4.66 ms
+bit flips accepted: 0 of 485
+bad witness rc=2 (want 2)
+ALL OK

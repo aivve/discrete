@@ -1,0 +1,9 @@
+/build/
+/test_xi
+/xi_cli
+/test_attack
+/xi_dump
+/mk_cheat
+/ct_prove
+/ct_faest_base
+__pycache__/

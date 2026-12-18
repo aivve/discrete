@@ -80,3 +80,12 @@ mkdir build && cd build && cmake .. -DVOLEITH_BUILD_TESTS=OFF && make xi_voleith
 - **License:** AGPL-3.0. Discrete is LGPL-3.0. Linking this library into the node would
   make the combined binary AGPL. That is a project decision; an independent
   implementation from the FAEST spec would avoid it.
+
+## faest-ref core with a degree-7 Keccak encoding (FAEST v3 EM-192f parameters), faest-ref @ 8ec7ba8
+
+Lives in the tree, not as a patch: `external/xi_faest` (MIT) on top of the vendored, unmodified
+`external/faest-ref`. Build with `external/xi_faest/build.sh`; the adapter is
+`external/xi_faest/xi_cli prove|verify`. Proof 47,018 B, in-process verify median 4.7 ms on the
+2026-12-18 host (results in `../results/2026-12-18/`, write-up in `external/xi_faest/RESULTS.md`
+and `CHECKS-192f.md`). The root key is H3(ξ ‖ μ ‖ 32 fresh random bytes), so the seed-reuse issue
+fixed in the patches above does not arise; `test_attack.c` ports the root-seed recovery test.

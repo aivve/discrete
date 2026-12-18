@@ -1,0 +1,20 @@
+control: real root key recovers xi: yes (attack code works)
+public-only root key H3(0^32||mu)             recovers xi: no
+public-only root key H3(rho_key||mu)          recovers xi: no
+public-only root key H3(0^32||mu||0^32)       recovers xi: no
+public-only root key H3(rho_key||mu||0^32)    recovers xi: no
+    equal bytes by section: c 145/39168(zero 1) c_mult 1/630(zero 0) u_tilde 0/96(zero 0) d 8/1632(zero 0) a1toi 1/144(zero 0) decom 158/5304(zero 145) chall3 1/24(zero 1) iv_pre 0/16(zero 0) ctr 3/4(zero 3)
+same xi, same ctx, fresh randomness: common prefix 0 B, equal bytes 317 of 47018
+    equal bytes by section: c 163/39168(zero 0) c_mult 3/630(zero 0) u_tilde 0/96(zero 0) d 3/1632(zero 0) a1toi 0/144(zero 0) decom 44/5304(zero 25) chall3 1/24(zero 1) iv_pre 0/16(zero 0) ctr 2/4(zero 2)
+different xi, same ctx, SAME randomness: common prefix 0 B, equal bytes 216 of 47018
+    equal bytes by section: c 159/39168(zero 1) c_mult 2/630(zero 1) u_tilde 1/96(zero 0) d 4/1632(zero 0) a1toi 0/144(zero 0) decom 43/5304(zero 25) chall3 1/24(zero 1) iv_pre 1/16(zero 0) ctr 3/4(zero 3)
+same xi, different ctx, SAME randomness: common prefix 0 B, equal bytes 214 of 47018
+same xi, same ctx, same randomness (determinism control): identical=yes
+cheat: flip one xi bit (seg 0 broken)           prove rc=0 verify=reject
+cheat: flip a bit of s3                         prove rc=0 verify=reject
+cheat: flip a bit of s12                        prove rc=0 verify=reject
+cheat: flip a bit of s21                        prove rc=0 verify=reject
+cheat: flip a bit of s22                        prove rc=0 verify=reject
+cheat: valid trace of another xi, claimed rho   prove rc=0 verify=reject
+cheat-path control (no tamper): prove rc=0 verify=accept
+ALL OK
