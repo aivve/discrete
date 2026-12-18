@@ -175,6 +175,7 @@ PqSigningContext pqSigningContextForHeight(uint32_t height, const PqUpgradeHeigh
 //  - intra-tx nullifier uniqueness
 //  - balance: sum(referenced amounts) == sum(output amounts) + fee, fee >= 0
 //  - fee >= pqTxFeeFloor(minFee, extra size): flat minimum + tx_extra surcharge
+//    (TX_PQ_RECOVERY: pqRecoveryFeeFloor, which adds a per-proof fee)
 //  - key references: none unless signing.groupedAuth (and useV2); each names an
 //    earlier key-carrying input holding the same key. Checked first, before any
 //    per-input hashing.

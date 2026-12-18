@@ -66,6 +66,7 @@ struct CryptoNoteConnectionContext {
   // peer nothing, so the imbalance is metered and the connection is dropped once
   // it goes past parameters::FREE_REG_PEER_WORK_BUDGET.
   uint64_t m_wasted_proof_work = 0;
+  uint64_t m_wasted_xi_proof_work = 0;  // full recovery xi-proof verifications that landed nothing
 };
 
 inline std::string get_protocol_state_string(CryptoNoteConnectionContext::state s) {

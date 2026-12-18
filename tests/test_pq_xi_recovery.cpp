@@ -470,6 +470,7 @@ TEST_F(PqXiRecoveryProof, WalletRescueSweepsUpToFourKeyGroups) {
   EXPECT_EQ(r.transaction.tx.pqXiProofs.size(), P::MAX_XI_PROOFS_PER_TX);
   EXPECT_EQ(r.selected.size(), 5u);       // 2 primary + deposits 1..3
   EXPECT_EQ(r.remainingInputs, 2u);       // deposits 4 and 5 wait for the next rescue
+  EXPECT_GE(r.fee, P::pqRecoveryFeeFloor(P::MINIMUM_FEE, 0, P::MAX_XI_PROOFS_PER_TX));
 
   Built b;
   b.tx = r.transaction.tx;
@@ -495,6 +496,73 @@ TEST_F(PqXiRecoveryProof, ProofsAreRandomizedForTheSameContext) {
   EXPECT_LE(same, 64u);
   EXPECT_TRUE(CryptoPQ::xiProofVerify(a.pub, ctx, p.data(), p.size()));
   EXPECT_TRUE(CryptoPQ::xiProofVerify(a.pub, ctx, q.data(), q.size()));
+}
+
+// --- Phase-1 hardening: fee weight, bad-proof cache, self-test -------------------
+
+TEST(PqXiRecoveryFee, EachProofAddsToTheFloor) {
+  const uint64_t m = P::MINIMUM_FEE;
+  EXPECT_EQ(P::pqRecoveryFeeFloor(m, 0, 0), P::pqTxFeeFloor(m, 0));
+  EXPECT_EQ(P::pqRecoveryFeeFloor(m, 0, 1), P::pqTxFeeFloor(m, 0) + m * P::XI_PROOF_FEE_UNITS);
+  EXPECT_EQ(P::pqRecoveryFeeFloor(m, 0, 4), P::pqTxFeeFloor(m, 0) + 4 * m * P::XI_PROOF_FEE_UNITS);
+  EXPECT_EQ(P::pqRecoveryFeeFloor(m, 4096, 2) - P::pqTxFeeFloor(m, 4096), 2 * m * P::XI_PROOF_FEE_UNITS);
+}
+
+TEST_F(PqXiRecoveryProof, ConsensusFloorChargesPerProof) {
+  REQUIRE_XI_BACKEND();
+  const uint64_t m = P::MINIMUM_FEE;
+  const uint64_t oldFloor = P::pqTxFeeFloor(m, 0);
+  const uint64_t newFloor = P::pqRecoveryFeeFloor(m, 0, 2);
+  ASSERT_GT(newFloor, oldFloor);
+  auto acceptedWithMinFee = [&](uint64_t fee) {
+    const Built tx = buildRecovery({fundedBy(a.pub, 100000, 1), fundedBy(b.pub, 100000, 2)}, {&a, &b}, fee);
+    std::vector<Crypto::Hash> nullifiers;
+    std::string err;
+    return checkPqTransactionSemantic(tx.tx, &err) &&
+           checkPqTransactionInputs(tx.tx, tx.resolved, m, &nullifiers, &err, recoveryContext());
+  };
+  EXPECT_FALSE(acceptedWithMinFee(oldFloor));     // the flat floor no longer covers two proofs
+  EXPECT_FALSE(acceptedWithMinFee(newFloor - 1));
+  EXPECT_TRUE(acceptedWithMinFee(newFloor));
+}
+
+TEST_F(PqXiRecoveryProof, SelfTestPasses) {
+  REQUIRE_XI_BACKEND();
+  EXPECT_TRUE(CryptoPQ::xiProofSelfTest());
+  EXPECT_EQ(CryptoPQ::xiProofSize(), 47018u);
+}
+
+TEST_F(PqXiRecoveryProof, KnownBadProofsAreRejectedFromTheCacheWithoutRework) {
+  REQUIRE_XI_BACKEND();
+  CryptoPQ::Hash256 digest{};
+  digest[0] = 0x42;
+  const std::vector<uint8_t> ctx = CryptoPQ::xiProofContext(chainA(), a.pub, 0, digest);
+  std::vector<uint8_t> proof = CryptoPQ::xiProofProve(a.xi, a.pub, ctx);
+
+  uint64_t before = CryptoPQ::xiProofVerificationCount();
+  EXPECT_TRUE(CryptoPQ::xiProofVerify(a.pub, ctx, proof.data(), proof.size()));
+  EXPECT_TRUE(CryptoPQ::xiProofVerify(a.pub, ctx, proof.data(), proof.size()));
+  EXPECT_EQ(CryptoPQ::xiProofVerificationCount() - before, 2u);  // valid proofs are never cached
+
+  proof[proof.size() / 3] ^= 0x10;
+  before = CryptoPQ::xiProofVerificationCount();
+  EXPECT_FALSE(CryptoPQ::xiProofVerify(a.pub, ctx, proof.data(), proof.size()));
+  EXPECT_EQ(CryptoPQ::xiProofVerificationCount() - before, 1u);
+  EXPECT_FALSE(CryptoPQ::xiProofVerify(a.pub, ctx, proof.data(), proof.size()));
+  EXPECT_FALSE(CryptoPQ::xiProofVerify(a.pub, ctx, proof.data(), proof.size()));
+  EXPECT_EQ(CryptoPQ::xiProofVerificationCount() - before, 1u);  // replays hit the cache
+
+  // The same bytes under another context are a different question: full verify.
+  digest[0] = 0x43;
+  const std::vector<uint8_t> ctx2 = CryptoPQ::xiProofContext(chainA(), a.pub, 0, digest);
+  before = CryptoPQ::xiProofVerificationCount();
+  EXPECT_FALSE(CryptoPQ::xiProofVerify(a.pub, ctx2, proof.data(), proof.size()));
+  EXPECT_EQ(CryptoPQ::xiProofVerificationCount() - before, 1u);
+
+  // Wrong length is refused before any work.
+  before = CryptoPQ::xiProofVerificationCount();
+  EXPECT_FALSE(CryptoPQ::xiProofVerify(a.pub, ctx, proof.data(), proof.size() - 1));
+  EXPECT_EQ(CryptoPQ::xiProofVerificationCount(), before);
 }
 
 int main(int argc, char** argv) {

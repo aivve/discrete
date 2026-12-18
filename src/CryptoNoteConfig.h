@@ -274,6 +274,15 @@ const uint32_t PQ_RECOVERY_ACTIVATION_DEPTH                 = 2 * CRYPTONOTE_FIN
 const uint64_t MAX_XI_PROOF_SIZE                            = 64 * 1024;
 const uint64_t MAX_XI_PROOFS_PER_TX                         = 4;
 const uint64_t MAX_XI_PROOFS_PER_BLOCK                      = 64;
+// Fee weight of one xi-proof (spec 8.2 rule 5: fees weighted by verification
+// units). A suite-0x0102 proof is ~47 KB and costs ~7 ms to verify on AVX2 (an
+// ML-DSA-65 input is ~5 KB and ~0.1 ms), so a flat per-transaction fee would let
+// a few cheap transactions crowd the recovery capacity of every block right when
+// it matters. Each proof adds XI_PROOF_FEE_UNITS x minFee to the floor.
+const uint64_t XI_PROOF_FEE_UNITS                           = 5;
+inline uint64_t pqRecoveryFeeFloor(uint64_t minFee, uint64_t extraSize, uint64_t proofs) {
+  return pqTxFeeFloor(minFee, extraSize) + minFee * XI_PROOF_FEE_UNITS * proofs;
+}
 
 // Node-local anti-DoS, not consensus. Verifying a registration proof costs a
 // memory-hard yespower evaluation, so a proof that has already failed is
@@ -287,6 +296,13 @@ const size_t   FREE_REG_BAD_PROOF_CACHE_SIZE                = 8192;
 // the connection is dropped. A well-behaved peer relays proofs that verify, and
 // verified proofs do not count against the budget — only wasted work does.
 const size_t   FREE_REG_PEER_WORK_BUDGET                    = 32;
+
+// How many full xi-proof verifications one peer may cause, with nothing landing
+// in the pool, before the connection is dropped. One proof costs ~7 ms (AVX2) to
+// ~95 ms (portable C) to verify, a recovery transaction carries up to four, and
+// an all-zero proof of the right length takes the full time to reject. Known-bad
+// proofs are cached, so replays cost nothing and are not counted.
+const size_t   XI_PROOF_PEER_WORK_BUDGET                    = 8;
 
 // ─── DiscretePower (signature-tape proof of work) ────────────────────────────
 // Consensus PoW. Every candidate carries exactly one ML-DSA-65 signature which is

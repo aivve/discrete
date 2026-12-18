@@ -502,9 +502,12 @@ bool checkPqTransactionInputs(const Transaction& tx,
 
   // Fee floor: flat minFee plus the tx_extra surcharge. Input/output counts and
   // total size are independently consensus-capped; the free-form tx_extra field
-  // is the only component with a separate surcharge.
+  // is the only component with a separate surcharge. A recovery transaction also
+  // pays per xi-proof (pqRecoveryFeeFloor).
   if (minFee != 0) {
-    uint64_t floor = parameters::pqTxFeeFloor(minFee, tx.extra.size());
+    uint64_t floor = recovery
+        ? parameters::pqRecoveryFeeFloor(minFee, tx.extra.size(), tx.pqXiProofs.size())
+        : parameters::pqTxFeeFloor(minFee, tx.extra.size());
     if (fee < floor) {
       return fail(error, "fee below minimum");
     }

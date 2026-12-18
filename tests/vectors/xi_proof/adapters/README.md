@@ -53,6 +53,10 @@ env RAYON_NUM_THREADS=1 target/release/xi_binius <log_inv_rate>   # JSON on stdi
 
 ## libtalos_voleith (VOLE-in-the-head, FAEST v3 CRT prover), TalosLogic/libtalos_voleith @ f5cd17b
 
+Kept as a harness record. It is no longer the node's backend: the node now builds
+`external/xi_faest` on the vendored faest-ref (MIT), see
+`docs/auth-resilience/PHASE-1-IMPLEMENTATION.md`.
+
 ```
 git clone https://github.com/TalosLogic/libtalos_voleith && cd libtalos_voleith && git checkout f5cd17b
 git submodule update --init --recursive

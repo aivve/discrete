@@ -27,12 +27,15 @@
 // bound context below, so it authorizes exactly one key group of one
 // transaction on one network.
 //
-// The proof system is a pluggable backend. The only backend so far is
-// VOLE-in-the-head (libtalos_voleith, FAEST v3 CRT prover, em_192f_v3), built
-// when CMake is given DISCRETE_XI_PROOF_VOLEITH_DIR. Without a backend,
-// xiProofBackendAvailable() is false, every verification fails and proving
-// throws: a node built that way rejects recovery transactions, which is only
-// acceptable while RECOVERY_ONLY is unscheduled.
+// The proof system is a pluggable backend. The backend is external/xi_faest:
+// VOLE-in-the-head on the vendored faest-ref (FAEST v3, EM-192f, MIT), built by
+// default when meson and ninja are found (DISCRETE_XI_PROOF_FAEST,
+// DISCRETE_XI_FAEST_FIELDS). Without a backend, or on a CPU that cannot run the
+// field code it was built with, xiProofBackendAvailable() is false, every
+// verification fails and proving throws: a node built that way rejects recovery
+// transactions, which is only acceptable while RECOVERY_ONLY is unscheduled. The
+// daemon refuses to start with RECOVERY_ONLY scheduled unless the backend is
+// available and xiProofSelfTest() passes.
 
 #include <cstddef>
 #include <cstdint>
@@ -51,6 +54,14 @@ constexpr std::size_t kXiProofContextBytes = kXiProofDomainBytes + 2 + 32 + 32 +
 
 // True when this binary carries a xi-proof backend.
 bool xiProofBackendAvailable() noexcept;
+// Proof length of the built backend (0 without one). Exact: other lengths reject.
+std::size_t xiProofSize() noexcept;
+// Full xi-proof verifications run on this thread (cache hits not counted). The
+// P2P layer charges peers for verifications that land nothing in the pool.
+uint64_t xiProofVerificationCount() noexcept;
+// Prove and verify a throwaway proof, and check it rejects another context and a
+// flipped bit. The daemon runs it at startup when the recovery path is scheduled.
+bool xiProofSelfTest() noexcept;
 // Human-readable backend name and parameter set, or "none".
 const char* xiProofBackendName() noexcept;
 

@@ -18,7 +18,9 @@ still open. The code was written ahead of those two items at the lead developer'
 | Semantic: no ML-DSA signatures on a recovery transaction; proofs equal to key groups; at most `MAX_XI_PROOFS_PER_TX` (4) key groups; each proof 1..64 KiB; no proofs on normal transfers. | `checkPqTransactionSemantic` |
 | Inputs, in order: structure and key references; every input's `spend_commit` opened under the exact key; nullifiers; balance; fee; only then the ξ-proofs. Each proof's bound context is `discrete-pq-xi-proof-v1 ‖ LE16(0x0102) ‖ chainId ‖ SHA3-256(spend_pub) ‖ LE32(keyRef) ‖ digest`, where the digest is the group's transcript-v2 signing digest (it binds txType, every input, every output, the fee, the chain and the input index). | `checkPqTransactionInputs`, `crypto_pq/PqXiProof.*` |
 | Block ceiling: at most `MAX_XI_PROOFS_PER_BLOCK` (64) proofs per block, checked before the block's transactions are verified; the block template respects it. | `Blockchain::pushBlock`, `TransactionPool` template filter |
-| Backend: suite 0x0102 is pluggable. The only backend is VOLE-in-the-head (libtalos_voleith, FAEST v3 CRT prover, `em_192f_v3`), compiled when CMake gets `DISCRETE_XI_PROOF_VOLEITH_DIR`. Without it, every recovery spend is refused and building one throws. The daemon logs which backend it has. | `src/CMakeLists.txt`, `crypto_pq/backend/xi_voleith_shim.c` |
+| Backend: suite 0x0102 is pluggable. The backend is `external/xi_faest`: VOLE-in-the-head on the vendored faest-ref (FAEST v3, EM-192f, degree-7 QuickSilver for Keccak-f, MIT). Proofs are exactly 47,018 bytes. It is built by default (`DISCRETE_XI_PROOF_FAEST=ON`) when meson and ninja are found; `DISCRETE_XI_FAEST_FIELDS` picks the field code (`avx2` on x86-64, `neon` on aarch64, else `u64`). An AVX2 build checks the CPU at run time and reports the backend unusable on a CPU without AVX2 and PCLMUL. Without a usable backend, every recovery spend is refused and building one throws. The daemon logs the backend, and refuses to start when RECOVERY_ONLY is scheduled unless the backend is usable and a prove/verify/reject self-test passes. | `src/CMakeLists.txt`, `crypto_pq/PqXiProof.cpp`, `Daemon.cpp` |
+| Fee: a recovery transaction pays `pqTxFeeFloor` plus `XI_PROOF_FEE_UNITS` (5) × minFee per proof (spec 8.2 rule 5). Consensus, in the same fee check as every PQ transfer; the wallet's rescue pays it. | `pqRecoveryFeeFloor`, `checkPqTransactionInputs`, `buildPqRescue` |
+| Relay (node-local): a rejected proof is remembered by SHA3-256(context ‖ proof) in a 4096-entry FIFO, so a replay costs one hash. Each full verification is counted per thread; a peer whose recovery transactions cost more than `XI_PROOF_PEER_WORK_BUDGET` (8) full verifications without landing in the pool is dropped. | `crypto_pq/PqXiProof.cpp`, `CryptoNoteProtocolHandler.cpp` |
 
 ## Wallet
 
@@ -47,30 +49,34 @@ on SLH-DSA are not needed for recovery to work.
 3. **Not built yet:** policy outputs and SINGLE on `0x0101`, the suite registry entry for
    `0x0102` (activation is by height only), NUMS canary auto-activation (manual height
    only), and a separate H_wire gate (the wire form ships with the software).
-4. **Relay budgets.** An invalid proof costs about 22 ms to reject and pays no fee. The
-   pool's existing rules apply, but per-peer verification budgets (spec 8.2 rule 7) are
-   still to do. **Do this before any activation.**
+4. **Verification speed off AVX2.** Measured on one core: AVX2 build 6.6 ms to verify
+   (4.6 ms with `-march=native`), SSE2 build 67 ms, portable `u64` build 93 ms. Spec 8.3
+   targets 50 ms, so nodes on CPUs without AVX2 miss it by 1.3–1.9×. `xi_qs.c` calls the
+   field functions directly, so faest-ref's runtime dispatch (`fields=auto`) cannot be
+   used yet; a node picks one field backend at build time. **Add runtime dispatch, or
+   budget block verification for the portable speed, before any activation.** A full
+   block of `MAX_XI_PROOFS_PER_BLOCK` (64) proofs takes about 0.4 s to verify on AVX2
+   and about 6 s on the portable build.
 5. **Reorgs across the activation height** are not yet covered by a test.
 
 ## License
 
-libtalos_voleith is AGPL-3.0. A binary built with the backend is subject to the AGPL.
-Before mainnet: accept that, or replace the backend with an implementation written from
-the FAEST specification. The backend also needs the root-seed patch in
-`tests/vectors/xi_proof/adapters/voleith`; without it a verifier can read ξ.
+faest-ref is MIT, vendored unmodified (`external/faest-ref/UPSTREAM.md`). The earlier
+libtalos_voleith backend (AGPL-3.0) is no longer built into the node; its harness adapter
+is kept under `tests/vectors/xi_proof/adapters/voleith` as a record.
 
 ## Tests
 
 | Test | Coverage |
 |---|---|
-| `PqXiRecoveryTests` (20) | schedule and gating, including K−1/K; Currency ordering rules; wire round trip; parser bounds; hash covers the proofs; semantic rules and the 4-group cap; the v2/grouping requirement; with a backend: honest acceptance; wrong seed; other network; changed outputs or fee; a proof moved to another transaction; swapped key groups; a second full key with the same prefix; an output that does not open is refused before any proof; corrupted and truncated proofs; proof randomization; wallet rescue selection. Without a backend the proof tests skip and a recovery spend must be refused. |
+| `PqXiRecoveryTests` (24) | schedule and gating, including K−1/K; Currency ordering rules; wire round trip; parser bounds; hash covers the proofs; semantic rules and the 4-group cap; the v2/grouping requirement; with a backend: honest acceptance; wrong seed; other network; changed outputs or fee; a proof moved to another transaction; swapped key groups; a second full key with the same prefix; an output that does not open is refused before any proof; corrupted and truncated proofs; proof randomization; wallet rescue selection and its fee; the per-proof consensus fee floor; the bad-proof cache and the verification counter; the self-test. Without a backend the proof tests skip and a recovery spend must be refused. |
 | `PqChainTests`, recovery drill | a live Core with forced activation: a normal spend before RECOVERY_ONLY is admitted and mined; from activation the normal path is refused in the pool and in a block; a recovery spend is refused at activation and at K−1, then admitted and mined at K; a double spend is refused; a moved proof is refused. |
 
 Build with the backend:
 
 ```
-# libtalos_voleith at f5cd17b, submodules initialised, Discrete patch applied, built in build/
-cmake -S . -B build -DBUILD_TESTS=ON -DDISCRETE_XI_PROOF_VOLEITH_DIR=/path/to/libtalos_voleith
+# needs meson >= 1.1 and ninja on PATH; the backend is on by default
+cmake -S . -B build -DBUILD_TESTS=ON
 cmake --build build --target PqXiRecoveryTests PqChainTests
 ```
 

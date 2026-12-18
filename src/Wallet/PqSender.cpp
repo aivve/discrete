@@ -415,7 +415,9 @@ PqRescueResult buildPqRescue(const std::vector<PqSpendInput>& available,
     if (total + in.amount < total) throw std::runtime_error("buildPqRescue: amount overflow");
     total += in.amount;
   }
-  r.fee = req.explicitFee != 0 ? req.explicitFee : P::pqTxFeeFloor(P::MINIMUM_FEE, 0);
+  // One xi-proof per key group; each proof carries its own fee (consensus floor).
+  const uint64_t floor = P::pqRecoveryFeeFloor(P::MINIMUM_FEE, 0, groups.size());
+  r.fee = std::max(req.explicitFee, floor);
   if (total <= r.fee) {
     throw PqSendError(PqSendErrorCode::InsufficientFunds, "rescued outputs do not cover the fee");
   }

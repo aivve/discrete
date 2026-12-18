@@ -302,6 +302,21 @@ int main(int argc, char* argv[])
     // First-seen finality is a node-local fork-choice rule enforced from genesis
     // by CRYPTONOTE_FINALITY_DEPTH — not a runtime option. See CryptoNoteConfig.h.
     logger(INFO) << "xi-proof backend (auth-resilience RECOVERY path): " << CryptoPQ::xiProofBackendName();
+    // A node that cannot verify xi-proofs would reject every recovery spend and
+    // fork itself off once RECOVERY_ONLY is scheduled. Refuse to start instead,
+    // and run a prove/verify/reject self-test so a broken build fails loudly here.
+    if (currency.pqUpgradeHeights().recoveryOnly != 0xFFFFFFFFu) {
+      if (!CryptoPQ::xiProofBackendAvailable()) {
+        logger(ERROR, BRIGHT_RED) << "RECOVERY_ONLY is scheduled but this build has no usable xi-proof backend ("
+                                  << CryptoPQ::xiProofBackendName() << "). Refusing to start.";
+        return 1;
+      }
+      if (!CryptoPQ::xiProofSelfTest()) {
+        logger(ERROR, BRIGHT_RED) << "xi-proof self-test failed. Refusing to start.";
+        return 1;
+      }
+      logger(INFO) << "xi-proof self-test passed";
+    }
     logger(INFO) << "First-seen finality: reorganizations deeper than "
                  << CryptoNote::parameters::CRYPTONOTE_FINALITY_DEPTH
                  << " blocks are rejected by every node (outside checkpoint zones).";

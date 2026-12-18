@@ -43,6 +43,7 @@
 #include "CryptoNoteCore/VerificationContext.h"
 #include "CryptoNoteProtocol/SyncPowThreadCount.h"
 #include "P2p/LevinProtocol.h"
+#include "crypto_pq/PqXiProof.h"
 #include "version.h"
 
 #include "crypto/random.h"
@@ -433,8 +434,10 @@ int CryptoNoteProtocolHandler::handle_notify_new_transactions(int command, NOTIF
                         << " as " << (arg.stem ? "stem" : "fluff");
       CryptoNote::tx_verification_context tvc = boost::value_initialized<decltype(tvc)>();
       const uint64_t proofWorkBefore = CryptoNote::freeRegPowEvaluationCount();
+      const uint64_t xiWorkBefore = CryptoPQ::xiProofVerificationCount();
       m_core.handle_incoming_tx(transactionBinary, tvc, false);
       const uint64_t proofWorkSpent = CryptoNote::freeRegPowEvaluationCount() - proofWorkBefore;
+      const uint64_t xiWorkSpent = CryptoPQ::xiProofVerificationCount() - xiWorkBefore;
       if (tvc.m_verification_failed) {
         logger(Logging::DEBUGGING) << context << "Transaction verification failed";
       }
@@ -448,6 +451,20 @@ int CryptoNoteProtocolHandler::handle_notify_new_transactions(int command, NOTIF
           logger(Logging::WARNING, Logging::BRIGHT_YELLOW) << context
             << "peer spent " << context.m_wasted_proof_work
             << " registration-proof verifications with nothing to show for them, dropping";
+          m_p2p->drop_connection(context, true);
+          return 1;
+        }
+      }
+      // Same for recovery xi-proofs: each full verification costs milliseconds of
+      // CPU, so a peer that keeps sending recovery transactions that do not land
+      // in the pool is dropped after a small node-local budget. Rejections served
+      // from the bad-proof cache do not count, since they cost nothing.
+      if (xiWorkSpent != 0 && !tvc.m_added_to_pool) {
+        context.m_wasted_xi_proof_work += xiWorkSpent;
+        if (context.m_wasted_xi_proof_work > CryptoNote::parameters::XI_PROOF_PEER_WORK_BUDGET) {
+          logger(Logging::WARNING, Logging::BRIGHT_YELLOW) << context
+            << "peer spent " << context.m_wasted_xi_proof_work
+            << " recovery-proof verifications with nothing to show for them, dropping";
           m_p2p->drop_connection(context, true);
           return 1;
         }

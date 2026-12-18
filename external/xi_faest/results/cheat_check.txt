@@ -1,0 +1,10 @@
+OK  cheat: xi bit                 C=rej Py=rej (chall_3 mismatch)
+OK  cheat: s3 bit                 C=rej Py=rej (chall_3 mismatch)
+OK  cheat: s12 bit                C=rej Py=rej (chall_3 mismatch)
+OK  cheat: s21 bit                C=rej Py=rej (chall_3 mismatch)
+OK  cheat: s22 bit                C=rej Py=rej (chall_3 mismatch)
+OK  cheat: trace of another xi    C=rej Py=rej (chall_3 mismatch)
+OK  honest proof accepted by both
+OK  mutated verifier (round constant 21 changed) rejects honest proof
+OK  mutated verifier (rotation offset changed) rejects honest proof
+ALL OK
