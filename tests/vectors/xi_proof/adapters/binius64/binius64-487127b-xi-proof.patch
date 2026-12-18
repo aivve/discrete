@@ -1,0 +1,187 @@
+diff --git a/crates/examples/src/bin/xi_binius.rs b/crates/examples/src/bin/xi_binius.rs
+new file mode 100644
+index 00000000..900229e1
+--- /dev/null
++++ b/crates/examples/src/bin/xi_binius.rs
+@@ -0,0 +1,168 @@
++// Discrete xi-proof adapter for Binius64 (ZK config: inner BaseFold proof wrapped by
++// Spartan, "Iron Spartan"), for tests/vectors/xi_proof in aivve/discrete.
++//
++//   xi_binius [log_inv_rate]          (JSON request on stdin)
++//
++// Relation (spec v0.6, 8.2): rho_key = SHAKE256(xi || 06 || 05)[0..32].
++// Private: xi as 4 little-endian 64-bit words. Public (inout): rho_key as 4 words.
++// The circuit fixes the SHAKE256 padding (bytes 32..34 = 06 05 1F, byte 135 |= 0x80),
++// runs one Keccak-f[1600] and asserts lanes 0..3 equal rho_key. The 8.2 bound context
++// is the signed message of prove_sig / verify_sig (signature of knowledge).
++use std::{
++	array,
++	io::{Read, Write},
++	time::Instant,
++};
++
++use anyhow::{Result, anyhow};
++use binius_circuits::keccak::permutation::keccak_f1600;
++use binius_core::word::Word;
++use binius_examples::{StdZKProver, StdZKVerifier, check_proof_zk, create_proof_zk, setup_zk};
++use binius_frontend::{CircuitBuilder, Wire};
++
++const CONTEXT_BYTES: usize = 23 + 2 + 32 + 32 + 4 + 32;
++
++struct Relation {
++	circuit: binius_frontend::Circuit,
++	xi: [Wire; 4],
++	rho: [Wire; 4],
++}
++
++fn build() -> Relation {
++	let b = CircuitBuilder::new();
++	let xi: [Wire; 4] = array::from_fn(|_| b.add_witness());
++	let rho: [Wire; 4] = array::from_fn(|_| b.add_inout());
++	let mut state: [Wire; 25] = array::from_fn(|i| match i {
++		0..=3 => xi[i],
++		4 => b.add_constant(Word(0x1F0506)),
++		16 => b.add_constant(Word(0x8000_0000_0000_0000)),
++		_ => b.add_constant(Word(0)),
++	});
++	keccak_f1600(&b, &mut state);
++	for i in 0..4 {
++		b.assert_eq(format!("rho_key[{i}]"), state[i], rho[i]);
++	}
++	Relation { circuit: b.build(), xi, rho }
++}
++
++fn words(bytes: &[u8]) -> [u64; 4] {
++	array::from_fn(|i| u64::from_le_bytes(bytes[8 * i..8 * i + 8].try_into().unwrap()))
++}
++
++fn field<'a>(req: &'a str, key: &str, from: usize) -> Option<(&'a str, usize)> {
++	let pat = format!("\"{key}\"");
++	let k = req[from..].find(&pat)? + from;
++	let c = req[k + pat.len()..].find(':')? + k + pat.len();
++	let q1 = req[c + 1..].find('"')? + c + 1;
++	let q2 = req[q1 + 1..].find('"')? + q1 + 1;
++	Some((&req[q1 + 1..q2], q2 + 1))
++}
++
++fn hex(s: &str) -> Option<Vec<u8>> {
++	hex::decode(s).ok()
++}
++
++/// Public values for verification: rho_key only, no witness.
++fn inout_for(rel: &Relation, rho: &[u8]) -> binius_core::constraint_system::ValueVec {
++	let mut f = rel.circuit.new_witness_filler();
++	for (w, v) in rel.rho.iter().zip(words(rho)) {
++		f[*w] = Word(v);
++	}
++	f.into_value_vec()
++}
++
++fn verify_one(rel: &Relation, v: &StdZKVerifier, rho: &str, ctx: &str, proof: &str) -> (&'static str, &'static str) {
++	let (Some(rho), Some(ctx)) = (hex(rho), hex(ctx)) else { return ("reject", "precheck") };
++	if rho.len() != 32 || ctx.len() != CONTEXT_BYTES {
++		return ("reject", "precheck");
++	}
++	let Some(proof) = hex(proof) else { return ("reject", "decode") };
++	if proof.is_empty() {
++		return ("reject", "decode");
++	}
++	let vv = inout_for(rel, &rho);
++	match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check_proof_zk(v, &vv, proof, Some(&ctx)))) {
++		Ok(Ok(())) => ("accept", "full"),
++		_ => ("reject", "full"),
++	}
++}
++
++fn main() -> Result<()> {
++	let log_inv_rate: usize = std::env::args().nth(1).map(|s| s.parse().unwrap()).unwrap_or(1);
++	let mut req = String::new();
++	std::io::stdin().read_to_string(&mut req)?;
++	let op = field(&req, "op", 0).ok_or(anyhow!("op"))?.0.to_string();
++	if op == "noop" {
++		println!("{{\"result\":\"noop\"}}");
++		return Ok(());
++	}
++	let rel = build();
++	let cs = rel.circuit.constraint_system().clone();
++
++	match op.as_str() {
++		"prove" | "well_formed_invalid" => {
++			let xi = hex(field(&req, "xi", 0).ok_or(anyhow!("xi"))?.0).unwrap_or_default();
++			let rho = hex(field(&req, "rho_key", 0).ok_or(anyhow!("rho"))?.0).unwrap_or_default();
++			let ctx = hex(field(&req, "context", 0).ok_or(anyhow!("ctx"))?.0).unwrap_or_default();
++			if xi.len() != 32 || rho.len() != 32 {
++				std::process::exit(2);
++			}
++			let x = words(&xi);
++			let mut st = [0u64; 25];
++			st[..4].copy_from_slice(&x);
++			st[4] = 0x1F0506;
++			st[16] = 0x8000_0000_0000_0000;
++			binius_circuits::keccak::permutation::ref_keccak_f1600(&mut st);
++			if st[..4] != words(&rho)[..] {
++				std::process::exit(2); // witness does not satisfy the statement
++			}
++			let (_v, p): (StdZKVerifier, StdZKProver) = setup_zk(cs, log_inv_rate)?;
++			let mut f = rel.circuit.new_witness_filler();
++			for (w, v) in rel.xi.iter().zip(words(&xi)) {
++				f[*w] = Word(v);
++			}
++			for (w, v) in rel.rho.iter().zip(words(&rho)) {
++				f[*w] = Word(v);
++			}
++			rel.circuit.populate_wire_witness(&mut f)?;
++			let witness = f.into_value_vec();
++			let mut proof = create_proof_zk(&p, &witness, Some(&ctx))?;
++			if op == "well_formed_invalid" {
++				// same length and layout; one byte of the last opening corrupted
++				let n = proof.len();
++				proof[n - 40] ^= 0x01;
++			}
++			std::io::stdout().write_all(&proof)?;
++		}
++		"verify" => {
++			let v = binius_examples::setup_zk_verifier::<binius_hash::sha256::Sha256HashSuite>(cs, log_inv_rate)?;
++			let t = Instant::now();
++			let (r, s) = verify_one(
++				&rel,
++				&v,
++				field(&req, "rho_key", 0).map(|x| x.0).unwrap_or(""),
++				field(&req, "context", 0).map(|x| x.0).unwrap_or(""),
++				field(&req, "proof", 0).map(|x| x.0).unwrap_or(""),
++			);
++			let ns = t.elapsed().as_nanos();
++			println!("{{\"result\":\"{r}\",\"stage\":\"{s}\",\"verify_ns\":{ns}}}");
++		}
++		"verify_block" => {
++			let v = binius_examples::setup_zk_verifier::<binius_hash::sha256::Sha256HashSuite>(cs, log_inv_rate)?;
++			let t = Instant::now();
++			let mut res = Vec::new();
++			let mut pos = req.find("\"items\"").unwrap_or(0);
++			while let Some((rho, e1)) = field(&req, "rho_key", pos) {
++				let (ctx, e2) = field(&req, "context", pos).unwrap_or(("", e1));
++				let (pr, e3) = field(&req, "proof", pos).unwrap_or(("", e1));
++				res.push(verify_one(&rel, &v, rho, ctx, pr).0);
++				pos = e1.max(e2).max(e3);
++			}
++			let ns = t.elapsed().as_nanos();
++			let list: Vec<String> = res.iter().map(|r| format!("\"{r}\"")).collect();
++			println!("{{\"results\":[{}],\"verify_ns\":{ns}}}", list.join(","));
++		}
++		_ => return Err(anyhow!("unknown op")),
++	}
++	Ok(())
++}
+diff --git a/crates/verifier/src/verify.rs b/crates/verifier/src/verify.rs
+index 0142c5a4..e9bff4fe 100644
+--- a/crates/verifier/src/verify.rs
++++ b/crates/verifier/src/verify.rs
+@@ -34,7 +34,7 @@ use crate::{
+ 	ring_switch,
+ };
+ 
+-pub const SECURITY_BITS: usize = 96;
++pub const SECURITY_BITS: usize = 128; // Discrete xi-proof benchmark: upstream 96
+ 
+ /// IOP verifier for a particular constraint system.
+ ///

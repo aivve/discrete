@@ -1,0 +1,571 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 99f9911..4f7f274 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -44,3 +44,6 @@ target_link_libraries(limbo_static PUBLIC keccak)
+ 
+ add_executable(bench bin/bench.cpp)
+ target_link_libraries(bench limbo_static)
++
++add_executable(xi_limbo bin/xi_limbo.cpp)
++target_link_libraries(xi_limbo limbo_static)
+diff --git a/bin/bench.cpp b/bin/bench.cpp
+index b005649..6ab4921 100644
+--- a/bin/bench.cpp
++++ b/bin/bench.cpp
+@@ -111,7 +111,7 @@ int main(int argc, char **argv) {
+       // Generate proof
+       start_time = std::chrono::high_resolution_clock::now();
+       limbo_proof_t signature =
+-          limbo_prove(instance, input_output.first, C);
++          limbo_prove(instance, input_output.first, C, std::vector<uint8_t>());
+       tmp_time = std::chrono::high_resolution_clock::now();
+       timing.prove += std::chrono::duration_cast<std::chrono::duration<double>>(
+                           tmp_time - start_time)
+@@ -124,7 +124,7 @@ int main(int argc, char **argv) {
+       // Verify proof
+       start_time = std::chrono::high_resolution_clock::now();
+       bool ok = false;
+-      ok = limbo_verify(instance, input_output.second, signature, C);
++      ok = limbo_verify(instance, input_output.second, signature, C, std::vector<uint8_t>());
+       tmp_time = std::chrono::high_resolution_clock::now();
+       timing.verify +=
+           std::chrono::duration_cast<std::chrono::duration<double>>(tmp_time -
+diff --git a/bin/xi_limbo.cpp b/bin/xi_limbo.cpp
+new file mode 100644
+index 0000000..94ecef3
+--- /dev/null
++++ b/bin/xi_limbo.cpp
+@@ -0,0 +1,321 @@
++// Discrete xi-proof adapter for Limbo (MPC-in-the-head), for tests/vectors/xi_proof.
++//
++//   xi_limbo <circuit.bristol> <profile: fast|small>   (JSON request on stdin)
++//
++// Relation (spec v0.6, 8.2): rho_key = SHAKE256(xi || 06 || 05)[0..32]. The circuit's
++// 256 input bits are xi, its 256 output bits are rho_key (bit k = bit k%8 of byte k/8).
++// The 8.2 bound context is absorbed into h_1 (patched limbo.cpp), so it is bound
++// through every Fiat-Shamir challenge.
++#include "../limbo.h"
++#include <chrono>
++#include <cstdio>
++#include <cstring>
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++namespace {
++
++// Limbo SEC=128 rows for 65536 AND gates (the circuit has 37056), classical ROM bounds.
++limbo_instance_t make_instance(const std::string &profile, unsigned int nb_and) {
++  limbo_instance_t in{};
++  in.nb_mult_gates = nb_and;
++  in.nb_add_gates = 0;
++  in.input_size = 256;
++  in.output_size = 256;
++  in.digest_size = 32;
++  in.seed_size = 16;
++  in.lambda = 8;
++  if (profile == "fast") {          // row 25: N=16, k=16, T=42
++    in.num_MPC_parties = 16; in.compression_factor = 16; in.num_rounds = 42;
++  } else if (profile == "small") {  // row 29: N=64, k=16, T=32
++    in.num_MPC_parties = 64; in.compression_factor = 16; in.num_rounds = 32;
++  } else {
++    throw std::runtime_error("unknown profile");
++  }
++  return in;
++}
++
++// ---------------- minimal JSON (flat string fields, one array of objects) -------------
++std::string json_str(const std::string &j, const std::string &key, size_t from = 0,
++                     size_t *end = nullptr) {
++  std::string pat = "\"" + key + "\"";
++  size_t k = j.find(pat, from);
++  if (k == std::string::npos) throw std::runtime_error("missing key " + key);
++  size_t c = j.find(':', k + pat.size());
++  size_t q1 = j.find('"', c + 1);
++  size_t q2 = j.find('"', q1 + 1);
++  if (c == std::string::npos || q1 == std::string::npos || q2 == std::string::npos)
++    throw std::runtime_error("bad json");
++  if (end) *end = q2 + 1;
++  return j.substr(q1 + 1, q2 - q1 - 1);
++}
++
++bool hex_to_bytes(const std::string &h, std::vector<uint8_t> &out) {
++  if (h.size() % 2) return false;
++  out.resize(h.size() / 2);
++  for (size_t i = 0; i < out.size(); i++) {
++    int v = 0;
++    for (int t = 0; t < 2; t++) {
++      char c = h[2 * i + t];
++      int d = (c >= '0' && c <= '9') ? c - '0' : (c >= 'a' && c <= 'f') ? c - 'a' + 10
++              : (c >= 'A' && c <= 'F') ? c - 'A' + 10 : -1;
++      if (d < 0) return false;
++      v = v * 16 + d;
++    }
++    out[i] = (uint8_t)v;
++  }
++  return true;
++}
++
++std::vector<uint8_t> bits_of(const std::vector<uint8_t> &bytes) {
++  std::vector<uint8_t> b(bytes.size() * 8);
++  for (size_t k = 0; k < b.size(); k++) b[k] = (bytes[k / 8] >> (k % 8)) & 1;
++  return b;
++}
++
++// ---------------- canonical proof encoding with exact shape checks ---------------------
++struct Shape {
++  unsigned nComp, pathLen, wdBytes, mdBytes, fgLen;
++  std::vector<unsigned> hLens;
++};
++
++struct W {
++  std::vector<uint8_t> b;
++  void u8(uint8_t v) { b.push_back(v); }
++  void u16(unsigned v) { b.push_back(v & 0xff); b.push_back(v >> 8); }
++  void u32(unsigned v) { for (int i = 0; i < 4; i++) b.push_back((v >> (8 * i)) & 0xff); }
++  void raw(const uint8_t *p, size_t n) { b.insert(b.end(), p, p + n); }
++  void raw(const std::vector<uint8_t> &v) { raw(v.data(), v.size()); }
++  void fe(const field::GF2E &e, unsigned lambda) {
++    uint8_t t[8]; e.to_bytes(t); raw(t, lambda);
++  }
++};
++
++struct R {
++  const std::vector<uint8_t> &b; size_t i = 0;
++  explicit R(const std::vector<uint8_t> &v) : b(v) {}
++  void need(size_t n) { if (b.size() - i < n) throw std::runtime_error("short"); }
++  unsigned u8() { need(1); return b[i++]; }
++  unsigned u16() { need(2); unsigned v = b[i] | (b[i + 1] << 8); i += 2; return v; }
++  unsigned u32() { need(4); unsigned v = 0; for (int k = 0; k < 4; k++) v |= (unsigned)b[i + k] << (8 * k); i += 4; return v; }
++  std::vector<uint8_t> raw(size_t n) { need(n); std::vector<uint8_t> v(b.begin() + i, b.begin() + i + n); i += n; return v; }
++  field::GF2E fe(unsigned lambda) { need(lambda); uint8_t t[8] = {0}; memcpy(t, &b[i], lambda); i += lambda; field::GF2E e; e.from_bytes(t); return e; }
++};
++
++const uint8_t MAGIC[4] = {'X', 'L', 'B', '2'};
++
++// Deltas are one bit per byte in memory; pack them 8 per byte on the wire (LSB first).
++std::vector<uint8_t> pack_bits(const std::vector<uint8_t> &bits) {
++  std::vector<uint8_t> out((bits.size() + 7) / 8, 0);
++  for (size_t k = 0; k < bits.size(); k++) {
++    if (bits[k] > 1) throw std::runtime_error("delta is not a bit");
++    out[k / 8] |= (uint8_t)(bits[k] << (k % 8));
++  }
++  return out;
++}
++std::vector<uint8_t> unpack_bits(const std::vector<uint8_t> &packed, size_t n) {
++  if (packed.size() != (n + 7) / 8) throw std::runtime_error("packed size");
++  std::vector<uint8_t> bits(n);
++  for (size_t k = 0; k < n; k++) bits[k] = (packed[k / 8] >> (k % 8)) & 1;
++  for (size_t k = n; k < packed.size() * 8; k++)   // canonical: zero padding
++    if ((packed[k / 8] >> (k % 8)) & 1) throw std::runtime_error("padding");
++  return bits;
++}
++
++std::vector<uint8_t> encode(const limbo_proof_t &p, const limbo_instance_t &in) {
++  W w;
++  w.raw(MAGIC, 4);
++  w.raw(p.salt.data(), p.salt.size());
++  w.raw(p.h_1);
++  w.u16(p.compression_commitments.size());
++  for (auto &c : p.compression_commitments) w.raw(c);
++  w.raw(p.h_3);
++  for (auto &r : p.proofs) {
++    w.u16(r.reveallist.second);
++    w.u16(r.reveallist.first.size());
++    for (auto &s : r.reveallist.first) w.raw(s);
++    w.raw(r.missing_seed_commitments);
++    w.u32(r.witness_deltas.size()); w.raw(pack_bits(r.witness_deltas));
++    w.u32(r.mult_deltas.size()); w.raw(pack_bits(r.mult_deltas));
++    w.u16(r.h_deltas.size());
++    for (auto &hv : r.h_deltas) { w.u16(hv.size()); for (auto &e : hv) w.fe(e, in.lambda); }
++    w.u16(r.f_final.size()); for (auto &e : r.f_final) w.fe(e, in.lambda);
++    w.u16(r.g_final.size()); for (auto &e : r.g_final) w.fe(e, in.lambda);
++    w.fe(r.h_final, in.lambda);
++  }
++  return w.b;
++}
++
++Shape shape_of(const limbo_proof_t &p) {
++  Shape s{};
++  const auto &r = p.proofs.at(0);
++  s.nComp = p.compression_commitments.size();
++  s.pathLen = r.reveallist.first.size();
++  s.wdBytes = r.witness_deltas.size();
++  s.mdBytes = r.mult_deltas.size();
++  s.fgLen = r.f_final.size();
++  for (auto &hv : r.h_deltas) s.hLens.push_back(hv.size());
++  return s;
++}
++
++// Throws on any deviation from the exact shape; the caller reports stage "decode".
++limbo_proof_t decode(const std::vector<uint8_t> &b, const limbo_instance_t &in, const Shape &s) {
++  R r(b);
++  auto m = r.raw(4);
++  if (memcmp(m.data(), MAGIC, 4) != 0) throw std::runtime_error("magic");
++  limbo_proof_t p;
++  auto salt = r.raw(p.salt.size());
++  std::copy(salt.begin(), salt.end(), p.salt.begin());
++  p.h_1 = r.raw(in.digest_size);
++  if (r.u16() != s.nComp) throw std::runtime_error("nComp");
++  for (unsigned c = 0; c < s.nComp; c++) p.compression_commitments.push_back(r.raw(in.digest_size));
++  p.h_3 = r.raw(in.digest_size);
++  for (unsigned t = 0; t < in.num_rounds; t++) {
++    limbo_repetition_proof_t q;
++    unsigned leaf = r.u16();
++    if (leaf >= in.num_MPC_parties) throw std::runtime_error("leaf");
++    if (r.u16() != s.pathLen) throw std::runtime_error("path");
++    std::vector<std::vector<uint8_t>> path;
++    for (unsigned k = 0; k < s.pathLen; k++) path.push_back(r.raw(in.seed_size));
++    q.reveallist = std::make_pair(path, (size_t)leaf);
++    q.missing_seed_commitments = r.raw(in.digest_size);
++    if (r.u32() != s.wdBytes) throw std::runtime_error("wd");
++    q.witness_deltas = unpack_bits(r.raw((s.wdBytes + 7) / 8), s.wdBytes);
++    if (r.u32() != s.mdBytes) throw std::runtime_error("md");
++    q.mult_deltas = unpack_bits(r.raw((s.mdBytes + 7) / 8), s.mdBytes);
++    if (r.u16() != s.hLens.size()) throw std::runtime_error("hd");
++    for (unsigned c = 0; c < s.hLens.size(); c++) {
++      if (r.u16() != s.hLens[c]) throw std::runtime_error("hd len");
++      std::vector<field::GF2E> hv;
++      for (unsigned k = 0; k < s.hLens[c]; k++) hv.push_back(r.fe(in.lambda));
++      q.h_deltas.push_back(hv);
++    }
++    if (r.u16() != s.fgLen) throw std::runtime_error("f");
++    for (unsigned k = 0; k < s.fgLen; k++) q.f_final.push_back(r.fe(in.lambda));
++    if (r.u16() != s.fgLen) throw std::runtime_error("g");
++    for (unsigned k = 0; k < s.fgLen; k++) q.g_final.push_back(r.fe(in.lambda));
++    q.h_final = r.fe(in.lambda);
++    p.proofs.push_back(q);
++  }
++  if (r.i != b.size()) throw std::runtime_error("trailing bytes");
++  return p;
++}
++
++// Shapes are fixed by the instance; derive them once from a throwaway proof of a fixed
++// witness (cached on disk next to the circuit so the verifier never proves).
++Shape load_or_make_shape(const std::string &cache, const limbo_instance_t &in, const Circuit &C) {
++  std::ifstream f(cache);
++  if (f) {
++    Shape s{}; unsigned n;
++    f >> s.nComp >> s.pathLen >> s.wdBytes >> s.mdBytes >> s.fgLen >> n;
++    s.hLens.resize(n);
++    for (auto &h : s.hLens) f >> h;
++    if (f) return s;
++  }
++  std::vector<uint8_t> xi(256, 0);
++  auto p = limbo_prove(in, xi, C, std::vector<uint8_t>(1, 0));
++  Shape s = shape_of(p);
++  std::ofstream o(cache);
++  o << s.nComp << " " << s.pathLen << " " << s.wdBytes << " " << s.mdBytes << " " << s.fgLen
++    << " " << s.hLens.size();
++  for (auto h : s.hLens) o << " " << h;
++  o << "\n";
++  return s;
++}
++
++constexpr size_t CONTEXT_BYTES = 23 + 2 + 32 + 32 + 4 + 32;  // spec 8.2 layout
++
++std::string verify_one(const limbo_instance_t &in, const Circuit &C, const Shape &s,
++                       const std::string &rho_hex, const std::string &ctx_hex,
++                       const std::string &proof_hex, std::string &stage) {
++  std::vector<uint8_t> rho, ctx, pb;
++  if (!hex_to_bytes(rho_hex, rho) || !hex_to_bytes(ctx_hex, ctx) || rho.size() != 32 ||
++      ctx.size() != CONTEXT_BYTES) {
++    stage = "precheck"; return "reject";
++  }
++  if (!hex_to_bytes(proof_hex, pb)) { stage = "decode"; return "reject"; }
++  limbo_proof_t p;
++  try { p = decode(pb, in, s); } catch (const std::exception &) { stage = "decode"; return "reject"; }
++  stage = "full";
++  bool ok = false;
++  try { ok = limbo_verify(in, bits_of(rho), p, C, ctx); } catch (const std::exception &) { ok = false; }
++  return ok ? "accept" : "reject";
++}
++
++}  // namespace
++
++int main(int argc, char **argv) {
++  if (argc < 3) { std::cerr << "usage: xi_limbo <circuit> <fast|small>\n"; return 64; }
++  std::stringstream ss; ss << std::cin.rdbuf();
++  const std::string req = ss.str();
++  std::string op;
++  try { op = json_str(req, "op"); } catch (...) { std::cerr << "bad request\n"; return 65; }
++
++  if (op == "noop") { std::cout << "{\"result\":\"noop\"}" << std::endl; return 0; }
++
++  Circuit C;
++  { std::ifstream f(argv[1]); if (!f) { std::cerr << "circuit\n"; return 66; } f >> C; }
++  limbo_instance_t in = make_instance(argv[2], C.num_AND_gates());
++  field::GF2E::init_extension_field(in);
++  Shape s = load_or_make_shape(std::string(argv[1]) + "." + argv[2] + ".shape", in, C);
++
++  if (op == "prove" || op == "well_formed_invalid") {
++    std::vector<uint8_t> xi, rho, ctx;
++    if (!hex_to_bytes(json_str(req, "xi"), xi) || !hex_to_bytes(json_str(req, "rho_key"), rho) ||
++        !hex_to_bytes(json_str(req, "context"), ctx) || xi.size() != 32 || rho.size() != 32)
++      return 2;
++    std::vector<uint8_t> wbits = bits_of(xi), out;
++    C.base_circuit(wbits, out);
++    if (out != bits_of(rho)) return 2;  // witness does not satisfy the statement
++    limbo_proof_t p = limbo_prove(in, wbits, C, ctx);
++    std::vector<uint8_t> enc = encode(p, in);
++    if (op == "well_formed_invalid") {
++      // corrupt one f_final element of repetition 0: decodes, fails at full verify
++      p.proofs[0].f_final[0] += field::GF2E(1);
++      enc = encode(p, in);
++    }
++    fwrite(enc.data(), 1, enc.size(), stdout);
++    return 0;
++  }
++
++  if (op == "verify") {
++    std::string stage;
++    auto t0 = std::chrono::steady_clock::now();
++    std::string res = verify_one(in, C, s, json_str(req, "rho_key"), json_str(req, "context"),
++                                 json_str(req, "proof"), stage);
++    long long ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
++                       std::chrono::steady_clock::now() - t0).count();
++    std::cout << "{\"result\":\"" << res << "\",\"stage\":\"" << stage << "\",\"verify_ns\":" << ns
++              << "}" << std::endl;
++    return 0;
++  }
++
++  if (op == "verify_block") {
++    std::vector<std::string> res;
++    auto t0 = std::chrono::steady_clock::now();
++    size_t pos = req.find("\"items\"");
++    while (true) {
++      size_t k = req.find("\"rho_key\"", pos);
++      if (k == std::string::npos) break;
++      size_t e1, e2, e3;
++      std::string rho = json_str(req, "rho_key", k, &e1);
++      std::string ctx = json_str(req, "context", k, &e2);
++      std::string pr = json_str(req, "proof", k, &e3);
++      std::string stage;
++      res.push_back(verify_one(in, C, s, rho, ctx, pr, stage));
++      pos = std::max(e1, std::max(e2, e3));
++    }
++    long long ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
++                       std::chrono::steady_clock::now() - t0).count();
++    std::cout << "{\"results\":[";
++    for (size_t i = 0; i < res.size(); i++) std::cout << (i ? "," : "") << "\"" << res[i] << "\"";
++    std::cout << "],\"verify_ns\":" << ns << "}" << std::endl;
++    return 0;
++  }
++  std::cerr << "unknown op\n";
++  return 65;
++}
+diff --git a/limbo.cpp b/limbo.cpp
+index 23f1a7e..90098c5 100644
+--- a/limbo.cpp
++++ b/limbo.cpp
+@@ -37,11 +37,20 @@ inline void hash_update_GF2E(hash_context *ctx,
+ 
+ std::pair<limbo_salt_t, std::vector<std::vector<uint8_t>>>
+ generate_salt_and_seeds(const limbo_instance_t &instance,
+-                        const std::vector<uint8_t> &witness_in) {
+-  // salt, seed_1, ..., seed_r = H(instance||sk||pk||m)
++                        const std::vector<uint8_t> &witness_in,
++                        const std::vector<uint8_t> &context) {
++  // Discrete xi-proof patch: salt, seeds = H(witness || context || fresh randomness).
++  // Upstream hashed the witness alone, so two proofs of the same witness under
++  // different contexts reused every seed and opened different parties: that
++  // reveals the witness. Fresh randomness per proof closes it.
++  uint8_t fresh[32];
++  if (!rand_bytes(fresh, sizeof fresh))
++    throw std::runtime_error("rand_bytes failed");
+   hash_context ctx;
+   hash_init(&ctx, instance.digest_size);
+   hash_update(&ctx, witness_in.data(), witness_in.size());
++  hash_update(&ctx, context.data(), context.size());
++  hash_update(&ctx, fresh, sizeof fresh);
+   hash_final(&ctx);
+ 
+   limbo_salt_t salt;
+@@ -74,7 +83,7 @@ std::vector<uint8_t> commit_to_party_seed(const limbo_instance_t &instance,
+ 
+ std::vector<uint8_t> phase_1_commitment(
+     const limbo_instance_t &instance, const limbo_salt_t &salt,
+-    const std::vector<uint8_t> &witness_out,
++    const std::vector<uint8_t> &witness_out, const std::vector<uint8_t> &context,
+     const std::vector<std::vector<std::vector<uint8_t>>> &commitments,
+     const std::vector<std::vector<uint8_t>> &witness_deltas,
+     const std::vector<std::vector<uint8_t>> &mult_deltas,
+@@ -85,6 +94,8 @@ std::vector<uint8_t> phase_1_commitment(
+   hash_init_prefix(&ctx, instance.digest_size, HASH_PREFIX_1);
+   hash_update(&ctx, salt.data(), salt.size());
+   hash_update(&ctx, witness_out.data(), witness_out.size());
++  hash_update_uint16_le(&ctx, (uint16_t)context.size());
++  hash_update(&ctx, context.data(), context.size());
+ 
+   for (size_t repetition = 0; repetition < instance.num_rounds; repetition++) {
+     for (size_t party = 0; party < instance.num_MPC_parties; party++) {
+@@ -270,7 +281,8 @@ limbo_gen(const limbo_instance_t &instance,
+ 
+ limbo_proof_t limbo_prove(const limbo_instance_t &instance,
+                               std::vector<uint8_t> &witness_in,
+-                              const Circuit &C)
++                              const Circuit &C,
++                              const std::vector<uint8_t> &context)
+ {
+   // init modulus of extension field F_{2^{8\lambda}}
+   size_t maxp64 = instance.num_MPC_parties / 65;
+@@ -295,7 +307,7 @@ limbo_proof_t limbo_prove(const limbo_instance_t &instance,
+   start_timers[1] = std::chrono::high_resolution_clock::now();
+ #endif
+   // generate salt and master seeds for each repetition
+-  auto [salt, master_seeds] = generate_salt_and_seeds(instance, witness_in);
++  auto [salt, master_seeds] = generate_salt_and_seeds(instance, witness_in, context);
+ 
+   // buffer for squeezing field elements into
+   std::vector<uint8_t> lambda_sized_buffer(instance.lambda);
+@@ -480,7 +492,7 @@ limbo_proof_t limbo_prove(const limbo_instance_t &instance,
+   std::chrono::duration<double> time_span =
+       std::chrono::duration_cast<std::chrono::duration<double>>(tmp_time -
+                                                                 start_time);
+-  std::cout << "PHASE 1 TOOK " << time_span.count() << std::endl;
++  std::cerr << "PHASE 1 TOOK " << time_span.count() << std::endl;
+ #endif
+ 
+   ///////////////////////////////////////////////////////////////////////////////
+@@ -490,7 +502,7 @@ limbo_proof_t limbo_prove(const limbo_instance_t &instance,
+   // commit to salt, (all commitments of parties seeds, key_delta, t_delta)
+   // for all repetitions
+   std::vector<uint8_t> h_1 = phase_1_commitment(
+-      instance, salt, witness_out, party_seed_commitments, rep_witness_deltas,
++      instance, salt, witness_out, context, party_seed_commitments, rep_witness_deltas,
+       rep_mult_deltas, rep_output_broadcasts);
+ 
+ // expand challenge hash to 1 value R (still storing a vector in case we need
+@@ -577,7 +589,7 @@ limbo_proof_t limbo_prove(const limbo_instance_t &instance,
+   tmp_time = std::chrono::high_resolution_clock::now();
+   time_span = std::chrono::duration_cast<std::chrono::duration<double>>(
+       tmp_time - start_time);
+-  std::cout << "PHASE 2BIS TOOK " << time_span.count() << std::endl;
++  std::cerr << "PHASE 2BIS TOOK " << time_span.count() << std::endl;
+ #endif
+ 
+ /////////////////////////////////////////////////////////////////////////////
+@@ -1183,7 +1195,7 @@ limbo_proof_t limbo_prove(const limbo_instance_t &instance,
+   tmp_time = std::chrono::high_resolution_clock::now();
+   time_span = std::chrono::duration_cast<std::chrono::duration<double>>(
+       tmp_time - start_time);
+-  std::cout << "PHASE 3 TOOK " << time_span.count() << std::endl;
++  std::cerr << "PHASE 3 TOOK " << time_span.count() << std::endl;
+ #endif
+ 
+   // The proof contains:
+@@ -1202,11 +1214,11 @@ limbo_proof_t limbo_prove(const limbo_instance_t &instance,
+       accumulator += (f_final[repetition][vec_s] * g_final[repetition][vec_s]);
+     }
+     if (accumulator != h_final[repetition]) {
+-      std::cout << "ERROR IN CHECKING INNER PRODUCT AT REPETITION "
++      std::cerr << "ERROR IN CHECKING INNER PRODUCT AT REPETITION "
+                 << repetition << std::endl;
+-      std::cout << "SIZE WAS " << f_final[repetition].size() << std::endl;
+-      std::cout << accumulator.data << std::endl;
+-      std::cout << h_final[repetition].data << std::endl;
++      std::cerr << "SIZE WAS " << f_final[repetition].size() << std::endl;
++      std::cerr << accumulator.data << std::endl;
++      std::cerr << h_final[repetition].data << std::endl;
+     }
+   }
+ #endif
+@@ -1238,7 +1250,8 @@ limbo_proof_t limbo_prove(const limbo_instance_t &instance,
+ bool limbo_verify(const limbo_instance_t &instance,
+                     const std::vector<uint8_t> &witness_out,
+                     const limbo_proof_t &proof,
+-                    const Circuit &C)
++                    const Circuit &C,
++                    const std::vector<uint8_t> &context)
+ {
+ 
+   // init modulus of extension field F_{2^{8\lambda}}
+@@ -1525,7 +1538,7 @@ bool limbo_verify(const limbo_instance_t &instance,
+     vector_size =
+         (unsigned int)ceil(((double)current_m / instance.compression_factor));
+ 
+-    // std::cout << "Doing compression nb " << compression << " with vectors of
++    // std::cerr << "Doing compression nb " << compression << " with vectors of
+     // sizes " << vector_size << " requires padding " <<
+     // (instance.compression_factor * vector_size) - current_m << std::endl;
+     std::vector<field::GF2E> left_input(instance.compression_factor *
+@@ -1774,7 +1787,7 @@ bool limbo_verify(const limbo_instance_t &instance,
+   }
+ 
+   std::vector<uint8_t> h_1 = phase_1_commitment(
+-      instance, proof.salt, witness_out, party_seed_commitments,
++      instance, proof.salt, witness_out, context, party_seed_commitments,
+       rep_witness_deltas, rep_mult_deltas, rep_output_broadcasts);
+ 
+   std::vector<uint8_t> h_3 = phase_3_commitment(
+@@ -1784,11 +1797,11 @@ bool limbo_verify(const limbo_instance_t &instance,
+ 
+   // Check that these are ok
+   if (memcmp(h_1.data(), proof.h_1.data(), h_1.size()) != 0) {
+-    std::cout << "ERROR IN COMPUTING h1 !" << std::endl;
++    std::cerr << "ERROR IN COMPUTING h1 !" << std::endl;
+     return false;
+   }
+   if (memcmp(h_3.data(), proof.h_3.data(), h_3.size()) != 0) {
+-    std::cout << "ERROR IN COMPUTING h3 !" << std::endl;
++    std::cerr << "ERROR IN COMPUTING h3 !" << std::endl;
+     return false;
+   }
+ 
+@@ -1801,9 +1814,9 @@ bool limbo_verify(const limbo_instance_t &instance,
+                       proof.proofs[repetition].g_final[vec_s]);
+     }
+     if (accumulator != proof.proofs[repetition].h_final) {
+-      std::cout << "ERROR IN CHECKING INNER PRODUCT AT REPETITION "
++      std::cerr << "ERROR IN CHECKING INNER PRODUCT AT REPETITION "
+                 << repetition << std::endl;
+-      std::cout << "SIZE WAS " << proof.proofs[repetition].f_final.size()
++      std::cerr << "SIZE WAS " << proof.proofs[repetition].f_final.size()
+                 << std::endl;
+       return false;
+     }
+diff --git a/limbo.h b/limbo.h
+index 0cf07c6..ca1211b 100644
+--- a/limbo.h
++++ b/limbo.h
+@@ -13,7 +13,8 @@
+ 
+ limbo_proof_t limbo_prove(const limbo_instance_t &instance,
+                               std::vector<uint8_t> &witness_in,
+-                              const Circuit &C);
++                              const Circuit &C,
++                              const std::vector<uint8_t> &context);
+ 
+ std::pair<std::vector<uint8_t>, std::vector<uint8_t>>
+ limbo_gen(const limbo_instance_t &instance,
+@@ -22,7 +23,8 @@ limbo_gen(const limbo_instance_t &instance,
+ bool limbo_verify(const limbo_instance_t &instance,
+                     const std::vector<uint8_t> &witness_out,
+                     const limbo_proof_t &signature,
+-                    const Circuit &C);
++                    const Circuit &C,
++                    const std::vector<uint8_t> &context);
+ 
+ unsigned int compute_proof_size(limbo_proof_t proof,
+                                 limbo_instance_t instance);
+diff --git a/randomness.h b/randomness.h
+index e4430a4..16a0674 100644
+--- a/randomness.h
++++ b/randomness.h
+@@ -13,6 +13,12 @@
+ #include <stddef.h>
+ #include <stdint.h>
+ 
++#ifdef __cplusplus
++extern "C" {
++#endif
+ int rand_bytes(uint8_t *dst, size_t len);
++#ifdef __cplusplus
++}
++#endif
+ 
+ #endif
