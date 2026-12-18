@@ -1,6 +1,6 @@
 # ξ-proof candidate adapters
 
-Two candidates wired to the harness contract in `../README.md`. Both prove the exact
+Three candidates wired to the harness contract in `../README.md`. Both prove the exact
 relation ρ_key = SHAKE256(ξ ‖ 06 ‖ 05)[0..32] and bind the 8.2 context. Both pass every
 harness row, including the run-contract checks.
 
@@ -50,3 +50,33 @@ env RAYON_NUM_THREADS=1 target/release/xi_binius <log_inv_rate>   # JSON on stdi
   benchmark. The query count uses the provable unique-decoding bound ((1+ρ)/2 per query).
   No QROM argument is stated upstream.
 - The repo pins Rust 1.98.1. The adapter was built with 1.97.0 and builds cleanly.
+
+## libtalos_voleith (VOLE-in-the-head, FAEST v3 CRT prover), TalosLogic/libtalos_voleith @ f5cd17b
+
+```
+git clone https://github.com/TalosLogic/libtalos_voleith && cd libtalos_voleith && git checkout f5cd17b
+git submodule update --init --recursive
+git apply ../libtalos_voleith-f5cd17b-xi-proof.patch
+mkdir build && cd build && cmake .. -DVOLEITH_BUILD_TESTS=OFF && make xi_voleith
+./examples/xi_voleith 128f|128s|192f|192s          # JSON on stdin
+./examples/xi_voleith seedtest 192f                # root-seed dependence check
+```
+
+- **Circuit:** the library's own FIPS 202 sponge (`voleith_keccak_sponge_circuit`,
+  SHAKE256), degree-16 round matching with 4 committed states. Message = 256 private bits
+  of ξ plus 16 private bits pinned to `06 05` with `assert_equal` to constant wires. The
+  256 digest bits are public instance wires. The bound context is the Fiat–Shamir seed.
+- **Parameters:** FAEST-EM v3 sets `em_128{s,f}_v3` and `em_192{s,f}_v3`, with the
+  library's soundness claims (the FAEST v3 analysis). A QROM argument for this exact
+  transcript is still open.
+- **Security fix (required).** Upstream derives the prover's root seed as
+  H3(header ‖ fs_seed). The verifier knows both, so it can rebuild every GGM leaf, the
+  VOLE masks and the witness. Measured upstream: two different witnesses under one
+  context share the first 14 133 bytes of a 17 531-byte proof, and proving twice gives
+  byte-identical proofs. The patch absorbs the witness and 32 fresh `getrandom` bytes
+  into the root seed. After it, only the 48-byte public header matches. The library's own
+  ring signatures derive fs_seed from public data, so they appear to share the flaw;
+  that was not tested.
+- **License:** AGPL-3.0. Discrete is LGPL-3.0. Linking this library into the node would
+  make the combined binary AGPL. That is a project decision; an independent
+  implementation from the FAEST spec would avoid it.

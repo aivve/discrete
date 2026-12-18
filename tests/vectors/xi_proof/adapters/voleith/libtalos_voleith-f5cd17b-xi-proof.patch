@@ -1,0 +1,310 @@
+diff --git a/examples/CMakeLists.txt b/examples/CMakeLists.txt
+index 6a30f7f..f98efb0 100644
+--- a/examples/CMakeLists.txt
++++ b/examples/CMakeLists.txt
+@@ -59,6 +59,7 @@ set(EXAMPLE_NAMES
+     example_threading_verify_membership_vt_gf8
+     example_threading_rlnc_gf16
+     example_keccak_sponge
++    xi_voleith
+     example_bench_release
+     example_shipshape_parse_prove
+     example_shipshape_anon_membership
+diff --git a/examples/xi_voleith.c b/examples/xi_voleith.c
+new file mode 100644
+index 0000000..8ceb836
+--- /dev/null
++++ b/examples/xi_voleith.c
+@@ -0,0 +1,240 @@
++/*
++ * Discrete xi-proof adapter for libtalos_voleith (VOLE-in-the-head, FAEST v3 CRT
++ * prover), for tests/vectors/xi_proof in aivve/discrete. Benchmark only.
++ *
++ *   xi_voleith <128s|128f|192s|192f>        (JSON request on stdin)
++ *   xi_voleith seedtest <params>             (checks whether proofs depend on the witness)
++ *
++ * Relation (spec v0.6, 8.2): rho_key = SHAKE256(xi || 06 || 05)[0..32].
++ * Message wires: 256 private bits of xi, then 16 private bits pinned to the
++ * constants 06 05 with assert_equal against constant wires. The 256 digest bits are
++ * public instance wires. The 8.2 bound context is the Fiat-Shamir seed.
++ */
++#define _POSIX_C_SOURCE 200809L
++#include "circuit.h"
++#include "keccak_sponge_circuit.h"
++#include "proof.h"
++#include "prover.h"
++
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++
++#define CONTEXT_BYTES (23 + 2 + 32 + 32 + 4 + 32)
++
++static uint64_t now_ns(void) {
++    struct timespec t;
++    clock_gettime(CLOCK_MONOTONIC, &t);
++    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
++}
++
++static const voleith_params_t *params_of(const char *s) {
++    if (!strcmp(s, "128s")) return &voleith_params_em_128s_v3;
++    if (!strcmp(s, "128f")) return &voleith_params_em_128f_v3;
++    if (!strcmp(s, "192s")) return &voleith_params_em_192s_v3;
++    if (!strcmp(s, "192f")) return &voleith_params_em_192f_v3;
++    return NULL;
++}
++
++static voleith_circuit_t *build(void) {
++    voleith_circuit_t *c = voleith_circuit_new();
++    wire_id msg[272], out[256];
++    for (int i = 0; i < 272; i++) msg[i] = voleith_circuit_add_witness(c);
++    voleith_keccak_sponge_circuit(c, VOLEITH_KECCAK_SHAKE256, msg, 272, out, 256);
++    for (int i = 0; i < 256; i++) {
++        wire_id d = voleith_circuit_add_instance(c);
++        voleith_circuit_assert_equal(c, out[i], d);
++    }
++    const uint8_t suffix[2] = {0x06, 0x05};
++    for (int i = 0; i < 16; i++) {
++        wire_id k = voleith_circuit_add_const(c, (suffix[i / 8] >> (i % 8)) & 1);
++        voleith_circuit_assert_equal(c, msg[256 + i], k);
++    }
++    if (!voleith_circuit_ok(c)) { voleith_circuit_free(c); return NULL; }
++    return c;
++}
++
++/* ---- minimal JSON / hex ---- */
++static char *read_all(void) {
++    size_t cap = 1 << 16, n = 0;
++    char *b = malloc(cap);
++    for (;;) {
++        if (n + 4096 > cap) b = realloc(b, cap *= 2);
++        size_t r = fread(b + n, 1, cap - n - 1, stdin);
++        if (!r) break;
++        n += r;
++    }
++    b[n] = 0;
++    return b;
++}
++/* returns pointer to the value start, sets *len; NULL if absent */
++static const char *field(const char *j, const char *key, size_t *len, const char **end) {
++    char pat[32];
++    snprintf(pat, sizeof pat, "\"%s\"", key);
++    const char *k = strstr(j, pat);
++    if (!k) return NULL;
++    const char *c = strchr(k + strlen(pat), ':');
++    if (!c) return NULL;
++    const char *q1 = strchr(c + 1, '"');
++    if (!q1) return NULL;
++    const char *q2 = strchr(q1 + 1, '"');
++    if (!q2) return NULL;
++    *len = (size_t)(q2 - q1 - 1);
++    if (end) *end = q2 + 1;
++    return q1 + 1;
++}
++static int unhex(const char *h, size_t hl, uint8_t **out, size_t *ol) {
++    if (hl % 2) return -1;
++    *ol = hl / 2;
++    *out = malloc(*ol ? *ol : 1);
++    for (size_t i = 0; i < *ol; i++) {
++        int v = 0;
++        for (int t = 0; t < 2; t++) {
++            char ch = h[2 * i + t];
++            int d = (ch >= '0' && ch <= '9') ? ch - '0' : (ch >= 'a' && ch <= 'f') ? ch - 'a' + 10
++                    : (ch >= 'A' && ch <= 'F') ? ch - 'A' + 10 : -1;
++            if (d < 0) { free(*out); *out = NULL; return -1; }
++            v = v * 16 + d;
++        }
++        (*out)[i] = (uint8_t)v;
++    }
++    return 0;
++}
++static int get_bytes(const char *j, const char *key, uint8_t **b, size_t *n) {
++    size_t l;
++    const char *v = field(j, key, &l, NULL);
++    if (!v) return -1;
++    return unhex(v, l, b, n);
++}
++
++static int prove_one(const voleith_circuit_t *c, const voleith_params_t *p, const uint8_t xi[32],
++                     const uint8_t rho[32], const uint8_t *ctx, size_t ctx_len, voleith_proof_t *pr) {
++    uint8_t msg[34];
++    memcpy(msg, xi, 32);
++    msg[32] = 0x06; msg[33] = 0x05;
++    size_t wb = voleith_circuit_witness_byte_len(c);
++    uint8_t *w = calloc(wb, 1);
++    voleith_keccak_sponge_build_witness(VOLEITH_KECCAK_SHAKE256, msg, 272, 256, w);
++    int r = voleith_prove_v2(pr, p, c, w, wb, rho, 32, ctx, ctx_len);
++    memset(w, 0, wb);
++    free(w);
++    return r;
++}
++
++static const char *verify_one(const voleith_circuit_t *c, const voleith_params_t *p,
++                              const uint8_t *rho, size_t rl, const uint8_t *ctx, size_t cl,
++                              const uint8_t *pb, size_t pl, const char **stage) {
++    if (rl != 32 || cl != CONTEXT_BYTES) { *stage = "precheck"; return "reject"; }
++    if (pl == 0) { *stage = "decode"; return "reject"; }
++    voleith_proof_t pr = {(uint8_t *)pb, pl};
++    *stage = "full";
++    return voleith_verify_v2(&pr, p, c, rho, 32, ctx, cl) == 0 ? "accept" : "reject";
++}
++
++static int seedtest(const voleith_circuit_t *c, const voleith_params_t *p) {
++    /* Same public context, two different witnesses. If the prover's root seed
++     * depended on the witness or on fresh randomness, the GGM commitments would
++     * differ from the first byte after the header. */
++    uint8_t ctx[CONTEXT_BYTES] = {1};
++    uint8_t xi1[32], xi2[32], rho1[32], rho2[32];
++    /* fixture values from xi_proof_relation.json */
++    static const char *X1 = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
++    static const char *R1 = "48683d91978e31eb3dddb8b0473482d2b88a5f625949fd8f58a561e696bd4c27";
++    static const char *X2 = "56e791279e5d6af0ffd876fb54bc739d8ea53c59f15a9bdb3c587c333a92c17a";
++    static const char *R2 = "05cdbf2bc06e0c0c1e11efd24b4defe7253055512d80479a7a09884c484cea27";
++    uint8_t *t; size_t n;
++    unhex(X1, 64, &t, &n); memcpy(xi1, t, 32); free(t);
++    unhex(R1, 64, &t, &n); memcpy(rho1, t, 32); free(t);
++    unhex(X2, 64, &t, &n); memcpy(xi2, t, 32); free(t);
++    unhex(R2, 64, &t, &n); memcpy(rho2, t, 32); free(t);
++    voleith_proof_t a = {0}, b = {0}, a2 = {0};
++    if (prove_one(c, p, xi1, rho1, ctx, sizeof ctx, &a) || prove_one(c, p, xi2, rho2, ctx, sizeof ctx, &b) ||
++        prove_one(c, p, xi1, rho1, ctx, sizeof ctx, &a2)) {
++        printf("prove failed (rho extraction?)\n");
++        return 1;
++    }
++    size_t same = 0;
++    while (same < a.len && same < b.len && a.data[same] == b.data[same]) same++;
++    printf("proof len %zu; two different witnesses, same context: first %zu bytes identical\n", a.len, same);
++    printf("same witness and context twice: %s\n",
++           (a.len == a2.len && !memcmp(a.data, a2.data, a.len)) ? "byte-identical proofs" : "different proofs");
++    return 0;
++}
++
++int main(int argc, char **argv) {
++    if (argc < 2) { fprintf(stderr, "usage: xi_voleith <128s|128f|192s|192f>\n"); return 64; }
++    voleith_circuit_t *c = build();
++    if (!c) { fprintf(stderr, "circuit\n"); return 66; }
++    if (!strcmp(argv[1], "seedtest")) {
++        const voleith_params_t *p = params_of(argc > 2 ? argv[2] : "128f");
++        return p ? seedtest(c, p) : 64;
++    }
++    const voleith_params_t *p = params_of(argv[1]);
++    if (!p) return 64;
++    char *req = read_all();
++    size_t ol;
++    const char *op = field(req, "op", &ol, NULL);
++    if (!op) return 65;
++
++    if (!strncmp(op, "noop", ol)) { printf("{\"result\":\"noop\"}\n"); return 0; }
++
++    if (!strncmp(op, "prove", ol) || !strncmp(op, "well_formed_invalid", ol)) {
++        uint8_t *xi = NULL, *rho = NULL, *ctx = NULL;
++        size_t xl, rl, cl;
++        if (get_bytes(req, "xi", &xi, &xl) || get_bytes(req, "rho_key", &rho, &rl) ||
++            get_bytes(req, "context", &ctx, &cl) || xl != 32 || rl != 32)
++            return 2;
++        voleith_proof_t pr = {0};
++        if (prove_one(c, p, xi, rho, ctx, cl, &pr) != 0) return 2; /* witness does not satisfy */
++        if (!strncmp(op, "well_formed_invalid", ol)) pr.data[pr.len / 2] ^= 0x01; /* inside the body */
++        fwrite(pr.data, 1, pr.len, stdout);
++        voleith_proof_free(&pr);
++        return 0;
++    }
++    if (!strncmp(op, "verify", ol) && ol == 6) {
++        uint8_t *rho = NULL, *ctx = NULL, *pb = NULL;
++        size_t rl = 0, cl = 0, pl = 0;
++        const char *stage = "decode";
++        uint64_t t0 = now_ns();
++        const char *res;
++        if (get_bytes(req, "rho_key", &rho, &rl) || get_bytes(req, "context", &ctx, &cl)) {
++            res = "reject"; stage = "precheck";
++        } else if (get_bytes(req, "proof", &pb, &pl)) {
++            res = "reject"; stage = "decode";
++        } else {
++            res = verify_one(c, p, rho, rl, ctx, cl, pb, pl, &stage);
++        }
++        printf("{\"result\":\"%s\",\"stage\":\"%s\",\"verify_ns\":%llu}\n", res, stage,
++               (unsigned long long)(now_ns() - t0));
++        return 0;
++    }
++    if (!strncmp(op, "verify_block", ol)) {
++        uint64_t t0 = now_ns();
++        const char *pos = strstr(req, "\"items\"");
++        printf("{\"results\":[");
++        int first = 1;
++        char *outbuf = NULL; size_t outlen = 0; FILE *o = open_memstream(&outbuf, &outlen);
++        while (pos) {
++            size_t l1, l2, l3; const char *e1, *e2, *e3;
++            const char *r = field(pos, "rho_key", &l1, &e1);
++            if (!r) break;
++            const char *x = field(pos, "context", &l2, &e2);
++            const char *q = field(pos, "proof", &l3, &e3);
++            uint8_t *rho, *ctx, *pb; size_t rl, cl, pl; const char *stage;
++            const char *res = "reject";
++            if (x && q && !unhex(r, l1, &rho, &rl) && !unhex(x, l2, &ctx, &cl) && !unhex(q, l3, &pb, &pl))
++                res = verify_one(c, p, rho, rl, ctx, cl, pb, pl, &stage);
++            fprintf(o, "%s\"%s\"", first ? "" : ",", res);
++            first = 0;
++            const char *e = e1; if (e2 > e) e = e2; if (e3 > e) e = e3;
++            pos = e;
++        }
++        fclose(o);
++        unsigned long long ns = (unsigned long long)(now_ns() - t0);
++        printf("%s],\"verify_ns\":%llu}\n", outbuf ? outbuf : "", ns);
++        return 0;
++    }
++    return 65;
++}
+diff --git a/proof/proof.c b/proof/proof.c
+index 3910034..4ed8b9b 100644
+--- a/proof/proof.c
++++ b/proof/proof.c
+@@ -9,6 +9,9 @@
+  */
+ 
+ #include "proof.h"
++#include <stdlib.h>
++#include <sys/random.h>
++#include <sys/types.h>
+ #include "circuit_fingerprint.h"
+ #include "crt_params.h" /* v3: voleith_paramvole_for_id */
+ #include "fiat_shamir.h"
+@@ -819,6 +822,18 @@ prove_commit_crt_ex(voleith_prover_commit_t **ctx_out,
+         voleith_transcript_init(&t, lambda, VOLEITH_FS_H3);
+         voleith_transcript_absorb(&t, header_bytes, VOLEITH_PROOF_HEADER_BYTES);
+         voleith_transcript_absorb(&t, fs_seed, fs_seed_len);
++        /* Discrete xi-proof patch: the root seed must not be computable from
++         * public data. Upstream derived it from header || fs_seed only, and the
++         * verifier knows both, so it could rebuild every leaf seed and the VOLE
++         * masks and read the witness. Mix in the witness and fresh randomness. */
++        {
++            uint8_t fresh_[32];
++            if (getrandom(fresh_, sizeof fresh_, 0) != (ssize_t)sizeof fresh_)
++                abort();
++            voleith_transcript_absorb(&t, witness, voleith_circuit_witness_byte_len(circuit));
++            voleith_transcript_absorb(&t, fresh_, sizeof fresh_);
++            voleith_secure_zero(fresh_, sizeof fresh_);
++        }
+         voleith_transcript_squeeze(&t, buf, nb + IV_SIZE);
+         voleith_transcript_clear(&t);
+         memcpy(root_seed, buf, nb);
+@@ -1010,6 +1025,18 @@ voleith_prove_commit_ex(voleith_prover_commit_t **ctx_out,
+         voleith_transcript_init(&t, lambda, VOLEITH_FS_H3);
+         voleith_transcript_absorb(&t, header_bytes, VOLEITH_PROOF_HEADER_BYTES);
+         voleith_transcript_absorb(&t, fs_seed, fs_seed_len);
++        /* Discrete xi-proof patch: the root seed must not be computable from
++         * public data. Upstream derived it from header || fs_seed only, and the
++         * verifier knows both, so it could rebuild every leaf seed and the VOLE
++         * masks and read the witness. Mix in the witness and fresh randomness. */
++        {
++            uint8_t fresh_[32];
++            if (getrandom(fresh_, sizeof fresh_, 0) != (ssize_t)sizeof fresh_)
++                abort();
++            voleith_transcript_absorb(&t, witness, voleith_circuit_witness_byte_len(circuit));
++            voleith_transcript_absorb(&t, fresh_, sizeof fresh_);
++            voleith_secure_zero(fresh_, sizeof fresh_);
++        }
+         voleith_transcript_squeeze(&t, buf, nb + IV_SIZE);
+         voleith_transcript_clear(&t);
+         memcpy(root_seed, buf, nb);
