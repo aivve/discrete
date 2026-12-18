@@ -95,6 +95,9 @@ CryptoPQ::DsaPublicKey AccountBase::pqSpendPk() const {
 CryptoPQ::DsaSecretKey AccountBase::pqSpendSk() const {
   return CryptoPQ::deriveSpendKeys(toSeedMaster(m_keys.spendSecretKey)).second;
 }
+CryptoPQ::DsaKeypairSeed AccountBase::pqSpendXi() const {
+  return CryptoPQ::deriveSpendSeed(toSeedMaster(m_keys.spendSecretKey));
+}
 CryptoPQ::KemPublicKey AccountBase::pqViewPk() const {
   return CryptoPQ::deriveViewKeys(toSeedMaster(m_keys.spendSecretKey)).first;
 }

@@ -89,6 +89,7 @@ bool getPqAccountRegistrationId(const Transaction& tx, Crypto::Hash& accountId) 
       if (tx.version >= TRANSACTION_VERSION_1 && tx.txType == TX_FREE_REG) {
         ++m_freeRegCount;
       }
+      m_xiProofCount += tx.pqXiProofs.size();
 
       m_txHashes.push_back(txid);
       return true;
@@ -117,12 +118,17 @@ bool getPqAccountRegistrationId(const Transaction& tx, Crypto::Hash& accountId) 
           m_freeRegCount >= parameters::FREE_REG_PER_BLOCK) {
         return false;
       }
+      // Recovery spends: the block-level xi-proof ceiling (spec v0.6, 8.2 rule 5).
+      if (m_xiProofCount + tx.pqXiProofs.size() > parameters::MAX_XI_PROOFS_PER_BLOCK) {
+        return false;
+      }
       return true;
     }
     
     std::unordered_set<Crypto::KeyImage> m_keyImages;
     std::unordered_set<Crypto::Hash> m_pqAccountRegistrations;
     size_t m_freeRegCount = 0;
+    size_t m_xiProofCount = 0;
     std::set<std::pair<uint64_t, uint64_t>> m_usedOutputs;
     std::vector<Crypto::Hash> m_txHashes;
   };

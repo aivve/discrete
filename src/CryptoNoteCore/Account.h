@@ -49,6 +49,9 @@ namespace CryptoNote {
     // keypair — the single 32-byte seed (m_keys.spendSecretKey) is the whole identity.
     CryptoPQ::DsaPublicKey pqSpendPk() const;
     CryptoPQ::DsaSecretKey pqSpendSk() const;
+    // The keygen seed xi behind pqSpendPk(): the witness of the auth-resilience
+    // RECOVERY path (xi-proof). Secret; never leaves the wallet.
+    CryptoPQ::DsaKeypairSeed pqSpendXi() const;
     CryptoPQ::KemPublicKey pqViewPk()  const;
     CryptoPQ::KemSecretKey pqViewSk()  const;
 

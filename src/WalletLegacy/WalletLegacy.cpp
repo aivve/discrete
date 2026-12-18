@@ -1362,6 +1362,83 @@ PqSendResult WalletLegacy::sendPqTransferWithSeed(
   return result;
 }
 
+bool WalletLegacy::pqRecoveryActive() const {
+  return m_currency.isPqRecoveryActiveAt(pqSigningHeight());
+}
+
+PqRescueResult WalletLegacy::rescuePqOutputs(const PqSendOutput* destination) {
+  if (!pqEnabled()) {
+    throw std::runtime_error("Spending is unavailable for this wallet");
+  }
+  const uint32_t height = pqSigningHeight();
+  if (!m_currency.isPqRecoveryActiveAt(height)) {
+    throw std::runtime_error("recovery is not active at height " + std::to_string(height));
+  }
+  AccountKeys keys;
+  Tools::SecretLock scrubSpendSecret(keys.spendSecretKey.data, sizeof(keys.spendSecretKey.data));
+  getAccountKeys(keys);
+  if (keys.spendSecretKey == NULL_SECRET_KEY) {
+    throw std::runtime_error("tracking wallet cannot spend");
+  }
+  CryptoPQ::SeedMaster seedMaster = pqSeedMasterFromSpendSecret(keys.spendSecretKey);
+  Tools::SecretLock scrubSeed(seedMaster.data(), seedMaster.size());
+  PqWalletKeys pq = deriveVerifiedSpendKeys(seedMaster);
+  Tools::SecretLock scrub(&pq, sizeof(pq));
+
+  PqRescueRequest request;
+  std::memcpy(request.genesisId.data(), m_currency.genesisBlockHash().data, request.genesisId.size());
+  request.signingHeight = height;
+  request.upgradeHeights = m_currency.pqUpgradeHeights();
+  request.scheme = PqDepositScheme::SingleKeyIndex;
+  if (destination != nullptr) {
+    request.hasDestination = true;
+    request.destination = *destination;
+  }
+
+  PqRescueResult result;
+  Crypto::Hash txid{};
+  {
+    std::unique_lock<std::mutex> lock(m_cacheMutex);
+    throwIfNotInitialised();
+    if (!m_pqConsumer) {
+      throw std::runtime_error("Spending is unavailable for this wallet");
+    }
+    const std::vector<PqSpendInput> spendable = m_pqConsumer->lockLedger()->spendableInputs();
+    result = buildPqRescue(spendable, pq, request);
+    txid = getObjectHash(result.transaction.tx);
+    auto reader = createTransactionPrefix(result.transaction.tx);
+    const std::error_code reserveError = m_pqConsumer->addUnconfirmedTransaction(*reader);
+    if (reserveError) {
+      m_pqConsumer->removeUnconfirmedTransaction(txid);
+      throw std::system_error(reserveError, "failed to reserve rescue inputs");
+    }
+  }
+  m_logger(INFO) << "PQ rescue built and reserved: hash " << Common::podToHex(txid)
+                 << ", inputs " << result.selected.size() << ", xi-proofs "
+                 << result.transaction.tx.pqXiProofs.size() << ", fee atomic units " << result.fee;
+
+  std::error_code relayError;
+  try {
+    std::promise<std::error_code> promise;
+    auto future = promise.get_future();
+    m_node.relayTransaction(result.transaction.tx,
+                            [&promise](std::error_code ec) { promise.set_value(ec); });
+    relayError = future.get();
+  } catch (...) {
+    std::unique_lock<std::mutex> lock(m_cacheMutex);
+    if (m_pqConsumer) m_pqConsumer->removeUnconfirmedTransaction(txid);
+    throw;
+  }
+  if (relayError) {
+    {
+      std::unique_lock<std::mutex> lock(m_cacheMutex);
+      if (m_pqConsumer) m_pqConsumer->removeUnconfirmedTransaction(txid);
+    }
+    throw std::system_error(relayError, "failed to relay rescue transaction");
+  }
+  return result;
+}
+
 PqConsolidationResult WalletLegacy::consolidatePqOutputs(uint64_t fee) {
   if (!pqEnabled()) {
     throw std::runtime_error("Spending is unavailable for this wallet");

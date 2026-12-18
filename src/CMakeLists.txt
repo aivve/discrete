@@ -73,6 +73,30 @@ target_link_libraries(CryptoPq PUBLIC oqs chacha20poly1305 Common Crypto)
 # don't propagate through the oqs target. Add the path explicitly here.
 target_include_directories(CryptoPq PUBLIC
   $<BUILD_INTERFACE:${CMAKE_BINARY_DIR}/external/liboqs/include>)
+# xi-proof backend (auth-resilience RECOVERY path, suite 0x0102). Point this at a
+# libtalos_voleith source tree that carries the Discrete patch
+# (tests/vectors/xi_proof/adapters/voleith) and has been built in <dir>/build.
+# Empty: no backend, and recovery transactions are rejected. NOTE: the library is
+# AGPL-3.0, so a binary built with it is subject to the AGPL.
+set(DISCRETE_XI_PROOF_VOLEITH_DIR "" CACHE PATH "Patched libtalos_voleith tree for the xi-proof backend (empty = none)")
+if(DISCRETE_XI_PROOF_VOLEITH_DIR)
+  set(_xv "${DISCRETE_XI_PROOF_VOLEITH_DIR}")
+  foreach(_lib "${_xv}/build/libtalos_voleith.a" "${_xv}/build/third_party/libtalos_ichor/libtalos_ichor.a")
+    if(NOT EXISTS "${_lib}")
+      message(FATAL_ERROR "xi-proof backend: ${_lib} not found; build libtalos_voleith in ${_xv}/build first")
+    endif()
+  endforeach()
+  find_package(Threads REQUIRED)
+  target_compile_definitions(CryptoPq PRIVATE DISCRETE_XI_PROOF_VOLEITH=1)
+  target_include_directories(CryptoPq PRIVATE
+    "${_xv}/core" "${_xv}/vole" "${_xv}/crt" "${_xv}/erasure" "${_xv}/proof"
+    "${_xv}/circuits" "${_xv}/parsers" "${_xv}/include")
+  target_link_libraries(CryptoPq PRIVATE "${_xv}/build/libtalos_voleith.a"
+    "${_xv}/build/third_party/libtalos_ichor/libtalos_ichor.a" Threads::Threads)
+  message(STATUS "xi-proof backend: libtalos_voleith at ${_xv} (AGPL-3.0)")
+else()
+  message(STATUS "xi-proof backend: none (recovery transactions will be rejected)")
+endif()
 add_library(CryptoNoteCore ${CryptoNoteCore})
 # CryptoPq provides PQ derivations (nullifiers) used by consensus state.
 target_link_libraries(CryptoNoteCore PUBLIC Checkpoints CryptoPq ${LMDB_LIBRARY})

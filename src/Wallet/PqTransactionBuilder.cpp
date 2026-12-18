@@ -17,6 +17,8 @@
 
 #include "PqTransactionBuilder.h"
 
+#include "crypto_pq/PqXiProof.h"
+
 #include <cstring>
 #include <stdexcept>
 #include <utility>
@@ -78,13 +80,25 @@ CryptoPQ::Hash256 pqTransactionInputsHash(const TransactionPrefix& tx) {
   return CryptoPQ::inputsHash(refs);
 }
 
-PqTransactionBuildResult buildPqTransactionWithProof(
-    const std::vector<PqSpendInput>& inputs,
-    const std::vector<PqSendOutput>& outputs,
-    const std::vector<PqInputAuth>& inputAuth,
-    uint64_t unlockHeight,
-    const std::vector<uint8_t>& extra,
-    const PqSigningContext& signing) {
+namespace {
+
+// Everything a transfer needs except its authorization: inputs (key-carrying or,
+// under grouped authorization, key references), outputs with their rhos, the
+// fee, the key-carrying input indices and their signing digests. Shared by the
+// ML-DSA builder and the recovery (xi-proof) builder so the two cannot drift.
+struct UnsignedPqBuild {
+  uint64_t fee = 0;
+  std::vector<uint32_t> signers;
+  std::vector<CryptoPQ::Hash256> digests;
+};
+
+UnsignedPqBuild assembleUnsignedPqTransaction(const std::vector<PqSpendInput>& inputs,
+                                              const std::vector<PqSendOutput>& outputs,
+                                              const std::vector<CryptoPQ::DsaPublicKey>& keys,
+                                              uint64_t unlockHeight,
+                                              const std::vector<uint8_t>& extra,
+                                              const PqSigningContext& signing,
+                                              PqTransactionBuildResult& result) {
   if (inputs.empty()) {
     throw std::runtime_error("buildPqTransaction: no inputs");
   }
@@ -94,7 +108,7 @@ PqTransactionBuildResult buildPqTransactionWithProof(
   if (unlockHeight != 0) {
     throw std::runtime_error("buildPqTransaction: tx-level unlockHeight is not supported for TX_PQ");
   }
-  if (inputAuth.size() != inputs.size()) {
+  if (keys.size() != inputs.size()) {
     throw std::runtime_error("buildPqTransaction: input auth count mismatch");
   }
   if (signing.groupedAuth && !signing.useV2) {
@@ -109,22 +123,21 @@ PqTransactionBuildResult buildPqTransactionWithProof(
     throw std::runtime_error("buildPqTransaction: too many outputs");
   }
 
-  PqTransactionBuildResult result;
   Transaction& tx = result.tx;
   tx.version = TRANSACTION_VERSION_1;
   tx.txType = signing.txType;
   tx.unlockHeight = unlockHeight;
   tx.extra = extra;  // authorized below (set before the signing digest)
 
-  // Inputs (unsigned for now): reveal the spend pubkey that authorizes THIS input and
-  // the per-output rho. spend_commit(inputAuth[i].spendPub, rho) must match the
+  // Inputs (unauthorized for now): reveal the spend pubkey that authorizes THIS
+  // input and the per-output rho. spend_commit(key, rho) must match the
   // referenced output's commitment — true because this wallet owns the output and
   // supplies the key its bucket committed to (primary, or a per-deposit key).
   //
   // Under grouped authorization a spend key is carried once: the first input spent
   // under a key carries it, and every later input under the same key becomes a
   // key reference to that first input. Consensus would also accept the key carried
-  // several times, each copy signed; this is simply the smallest form.
+  // several times, each copy authorized; this is simply the smallest form.
   tx.inputs.reserve(inputs.size());
   uint64_t sumIn = 0;
   std::size_t keyInputs = 0;
@@ -133,11 +146,11 @@ PqTransactionBuildResult buildPqTransactionWithProof(
     PqInput in;
     in.prevTxid = si.prevTxid;
     in.prevOutIndex = si.prevOutIndex;
-    in.authPub.assign(inputAuth[i].spendPub.begin(), inputAuth[i].spendPub.end());
+    in.authPub.assign(keys[i].begin(), keys[i].end());
     in.rhoReveal.assign(si.rho.begin(), si.rho.end());
     if (signing.groupedAuth) {
       for (size_t j = 0; j < i; ++j) {
-        if (inputAuth[j].spendPub == inputAuth[i].spendPub) {
+        if (keys[j] == keys[i]) {
           in.keyRef = static_cast<uint32_t>(j);  // j is the first input of this key
           break;
         }
@@ -192,37 +205,100 @@ PqTransactionBuildResult buildPqTransactionWithProof(
   if (sumIn < sumOut) {
     throw std::runtime_error("buildPqTransaction: outputs exceed inputs");
   }
-  const uint64_t fee = sumIn - sumOut;
+  UnsignedPqBuild u;
+  u.fee = sumIn - sumOut;
+
+  // Under transcript v1 there is one digest for the whole transaction. Under v2
+  // each key-carrying input gets its own, binding the chain identity, every
+  // input's key reference and the input's index, so an authorization cannot be
+  // moved to another position or another network.
+  const CryptoPQ::UnsignedTx unsigned_ = pqUnsignedTx(tx, u.fee);
+  u.signers.reserve(keyInputs);
+  for (size_t i = 0; i < tx.inputs.size(); ++i) {
+    if (boost::get<PqInput>(tx.inputs[i]).keyRef == PQ_NO_KEY_REF) {
+      u.signers.push_back(static_cast<uint32_t>(i));
+    }
+  }
+  u.digests = signing.useV2
+      ? CryptoPQ::txSigningDigestsV2(unsigned_, signing.chainId, u.signers)
+      : std::vector<CryptoPQ::Hash256>(u.signers.size(), CryptoPQ::txSigningDigest(unsigned_));
+  return u;
+}
+
+}  // namespace
+
+PqTransactionBuildResult buildPqTransactionWithProof(
+    const std::vector<PqSpendInput>& inputs,
+    const std::vector<PqSendOutput>& outputs,
+    const std::vector<PqInputAuth>& inputAuth,
+    uint64_t unlockHeight,
+    const std::vector<uint8_t>& extra,
+    const PqSigningContext& signing) {
+  if (isPqRecovery(signing.txType)) {
+    throw std::runtime_error("buildPqTransaction: recovery transactions use buildPqRecoveryTransaction");
+  }
+  if (inputAuth.size() != inputs.size()) {
+    throw std::runtime_error("buildPqTransaction: input auth count mismatch");
+  }
+  std::vector<CryptoPQ::DsaPublicKey> keys;
+  keys.reserve(inputAuth.size());
+  for (const auto& a : inputAuth) keys.push_back(a.spendPub);
+
+  PqTransactionBuildResult result;
+  const UnsignedPqBuild u =
+      assembleUnsignedPqTransaction(inputs, outputs, keys, unlockHeight, extra, signing, result);
 
   // Sign every KEY-CARRYING input with its authorizing secret key; sigs go to
   // Transaction.pqSignatures in input order, and consensus verifies each against
   // the key that input carries. A key-reference input gets no signature: the
   // signature of the input it references covers the whole body, this input
   // included.
-  //
-  // Under transcript v1 there is one digest for the whole transaction. Under v2
-  // each signed input gets its own, binding the chain identity, every input's key
-  // reference and the input's index, so a signature cannot be moved to another
-  // position or another network.
-  const CryptoPQ::UnsignedTx unsigned_ = pqUnsignedTx(tx, fee);
-  std::vector<uint32_t> signers;
-  signers.reserve(keyInputs);
-  for (size_t i = 0; i < tx.inputs.size(); ++i) {
-    if (boost::get<PqInput>(tx.inputs[i]).keyRef == PQ_NO_KEY_REF) {
-      signers.push_back(static_cast<uint32_t>(i));
+  result.tx.pqSignatures.reserve(u.signers.size());
+  for (size_t k = 0; k < u.signers.size(); ++k) {
+    result.tx.pqSignatures.push_back(CryptoPQ::dsa_sign(
+        inputAuth[u.signers[k]].spendSk, u.digests[k].data(), u.digests[k].size()));
+  }
+  return result;
+}
+
+PqTransactionBuildResult buildPqRecoveryTransaction(
+    const std::vector<PqSpendInput>& inputs,
+    const std::vector<PqSendOutput>& outputs,
+    const std::vector<PqRecoveryAuth>& inputAuth,
+    const std::vector<uint8_t>& extra,
+    const PqSigningContext& signing) {
+  if (!(signing.useV2 && signing.groupedAuth) || !isPqRecovery(signing.txType)) {
+    throw std::runtime_error(
+        "buildPqRecoveryTransaction: needs a TX_PQ_RECOVERY context with transcript v2 and grouped authorization");
+  }
+  if (inputAuth.size() != inputs.size()) {
+    throw std::runtime_error("buildPqRecoveryTransaction: input auth count mismatch");
+  }
+  std::vector<CryptoPQ::DsaPublicKey> keys;
+  keys.reserve(inputAuth.size());
+  for (const auto& a : inputAuth) {
+    if (!CryptoPQ::xiMatchesKey(a.xi, a.spendPub)) {
+      throw std::runtime_error("buildPqRecoveryTransaction: xi does not match its spend key");
     }
-  }
-  const std::vector<CryptoPQ::Hash256> digests =
-      signing.useV2
-          ? CryptoPQ::txSigningDigestsV2(unsigned_, signing.chainId, signers)
-          : std::vector<CryptoPQ::Hash256>(signers.size(), CryptoPQ::txSigningDigest(unsigned_));
-
-  tx.pqSignatures.reserve(signers.size());
-  for (size_t k = 0; k < signers.size(); ++k) {
-    tx.pqSignatures.push_back(CryptoPQ::dsa_sign(
-        inputAuth[signers[k]].spendSk, digests[k].data(), digests[k].size()));
+    keys.push_back(a.spendPub);
   }
 
+  PqTransactionBuildResult result;
+  const UnsignedPqBuild u =
+      assembleUnsignedPqTransaction(inputs, outputs, keys, 0, extra, signing, result);
+  if (u.signers.size() > parameters::MAX_XI_PROOFS_PER_TX) {
+    throw std::runtime_error("buildPqRecoveryTransaction: too many distinct spend keys for one recovery transaction");
+  }
+
+  // One xi-proof per key group, bound to the network, the full key, the group's
+  // index and the group's transcript-v2 digest (spec v0.6, 8.2).
+  result.tx.pqXiProofs.reserve(u.signers.size());
+  for (size_t k = 0; k < u.signers.size(); ++k) {
+    const PqRecoveryAuth& a = inputAuth[u.signers[k]];
+    const std::vector<uint8_t> context =
+        CryptoPQ::xiProofContext(signing.chainId, a.spendPub, u.signers[k], u.digests[k]);
+    result.tx.pqXiProofs.push_back(CryptoPQ::xiProofProve(a.xi, a.spendPub, context));
+  }
   return result;
 }
 

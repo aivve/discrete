@@ -16,6 +16,11 @@ namespace CryptoNote {
 struct PqUpgradeHeights {
   uint32_t transcriptV2 = 0xFFFFFFFFu;
   uint32_t groupedAuth  = 0xFFFFFFFFu;
+  // RECOVERY_ONLY for ML-DSA-65 (auth-resilience spec v0.6, section 8): from
+  // this height the ML-DSA normal path is refused, and TX_PQ_RECOVERY becomes
+  // valid once the activation is parameters::PQ_RECOVERY_ACTIVATION_DEPTH deep.
+  // Unscheduled on every network; a drill sets it explicitly.
+  uint32_t recoveryOnly = 0xFFFFFFFFu;
 };
 
 }  // namespace CryptoNote

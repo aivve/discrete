@@ -34,6 +34,7 @@
 
 #include "Account.h"
 #include "CryptoNoteConfig.h"
+#include "PqTxType.h"
 #include "CryptoNoteFormatUtils.h"
 #include "CryptoNoteTools.h"
 #include "TransactionExtra.h"
@@ -228,10 +229,37 @@ void serialize(Transaction& tx, ISerializer& serializer) {
       ++pqCount;
     }
   }
+  if (isPqRecovery(tx.txType)) {
+    // TX_PQ_RECOVERY: one length-prefixed xi-proof per key-carrying input in
+    // place of the fixed-size ML-DSA signatures. The length is bounded before
+    // any allocation, so a hostile blob cannot make the parser reserve more than
+    // MAX_XI_PROOF_SIZE per proof.
+    if (serializer.type() == ISerializer::OUTPUT) {
+      for (auto& proof : tx.pqXiProofs) {
+        uint64_t len = proof.size();
+        serializer(len, "xi_proof_len");
+        serializer.binary(proof.data(), proof.size(), "xi_proof");
+      }
+    } else {
+      tx.pqSignatures.clear();
+      tx.pqXiProofs.resize(pqCount);
+      for (auto& proof : tx.pqXiProofs) {
+        uint64_t len = 0;
+        serializer(len, "xi_proof_len");
+        if (len == 0 || len > parameters::MAX_XI_PROOF_SIZE) {
+          throw std::runtime_error("xi-proof length out of range");
+        }
+        proof.resize(static_cast<size_t>(len));
+        serializer.binary(proof.data(), proof.size(), "xi_proof");
+      }
+    }
+    return;
+  }
   if (serializer.type() == ISerializer::OUTPUT) {
     for (auto& sig : tx.pqSignatures)
       serializer.binary(sig.data(), PQ_SIGNATURE_SIZE, "pq_sig");
   } else {
+    tx.pqXiProofs.clear();
     tx.pqSignatures.resize(pqCount);
     for (auto& sig : tx.pqSignatures)
       serializer.binary(sig.data(), PQ_SIGNATURE_SIZE, "pq_sig");

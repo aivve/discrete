@@ -622,7 +622,7 @@ path, and payments that arrive later are not lost.
 |---|---|---|
 | 0 (this branch) | hash-anchor guard and tests (merged in PR #9); this spec; registry scaffolding with every primitive and suite `ACTIVE`; NUMS canary key derivation; the v0.5 commit/reveal library with test vectors, kept as the fallback and not wired into validation | none |
 | 0.5 | proof-system selection: benchmark the candidates of 8.3 against its rules, an independent verifier, proof test vectors | none |
-| 1 | dormant hard fork together with `PQ_TRANSCRIPT_V2_HEIGHT`: registry, `RECOVERY_ONLY`, the LEGACY RECOVERY path with ξ-proof (8.2), SINGLE on `0x0101`, NUMS canary; consensus work starts after the 8.4 tests exist | yes, dormant |
+| 1 | dormant hard fork together with `PQ_TRANSCRIPT_V2_HEIGHT`: registry, `RECOVERY_ONLY`, the LEGACY RECOVERY path with ξ-proof (8.2), SINGLE on `0x0101`, NUMS canary; consensus work starts after the 8.4 tests exist. Implementation in progress on branch `auth-resilience/phase-1` (PHASE-1-IMPLEMENTATION.md) | yes, dormant |
 | 2 | wallet `rescue` command; testnet drill with forced activation; emergency release kit where manual activation is a height choice | none |
 | next | RECOVERABLE policy outputs for new coins (12.1 layer 2) | yes |
 | later | VAULT and GUARDED policy outputs, ceremony canary, Phase 2 with commitment suite and turnstile | yes |

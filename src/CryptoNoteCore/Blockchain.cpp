@@ -1949,10 +1949,11 @@ bool Blockchain::checkTransactionInputs(const Transaction& tx, const Crypto::Has
           validationHeight == AT_TIP ? getCurrentBlockchainHeight() : validationHeight;
       if (!m_currency.isPqTransferTypeAllowedAt(tx.txType, height)) {
         logger(INFO, BRIGHT_WHITE)
-            << "Rejecting tx " << getObjectHash(tx) << ": PQ delivery subtype "
+            << "Rejecting tx " << getObjectHash(tx) << ": PQ transfer subtype "
             << static_cast<int>(tx.txType) << " is not accepted at height " << height
             << " (outContext-v2 declaration activates at "
-            << m_currency.pqDeliveryV2Height() << ")";
+            << m_currency.pqDeliveryV2Height() << ", RECOVERY_ONLY at "
+            << m_currency.pqUpgradeHeights().recoveryOnly << ")";
         return false;
       }
       return checkPqInputs(tx, pmax_used_block_height);
@@ -2642,6 +2643,7 @@ bool Blockchain::pushBlock(const Block& blockData, const std::vector<Transaction
     }
 
     size_t freeRegCount = 0;
+    size_t xiProofCount = 0;
     std::unordered_set<Crypto::Hash> pqRegistrationsInBlock;
 
     for (size_t i = 0; i < transactions.size(); ++i) {
@@ -2660,6 +2662,16 @@ bool Blockchain::pushBlock(const Block& blockData, const std::vector<Transaction
           abortCurrentBlockTxn();
           return false;
         }
+      }
+      // Deterministic verification-work ceiling for recovery spends (spec v0.6,
+      // 8.2 rule 5): one unit per xi-proof, checked before any proof is verified.
+      xiProofCount += curTx.pqXiProofs.size();
+      if (xiProofCount > parameters::MAX_XI_PROOFS_PER_BLOCK) {
+        logger(INFO, BRIGHT_WHITE) << "Block " << blockHash
+          << " exceeds the xi-proof verification limit";
+        bvc.m_verification_failed = true;
+        abortCurrentBlockTxn();
+        return false;
       }
       TransactionExtraPqAccountRegistration pqReg;
       if (getPqAccountRegistrationFromExtra(curTx.extra, pqReg)) {

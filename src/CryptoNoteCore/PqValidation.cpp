@@ -31,6 +31,7 @@
 
 #include "crypto/crypto.h"
 #include "crypto_pq/PqDerive.h"
+#include "crypto_pq/PqXiProof.h"
 #include "crypto_pq/PqDsa.h"
 
 namespace CryptoNote {
@@ -173,8 +174,29 @@ bool checkPqTransactionSemantic(const Transaction& tx, std::string* error) {
   if (keyInputs > parameters::MAX_PQ_INPUTS_PER_TX) {
     return fail(error, "too many key-carrying PQ inputs");
   }
-  if (tx.pqSignatures.size() != keyInputs) {
-    return fail(error, "pqSignatures count must equal the key-carrying input count");
+  if (isPqRecovery(tx.txType)) {
+    // RECOVERY path: a xi-proof per key group instead of an ML-DSA signature.
+    if (!tx.pqSignatures.empty()) {
+      return fail(error, "TX_PQ_RECOVERY carries ML-DSA signatures");
+    }
+    if (keyInputs > parameters::MAX_XI_PROOFS_PER_TX) {
+      return fail(error, "too many key groups in a recovery transaction");
+    }
+    if (tx.pqXiProofs.size() != keyInputs) {
+      return fail(error, "xi-proof count must equal the key-carrying input count");
+    }
+    for (const auto& proof : tx.pqXiProofs) {
+      if (proof.empty() || proof.size() > parameters::MAX_XI_PROOF_SIZE) {
+        return fail(error, "xi-proof size out of range");
+      }
+    }
+  } else {
+    if (!tx.pqXiProofs.empty()) {
+      return fail(error, "xi-proofs on a non-recovery transaction");
+    }
+    if (tx.pqSignatures.size() != keyInputs) {
+      return fail(error, "pqSignatures count must equal the key-carrying input count");
+    }
   }
   if (tx.extra.size() > parameters::MAX_EXTRA_SIZE_PQ) {
     return fail(error, "tx_extra exceeds MAX_EXTRA_SIZE_PQ");
@@ -407,7 +429,17 @@ bool checkPqTransactionInputs(const Transaction& tx,
       return fail(error, "key reference does not match a key-carrying input");
     }
   }
-  if (tx.pqSignatures.size() != signers.size()) {
+  const bool recovery = isPqRecovery(tx.txType);
+  if (recovery) {
+    // The bound context of a xi-proof is defined on the version-2 digest, and
+    // RECOVERY_ONLY never precedes grouped authorization (Currency enforces it).
+    if (!(signing.useV2 && signing.groupedAuth)) {
+      return fail(error, "recovery transactions require transcript v2 and grouped authorization");
+    }
+    if (!tx.pqSignatures.empty() || tx.pqXiProofs.size() != signers.size()) {
+      return fail(error, "xi-proof count must equal the key-carrying input count");
+    }
+  } else if (tx.pqSignatures.size() != signers.size() || !tx.pqXiProofs.empty()) {
     return fail(error, "pqSignatures count must equal the key-carrying input count");
   }
 
@@ -500,6 +532,31 @@ bool checkPqTransactionInputs(const Transaction& tx,
       signing.useV2
           ? CryptoPQ::txSigningDigestsV2(unsigned_, signing.chainId, signers)
           : std::vector<CryptoPQ::Hash256>(signers.size(), CryptoPQ::txSigningDigest(unsigned_));
+
+  if (recovery) {
+    // RECOVERY path (spec v0.6, 8.2). Every check above — structure, each
+    // output's spend_commit opening under the exact key, nullifiers, balance,
+    // fee — has passed before any proof is verified. Each key group's proof is
+    // bound to the network, the suite, the full key, the group's index and the
+    // group's transcript-v2 digest.
+    if (!CryptoPQ::xiProofBackendAvailable()) {
+      return fail(error, "xi-proof backend not available in this build");
+    }
+    for (size_t k = 0; k < signers.size(); ++k) {
+      const PqInput& in = boost::get<PqInput>(tx.inputs[signers[k]]);
+      const CryptoPQ::DsaPublicKey pub = toDsaPub(in.authPub);
+      const std::vector<uint8_t> context =
+          CryptoPQ::xiProofContext(signing.chainId, pub, signers[k], digests[k]);
+      const std::vector<uint8_t>& proof = tx.pqXiProofs[k];
+      if (!CryptoPQ::xiProofVerify(pub, context, proof.data(), proof.size())) {
+        return fail(error, "xi-proof verification failed");
+      }
+    }
+    if (outNullifiers) {
+      *outNullifiers = std::move(computed);
+    }
+    return true;
+  }
 
   for (size_t k = 0; k < signers.size(); ++k) {
     const PqInput& in = boost::get<PqInput>(tx.inputs[signers[k]]);

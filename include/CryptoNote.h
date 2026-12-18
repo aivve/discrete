@@ -139,6 +139,11 @@ struct Transaction : public TransactionPrefix {
   // inputs have none. Analogous to CN's ring-sig vector; size enforced at
   // compile time. Empty for coinbase (BaseInput only) and TX_FREE_REG (no inputs).
   std::vector<std::array<uint8_t, PQ_SIGNATURE_SIZE>> pqSignatures;
+  // TX_PQ_RECOVERY only: one xi-proof per key-carrying input, in input order,
+  // in place of pqSignatures (which is then empty). Each is a length-prefixed
+  // blob of at most parameters::MAX_XI_PROOF_SIZE bytes; the transaction hash
+  // covers them, so a block commits to its proof bytes.
+  std::vector<std::vector<uint8_t>> pqXiProofs;
 };
 
 constexpr size_t PQ_VIEW_PUB_SIZE = 1184;  // ML-KEM-768 encapsulation key

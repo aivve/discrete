@@ -32,6 +32,7 @@
 #include "CryptoNoteCore/CryptoNoteFormatUtils.h"
 #include "Wallet/PqWallet.h"
 #include "Wallet/PqTransactionBuilder.h"
+#include "crypto_pq/PqXiProof.h"
 #include "Wallet/WalletLedger.h"
 #include "crypto_pq/PqOutputBuilder.h"
 #include "crypto_pq/PqSeed.h"
@@ -1775,6 +1776,160 @@ bool runGroupedAuthGate(uint32_t activationHeight) {
   return ok;
 }
 
+// Auth-resilience RECOVERY drill (DISCRETE-AUTH-SPEC-001 v0.6, section 8) on a
+// live Core with forced activation: delivery v2 and transcript v2 at 13,
+// RECOVERY_ONLY at 20, so recovery spends become valid at 20 + K = 40. Walks the
+// boundaries in spec 8.4: a normal spend before activation, the normal path
+// refused from 20 (pool and block), a recovery spend refused at 20 and at
+// 39 = K - 1, admitted and mined at 40, a double spend refused, and a proof
+// moved into another transaction refused. Without a xi-proof backend the
+// recovery spend must stay refused after activation too.
+bool runRecoveryDrill() {
+  using namespace CryptoNote;
+  Logging::ConsoleLogger logger(Logging::ERROR);
+  const uint32_t kRecoveryOnly = 20;
+  const uint32_t kFirstRecovery = kRecoveryOnly + parameters::PQ_RECOVERY_ACTIVATION_DEPTH;
+  const Currency currency = CurrencyBuilder(logger)
+      .testnet(true)
+      .upgradeHeightV2(1).upgradeHeightV3(1).upgradeHeightV4(1)
+      .upgradeHeightV5(11).upgradeHeightV6(12)
+      .pqDeliveryV2Height(13)
+      .pqTranscriptV2Height(13)
+      .pqRecoveryOnlyHeight(kRecoveryOnly)
+      .currency();
+  const std::filesystem::path dataDir("pq_recovery_drill_data");
+  std::error_code ec;
+  std::filesystem::remove_all(dataDir, ec);
+  std::filesystem::create_directories(dataDir, ec);
+  System::Dispatcher dispatcher;
+  Core core(currency, nullptr, logger, dispatcher);
+  CoreConfig config; config.configFolder = dataDir.string();
+  MinerConfig minerConfig;
+  if (!expect(core.init(config, minerConfig, false), "recovery: init")) return false;
+  bool ok = [&]() {
+    test_generator gen(currency);
+    gen.setBlockchain(&core.get_blockchain_storage());
+    AccountBase miner; miner.generate();
+    Block genesis;
+    if (!expect(core.getBlockByHash(core.getBlockIdByHeight(0), genesis), "recovery: genesis")) return false;
+    std::vector<size_t> genesisSizes;
+    gen.addBlock(genesis, 0, 0, genesisSizes, 0);
+    uint64_t ts = static_cast<uint64_t>(std::time(nullptr)) - 86400 * 2;
+    const uint64_t step = currency.difficultyTarget() * 10;
+    auto mineTo = [&](uint32_t height) {
+      while (core.getCurrentBlockchainHeight() < height) {
+        if (!mineBlock(core, currency, gen, miner, ts)) return false;
+        ts += step;
+      }
+      return true;
+    };
+    if (!expect(mineTo(14), "recovery: fund")) return false;
+
+    auto coinbaseInput = [&](uint32_t height) {
+      Block b;
+      core.getBlockByHash(core.getBlockIdByHeight(height), b);
+      PqSpendInput in{};
+      in.prevTxid = getObjectHash(b.baseTransaction);
+      in.amount = b.baseTransaction.outputs.at(0).amount;
+      in.rho = CryptoPQ::coinbaseRho(miner.pqSpendPk(), height, 0);
+      return in;
+    };
+    const auto recipient = pqKeysFromPattern(9, 2);
+    auto payAll = [&](const std::vector<PqSpendInput>& ins, uint64_t fee) {
+      uint64_t total = 0;
+      for (const auto& in : ins) total += in.amount;
+      return std::vector<PqSendOutput>{PqSendOutput{recipient.viewPub, recipient.spendPub, total - fee}};
+    };
+    PqSigningContext normal;
+    normal.useV2 = true;
+    normal.groupedAuth = true;
+    normal.txType = TX_PQ_V2;
+    std::memcpy(normal.chainId.data(), currency.genesisBlockHash().data, normal.chainId.size());
+    PqSigningContext recovery = normal;
+    recovery.txType = TX_PQ_RECOVERY;
+
+    // PQ inputs carry no amount, so the generator is told each fee up front.
+    auto normalSpend = [&](const std::vector<PqSpendInput>& ins) {
+      Transaction tx = buildPqTransaction(ins, payAll(ins, 50), miner.pqSpendPk(), miner.pqSpendSk(),
+                                          0, {}, normal);
+      gen.setTxFee(getObjectHash(tx), 50);
+      return tx;
+    };
+    auto recoverySpend = [&](const std::vector<PqSpendInput>& ins, uint64_t fee) {
+      std::vector<PqRecoveryAuth> auth(ins.size());
+      for (auto& a : auth) { a.spendPub = miner.pqSpendPk(); a.xi = miner.pqSpendXi(); }
+      Transaction tx = buildPqRecoveryTransaction(ins, payAll(ins, fee), auth, {}, recovery).tx;
+      gen.setTxFee(getObjectHash(tx), fee);
+      return tx;
+    };
+    auto submit = [&](const Transaction& built) {
+      const BinaryArray blob = toBinaryArray(built);
+      Transaction tx;
+      tx_verification_context tvc{};
+      if (!fromBinaryArray(tx, blob)) return tvc;
+      core.handleIncomingTransaction(tx, getObjectHash(tx), blob.size(), tvc, false,
+                                     core.getCurrentBlockchainHeight());
+      return tvc;
+    };
+
+    // Before RECOVERY_ONLY: the ordinary path works and mines.
+    const Transaction before = normalSpend({coinbaseInput(1)});
+    if (!expect(submit(before).m_added_to_pool, "recovery: normal spend admitted before activation")) return false;
+    if (!expect(mineBlockWithTxs(core, currency, gen, miner, ts, {before}), "recovery: normal spend mined")) return false;
+    ts += step;
+
+    // From RECOVERY_ONLY the normal path is refused, in the pool and in a block.
+    if (!expect(mineTo(kRecoveryOnly), "recovery: reach activation")) return false;
+    const Transaction lateNormal = normalSpend({coinbaseInput(2)});
+    if (!expect(!submit(lateNormal).m_added_to_pool, "recovery: normal spend refused at RECOVERY_ONLY")) return false;
+    if (!expect(!mineBlockWithTxs(core, currency, gen, miner, ts, {lateNormal}),
+                "recovery: a block carrying a normal spend is refused")) return false;
+
+    if (!CryptoPQ::xiProofBackendAvailable()) {
+      // No backend: building a recovery spend must fail, and none can ever pass.
+      bool threw = false;
+      try { (void)recoverySpend({coinbaseInput(2)}, 50); } catch (const std::exception&) { threw = true; }
+      if (!expect(threw, "recovery: no backend, no recovery spend")) return false;
+      std::cout << "[SKIP] recovery drill proof steps: no xi-proof backend" << std::endl;
+      return true;
+    }
+
+    // Recovery spends: refused until the activation is K deep.
+    const std::vector<PqSpendInput> rescueIns = {coinbaseInput(2), coinbaseInput(3)};
+    const Transaction early = recoverySpend(rescueIns, 50);
+    if (!expect(early.pqXiProofs.size() == 1 && boost::get<PqInput>(early.inputs[1]).keyRef == 0,
+                "recovery: one proof for the key group")) return false;
+    if (!expect(!submit(early).m_added_to_pool, "recovery: refused at RECOVERY_ONLY")) return false;
+    if (!expect(mineTo(kFirstRecovery - 1), "recovery: reach K - 1")) return false;
+    if (!expect(!submit(early).m_added_to_pool, "recovery: refused at K - 1")) return false;
+    if (!expect(mineTo(kFirstRecovery), "recovery: reach K")) return false;
+
+    const tx_verification_context admitted = submit(early);
+    if (!expect(admitted.m_added_to_pool && !admitted.m_verification_failed,
+                "recovery: admitted at K")) return false;
+    if (!expect(mineBlockWithTxs(core, currency, gen, miner, ts, {early}), "recovery: mined at K")) return false;
+    ts += step;
+
+    // The same outputs again: a double spend by nullifier.
+    if (!expect(!submit(recoverySpend({coinbaseInput(2)}, 60)).m_added_to_pool,
+                "recovery: double spend refused")) return false;
+
+    // A proof lifted from one transaction into another with different outputs.
+    const Transaction donor = recoverySpend({coinbaseInput(4)}, 70);
+    Transaction forged = recoverySpend({coinbaseInput(4)}, 80);
+    forged.pqXiProofs = donor.pqXiProofs;
+    if (!expect(!submit(forged).m_added_to_pool, "recovery: moved proof refused")) return false;
+    // The honest one still goes through.
+    if (!expect(submit(donor).m_added_to_pool, "recovery: honest spend of another output admitted")) return false;
+    std::cout << "[PASS] recovery drill: normal path refused from " << kRecoveryOnly
+              << ", recovery refused at K-1, mined at " << kFirstRecovery << std::endl;
+    return true;
+  }();
+  core.deinit();
+  std::filesystem::remove_all(dataDir, ec);
+  return ok;
+}
+
 }  // namespace
 
 // A checkpoint authenticates only the block at its own height. A block between
@@ -2005,6 +2160,10 @@ bool runCoinbaseOutputMaturity() {
 }
 
 int main() {
+  if (!runRecoveryDrill()) {
+    std::cerr << "[FAIL] PQ auth-resilience recovery drill" << std::endl;
+    return 1;
+  }
   if (!runDeliveryV2HistoricalSpend()) return 1;
   if (!runGroupedAuthGate(0)) {
     std::cerr << "[FAIL] PQ grouped-authorization activation gate test" << std::endl;

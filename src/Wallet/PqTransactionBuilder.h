@@ -198,6 +198,28 @@ PqTransactionBuildResult buildPqTransactionWithProof(
     const std::vector<uint8_t>& extra = {},
     const PqSigningContext& signing = PqSigningContext());
 
+// Authority for one input on the RECOVERY path (auth-resilience spec v0.6,
+// section 8): the legacy spend key and the keygen seed xi it came from. No
+// ML-DSA secret is needed or used.
+struct PqRecoveryAuth {
+  CryptoPQ::DsaPublicKey spendPub{};
+  CryptoPQ::DsaKeypairSeed xi{};
+  ~PqRecoveryAuth() { sodium_memzero(xi.data(), xi.size()); }
+};
+
+// Build a TX_PQ_RECOVERY: the same inputs, outputs and grouping as a transfer,
+// with one xi-proof per key group in place of ML-DSA signatures. `signing` must
+// be the context for the block the transaction targets with txType set to
+// TX_PQ_RECOVERY; it requires transcript v2 and grouped authorization. At most
+// parameters::MAX_XI_PROOFS_PER_TX distinct keys. Throws if this binary has no
+// xi-proof backend or a seed does not match its key.
+PqTransactionBuildResult buildPqRecoveryTransaction(
+    const std::vector<PqSpendInput>& inputs,
+    const std::vector<PqSendOutput>& outputs,
+    const std::vector<PqRecoveryAuth>& inputAuth,
+    const std::vector<uint8_t>& extra,
+    const PqSigningContext& signing);
+
 // Translate a final signed wire transaction into the pure payment-proof view,
 // including its canonical txid and inputs hash. Throws if any output is not a
 // well-sized PqOutput.

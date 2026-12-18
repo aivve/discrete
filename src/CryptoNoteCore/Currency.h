@@ -129,10 +129,26 @@ public:
   // pqSigningContextForHeight with these values.
   PqUpgradeHeights pqUpgradeHeights() const { return m_pqUpgradeHeights; }
   // Which transfer subtype a transaction in a block at `height` must declare.
+  //
+  // RECOVERY_ONLY (auth-resilience spec v0.6, section 8): from
+  // pqUpgradeHeights().recoveryOnly the ML-DSA normal path is refused, so TX_PQ
+  // and TX_PQ_V2 stop being accepted; TX_PQ_RECOVERY is accepted once the
+  // activation block is parameters::PQ_RECOVERY_ACTIVATION_DEPTH deep. Pool and
+  // chain both decide through here, so the pool drops normal-path spends at the
+  // activation height and admits recovery spends exactly when blocks may.
   bool isPqTransferTypeAllowedAt(uint8_t txType, uint32_t height) const {
-    if (txType == TX_PQ)    return height <  m_pqDeliveryV2Height;
-    if (txType == TX_PQ_V2) return height >= m_pqDeliveryV2Height;
+    const bool recoveryOnly = height >= m_pqUpgradeHeights.recoveryOnly;
+    if (txType == TX_PQ)    return height <  m_pqDeliveryV2Height && !recoveryOnly;
+    if (txType == TX_PQ_V2) return height >= m_pqDeliveryV2Height && !recoveryOnly;
+    if (txType == TX_PQ_RECOVERY) return isPqRecoveryActiveAt(height);
     return false;
+  }
+  // True once a recovery spend may appear in a block at `height`.
+  bool isPqRecoveryActiveAt(uint32_t height) const {
+    const uint32_t start = m_pqUpgradeHeights.recoveryOnly;
+    if (start == 0xFFFFFFFFu) return false;
+    const uint64_t first = static_cast<uint64_t>(start) + parameters::PQ_RECOVERY_ACTIVATION_DEPTH;
+    return static_cast<uint64_t>(height) >= first;
   }
 
   const Block& genesisBlock() const { return m_genesisBlock; }
@@ -333,6 +349,8 @@ public:
     return *this;
   }
   CurrencyBuilder& pqGroupedAuthHeight(uint32_t val) { m_currency.m_pqUpgradeHeights.groupedAuth = val; return *this; }
+  // RECOVERY_ONLY activation for ML-DSA-65. Unscheduled by default; set for drills.
+  CurrencyBuilder& pqRecoveryOnlyHeight(uint32_t val) { m_currency.m_pqUpgradeHeights.recoveryOnly = val; return *this; }
 
   CurrencyBuilder& testnet(bool val) { m_currency.m_testnet = val; return *this; }
 

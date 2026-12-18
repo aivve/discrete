@@ -100,6 +100,9 @@ namespace CryptoNote {
         m_pqUpgradeHeights.transcriptV2 = parameters::PQ_TRANSCRIPT_V2_HEIGHT_TESTNET;
         m_pqUpgradeHeights.groupedAuth = parameters::PQ_GROUPED_AUTH_HEIGHT_TESTNET;
       }
+      if (m_pqUpgradeHeights.recoveryOnly == parameters::PQ_RECOVERY_ONLY_HEIGHT) {
+        m_pqUpgradeHeights.recoveryOnly = parameters::PQ_RECOVERY_ONLY_HEIGHT_TESTNET;
+      }
     }
 
     // Key references are only defined under the version-2 digest (it is what
@@ -107,6 +110,16 @@ namespace CryptoNote {
     if (m_pqUpgradeHeights.groupedAuth < m_pqUpgradeHeights.transcriptV2) {
       logger(ERROR, BRIGHT_RED) << "Grouped authorization height " << m_pqUpgradeHeights.groupedAuth
                                 << " is below the transcript v2 height " << m_pqUpgradeHeights.transcriptV2;
+      return false;
+    }
+
+    // The recovery path is defined on the version-2 digest with grouped
+    // authorization and v2 delivery, so RECOVERY_ONLY cannot precede any of them.
+    if (m_pqUpgradeHeights.recoveryOnly != 0xFFFFFFFFu &&
+        (m_pqUpgradeHeights.recoveryOnly < m_pqUpgradeHeights.groupedAuth ||
+         m_pqUpgradeHeights.recoveryOnly < m_pqDeliveryV2Height)) {
+      logger(ERROR, BRIGHT_RED) << "RECOVERY_ONLY height " << m_pqUpgradeHeights.recoveryOnly
+                                << " is below grouped authorization or v2 delivery";
       return false;
     }
 
@@ -523,6 +536,7 @@ namespace CryptoNote {
 
     pqDeliveryV2Height(parameters::PQ_DELIVERY_V2_HEIGHT);
     pqTranscriptV2Height(parameters::PQ_TRANSCRIPT_V2_HEIGHT);
+    pqRecoveryOnlyHeight(parameters::PQ_RECOVERY_ONLY_HEIGHT);
     pqGroupedAuthHeight(parameters::PQ_GROUPED_AUTH_HEIGHT);
     testnet(false);
   }

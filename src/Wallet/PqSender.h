@@ -176,6 +176,37 @@ struct PqConsolidationResult {
   PqSendResult transaction;
 };
 
+// Auth-resilience rescue (spec v0.6, section 8): after RECOVERY_ONLY, move the
+// wallet's legacy outputs with xi-proofs instead of ML-DSA signatures. One call
+// builds one TX_PQ_RECOVERY over as many spendable outputs as fit: at most
+// parameters::MAX_XI_PROOFS_PER_TX distinct spend keys and kMaxRescueInputs
+// inputs. Run it again for what remains.
+struct PqRescueRequest {
+  uint64_t explicitFee = 0;          // 0 = the TX_PQ fee floor
+  CryptoPQ::Hash256 genesisId{};
+  uint32_t signingHeight = 0;        // the height the transaction targets
+  PqUpgradeHeights upgradeHeights;   // must have recovery active at signingHeight (caller checks)
+  PqDepositScheme scheme = PqDepositScheme::AggregatedMultikey;
+  // Where the rescued value goes. Default: the wallet's own primary address.
+  // ξ stays secret, so outputs there remain spendable by xi-proof later.
+  bool hasDestination = false;
+  PqSendOutput destination;
+};
+
+struct PqRescueResult {
+  PqTransactionBuildResult transaction;
+  std::vector<PqSpendInput> selected;
+  uint64_t amount = 0;            // paid to the destination
+  uint64_t fee = 0;
+  std::size_t remainingInputs = 0; // spendable outputs left for another rescue
+};
+
+constexpr std::size_t kMaxRescueInputs = 256;
+
+PqRescueResult buildPqRescue(const std::vector<PqSpendInput>& available,
+                             const PqWalletKeys& keys,
+                             const PqRescueRequest& req);
+
 enum class PqSendErrorCode {
   NoRecipients,
   ZeroAmount,

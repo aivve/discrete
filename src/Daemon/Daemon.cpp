@@ -37,6 +37,7 @@
 #include "Checkpoints/CheckpointsData.h"
 #include "CheckpointsDns/CheckpointsDnsFetch.h"
 #include "CryptoNoteCore/CryptoNoteTools.h"
+#include "crypto_pq/PqXiProof.h"
 #include "CryptoNoteCore/CryptoNoteFormatUtils.h"
 #include "CryptoNoteCore/Core.h"
 #include "CryptoNoteCore/CoreConfig.h"
@@ -75,6 +76,9 @@ namespace
   const command_line::arg_descriptor<bool>        arg_print_genesis_tx          = { "print-genesis-tx", "Prints genesis' block tx hex to insert it to config and exits" };
   const command_line::arg_descriptor<bool>        arg_testnet_on                = { "testnet", "Join the public testnet: testnet genesis, network id, seed nodes, ports and data folder, "
     "no checkpoints, and the testnet upgrade schedule. The wallet must be launched with --testnet flag.", false };
+  const command_line::arg_descriptor<uint32_t>    arg_testnet_recovery_only     = { "testnet-recovery-only-height",
+    "Testnet drills only: activate RECOVERY_ONLY for ML-DSA-65 at <height> (auth-resilience spec v0.6, section 8). "
+    "Nodes that do not set the same height fork off, so use it only on an isolated drill network.", 0 };
   const command_line::arg_descriptor<std::string> arg_load_checkpoints          = { "load-checkpoints", "<filename> Load checkpoints from csv file", "" };
   const command_line::arg_descriptor<bool>        arg_disable_checkpoints       = { "without-checkpoints", "Synchronize without checkpoints" };
   const command_line::arg_descriptor<std::string> arg_rollback                  = { "rollback", "Rollback blockchain to <height> (raw, unguarded — dev use)", "", true };
@@ -155,6 +159,7 @@ int main(int argc, char* argv[])
     command_line::add_arg(desc_cmd_sett, arg_log_level);
     command_line::add_arg(desc_cmd_sett, arg_no_console);
     command_line::add_arg(desc_cmd_sett, arg_testnet_on);
+    command_line::add_arg(desc_cmd_sett, arg_testnet_recovery_only);
     command_line::add_arg(desc_cmd_sett, arg_print_genesis_tx);
     command_line::add_arg(desc_cmd_sett, arg_load_checkpoints);
     command_line::add_arg(desc_cmd_sett, arg_disable_checkpoints);
@@ -272,6 +277,18 @@ int main(int argc, char* argv[])
     //create objects and link them
     CryptoNote::CurrencyBuilder currencyBuilder(logManager);
     currencyBuilder.testnet(testnet_mode);
+    const uint32_t recoveryOnlyHeight = command_line::get_arg(vm, arg_testnet_recovery_only);
+    if (recoveryOnlyHeight != 0) {
+      if (!testnet_mode) {
+        logger(ERROR, BRIGHT_RED) << "--" << arg_testnet_recovery_only.name << " requires --testnet";
+        return 1;
+      }
+      currencyBuilder.pqRecoveryOnlyHeight(recoveryOnlyHeight);
+      logger(WARNING, BRIGHT_YELLOW) << "RECOVERY DRILL: RECOVERY_ONLY activates at height " << recoveryOnlyHeight
+                                     << "; recovery spends from height "
+                                     << recoveryOnlyHeight + CryptoNote::parameters::PQ_RECOVERY_ACTIVATION_DEPTH
+                                     << ". This node forks off any network that does not use the same height.";
+    }
     try {
       currencyBuilder.currency();
     }
@@ -284,6 +301,7 @@ int main(int argc, char* argv[])
 
     // First-seen finality is a node-local fork-choice rule enforced from genesis
     // by CRYPTONOTE_FINALITY_DEPTH — not a runtime option. See CryptoNoteConfig.h.
+    logger(INFO) << "xi-proof backend (auth-resilience RECOVERY path): " << CryptoPQ::xiProofBackendName();
     logger(INFO) << "First-seen finality: reorganizations deeper than "
                  << CryptoNote::parameters::CRYPTONOTE_FINALITY_DEPTH
                  << " blocks are rejected by every node (outside checkpoint zones).";

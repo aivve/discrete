@@ -27,6 +27,7 @@
 #include "CryptoNoteConfig.h"
 #include "CryptoNoteCore/CryptoNoteTools.h"  // toBinaryArray
 #include "crypto_pq/PqSeed.h"                 // deriveDepositSpendKeys
+#include "PqTxType.h"
 
 namespace CryptoNote {
 
@@ -389,6 +390,63 @@ PqConsolidationPlan planPqConsolidation(
 PqConsolidationPlan planPqConsolidation(
     const std::vector<PqSpendInput>& available, const PqConsolidationRequest& req) {
   return selectConsolidationInputs(available, req).plan;
+}
+
+PqRescueResult buildPqRescue(const std::vector<PqSpendInput>& available,
+                             const PqWalletKeys& keys,
+                             const PqRescueRequest& req) {
+  if (available.empty()) {
+    throw PqSendError(PqSendErrorCode::InsufficientFunds, "nothing to rescue");
+  }
+  // Take outputs in ledger order until a fifth key group or the input cap.
+  PqRescueResult r;
+  std::vector<uint32_t> groups;
+  for (const auto& in : available) {
+    const uint32_t g = keyGroupOf(in, req.scheme);
+    const bool known = std::find(groups.begin(), groups.end(), g) != groups.end();
+    if (!known && groups.size() == P::MAX_XI_PROOFS_PER_TX) continue;
+    if (r.selected.size() == kMaxRescueInputs) break;
+    if (!known) groups.push_back(g);
+    r.selected.push_back(in);
+  }
+  r.remainingInputs = available.size() - r.selected.size();
+  uint64_t total = 0;
+  for (const auto& in : r.selected) {
+    if (total + in.amount < total) throw std::runtime_error("buildPqRescue: amount overflow");
+    total += in.amount;
+  }
+  r.fee = req.explicitFee != 0 ? req.explicitFee : P::pqTxFeeFloor(P::MINIMUM_FEE, 0);
+  if (total <= r.fee) {
+    throw PqSendError(PqSendErrorCode::InsufficientFunds, "rescued outputs do not cover the fee");
+  }
+  r.amount = total - r.fee;
+
+  // Per-input authority: the spend key of the input's bucket and its keygen seed.
+  std::vector<PqRecoveryAuth> auth(r.selected.size());
+  for (std::size_t i = 0; i < r.selected.size(); ++i) {
+    const PqSpendInput& si = r.selected[i];
+    if (keyGroupOf(si, req.scheme) == PQ_PRIMARY_DEPOSIT) {
+      auth[i].spendPub = keys.spendPub;
+      auth[i].xi = CryptoPQ::deriveSpendSeed(keys.seedMaster);
+    } else {
+      auto derived = CryptoPQ::deriveDepositSpendKeys(keys.seedMaster, si.depositIndex);
+      Tools::SecretLock scrubDerived(derived.second.data(), derived.second.size());
+      auth[i].spendPub = derived.first;
+      auth[i].xi = CryptoPQ::deriveDepositSpendSeed(keys.seedMaster, si.depositIndex);
+    }
+  }
+
+  PqSendOutput destination = req.hasDestination ? req.destination
+                                                : PqSendOutput{keys.viewPub, keys.spendPub, 0, 0, 0};
+  destination.amount = r.amount;
+  PqSigningContext signing =
+      pqSigningContextForHeight(req.signingHeight, req.upgradeHeights, req.genesisId);
+  signing.txType = TX_PQ_RECOVERY;
+  r.transaction = buildPqRecoveryTransaction(r.selected, {destination}, auth, {}, signing);
+  if (toBinaryArray(r.transaction.tx).size() > P::MAX_PQ_TX_SIZE) {
+    throw PqSendError(PqSendErrorCode::TooLarge, "rescue transaction exceeds MAX_PQ_TX_SIZE");
+  }
+  return r;
 }
 
 PqConsolidationResult buildPqConsolidation(

@@ -180,7 +180,9 @@ bool WalletLedger::processTransaction(const TransactionPrefix& tx, const Crypto:
   // 2. Output recognition. inputsHash seeds every output's out_context; the
   //    wallet-side helper derives it from the tx's PqInputs.
   CryptoPQ::Hash256 ih = pqTransactionInputsHash(tx);
-  const auto scanMode = tx.txType == TX_PQ_V2
+  // Recovery spends exist only after the v2 delivery declaration (Currency
+  // refuses a RECOVERY_ONLY height below it), so they are strictly v2 as well.
+  const auto scanMode = (tx.txType == TX_PQ_V2 || tx.txType == TX_PQ_RECOVERY)
       ? CryptoPQ::PqScanMode::StrictV2 : CryptoPQ::PqScanMode::Compatible;
   for (uint32_t i = 0; i < tx.outputs.size(); ++i) {
     const TransactionOutput& out = tx.outputs[i];

@@ -176,6 +176,14 @@ public:
   PqConsolidationResult consolidatePqOutputs(uint64_t fee = 0);
   PqConsolidationResult consolidatePqOutputsWithSeed(
       const CryptoPQ::SeedMaster& seedMaster, uint64_t fee = 0);
+  // Auth-resilience rescue (spec v0.6, section 8): once RECOVERY_ONLY has been
+  // active for parameters::PQ_RECOVERY_ACTIVATION_DEPTH blocks, move spendable
+  // legacy outputs with xi-proofs, to `destination` or (null) this wallet's own
+  // primary address. One transaction per call; result.remainingInputs says how
+  // many outputs are left. Throws when recovery is not active yet or this binary
+  // has no xi-proof backend.
+  PqRescueResult rescuePqOutputs(const PqSendOutput* destination = nullptr);
+  bool pqRecoveryActive() const;
   PqSendResult preparePqTransferWithSeed(const CryptoPQ::SeedMaster& seedMaster,
                                          const std::vector<PqSendOutput>& recipients,
                                          uint64_t fee = 0, uint64_t unlockHeight = 0,

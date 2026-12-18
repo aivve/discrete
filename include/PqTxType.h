@@ -22,10 +22,16 @@ namespace CryptoNote {
 // still falls through to the "unknown PQ tx subtype" reject path.
 //
 // Values 0x05 (rescue commit) and 0x06 (rescue reveal) are RESERVED for the
-// auth-resilience rescue protocol (docs/auth-resilience/DISCRETE-AUTH-SPEC-001.md
-// section 8.2). Like 0x02 they deliberately have NO named constant, so no code
-// can treat them as known: until the hard fork that defines them, consensus
-// rejects both as unknown PQ subtypes.
+// commit-reveal fallback of the auth-resilience rescue protocol
+// (docs/auth-resilience/DISCRETE-AUTH-SPEC-001.md, draft v0.5). Like 0x02 they
+// deliberately have NO named constant, so no code can treat them as known;
+// consensus rejects both as unknown PQ subtypes.
+//
+//   TX_PQ_RECOVERY — the RECOVERY path of spec v0.6 section 8: a transfer whose
+//                    key groups are authorized by a xi-proof (suite 0x0102)
+//                    instead of an ML-DSA signature. Dormant: valid only from
+//                    Currency::pqUpgradeHeights().recoveryOnly + the activation
+//                    depth, and that height is unscheduled.
 //
 // TX_PQ_V2 exists because the delivery format is NOT visible on the wire: a
 // PqOutput is {kemCt, encPayload, spendCommit} either way, and the out_context
@@ -45,13 +51,21 @@ enum PqTxType : uint8_t {
   TX_PQ       = 0x01,
   TX_FREE_REG = 0x03,
   TX_PQ_V2    = 0x04,
+  TX_PQ_RECOVERY = 0x07,
 };
 
 // True for the ordinary transfer family (PqInput -> PqOutput), whichever
 // delivery era declared it. Use this for every "is this a transfer" test; use
 // an explicit == TX_PQ_V2 only where the delivery format itself matters.
+// A recovery transfer is in this family too: same inputs, outputs, nullifiers
+// and balance rule; only the authorization differs (isPqRecovery).
 inline bool isPqTransfer(uint8_t txType) {
-  return txType == TX_PQ || txType == TX_PQ_V2;
+  return txType == TX_PQ || txType == TX_PQ_V2 || txType == TX_PQ_RECOVERY;
+}
+
+// True for a transfer authorized by xi-proofs rather than ML-DSA signatures.
+inline bool isPqRecovery(uint8_t txType) {
+  return txType == TX_PQ_RECOVERY;
 }
 
 }  // namespace CryptoNote

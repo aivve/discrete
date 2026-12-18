@@ -255,6 +255,26 @@ const uint32_t PQ_GROUPED_AUTH_HEIGHT_TESTNET               = PQ_TRANSCRIPT_V2_H
 static_assert(PQ_GROUPED_AUTH_HEIGHT_TESTNET >= PQ_TRANSCRIPT_V2_HEIGHT_TESTNET,
               "grouped authorization requires the version-2 signing transcript");
 
+// --- Auth-resilience RECOVERY path (DISCRETE-AUTH-SPEC-001 v0.6, section 8) ---
+//
+// RECOVERY_ONLY for ML-DSA-65: from PQ_RECOVERY_ONLY_HEIGHT the ML-DSA normal
+// path (TX_PQ / TX_PQ_V2) is refused, and from that height plus
+// PQ_RECOVERY_ACTIVATION_DEPTH a TX_PQ_RECOVERY spends legacy outputs with a
+// xi-proof per key group. Unscheduled on mainnet and testnet: activating it is
+// an emergency decision. A drill sets the height through
+// CurrencyBuilder::pqRecoveryOnlyHeight (or the daemon's testnet option).
+const uint32_t PQ_RECOVERY_ONLY_HEIGHT                      = UINT32_MAX;
+const uint32_t PQ_RECOVERY_ONLY_HEIGHT_TESTNET              = UINT32_MAX;
+// K = 2 x finality depth: the activation cannot be reorganized away under the
+// first-seen finality rule before any recovery spend relies on it.
+const uint32_t PQ_RECOVERY_ACTIVATION_DEPTH                 = 2 * CRYPTONOTE_FINALITY_DEPTH;
+// Deterministic consensus ceilings for suite 0x0102 (spec 8.2 rule 5). One proof
+// is one verification unit. The 50 ms / 64 MiB / 128 KiB figures of spec 8.3 are
+// qualification targets for the backend; these are what consensus enforces.
+const uint64_t MAX_XI_PROOF_SIZE                            = 64 * 1024;
+const uint64_t MAX_XI_PROOFS_PER_TX                         = 4;
+const uint64_t MAX_XI_PROOFS_PER_BLOCK                      = 64;
+
 // Node-local anti-DoS, not consensus. Verifying a registration proof costs a
 // memory-hard yespower evaluation, so a proof that has already failed is
 // remembered and replays of it are rejected without re-running the work. The

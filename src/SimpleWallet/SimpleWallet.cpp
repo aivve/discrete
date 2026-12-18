@@ -73,6 +73,7 @@
 #include "Common/Util.h"
 #include "Common/ColouredMsg.h"
 #include "CryptoNoteCore/Account.h"
+#include "crypto_pq/PqXiProof.h"
 #include "AccountNumber.h"
 #include "PqAddress.h"  // pqAccountFingerprint
 #include "CryptoNoteCore/CryptoNoteFormatUtils.h"
@@ -438,6 +439,7 @@ simple_wallet::simple_wallet(System::Dispatcher& dispatcher, const CryptoNote::C
   m_consoleHandler.setHandler("payments", std::bind(&simple_wallet::show_payments, this, std::placeholders::_1), "payments <payment_id_1> [<payment_id_2> ... <payment_id_N>] - Show payments <payment_id_1>, ... <payment_id_N>");
   m_consoleHandler.setHandler("outputs", std::bind(&simple_wallet::show_unlocked_outputs_count, this, std::placeholders::_1), "Show the number of unlocked outputs available for a transaction");
   m_consoleHandler.setHandler("consolidate", std::bind(&simple_wallet::pq_consolidate, this, std::placeholders::_1), "Merge the smallest spendable outputs into one (as many as one transaction may carry; repeat as needed). Pays the fee; the merged amount is unavailable until the transaction confirms");
+  m_consoleHandler.setHandler("rescue", std::bind(&simple_wallet::pq_rescue, this, std::placeholders::_1), "rescue [<address>] - After RECOVERY_ONLY (a lattice break), move spendable outputs with a xi-proof instead of an ML-DSA signature; to this wallet by default. Repeat until nothing remains");
   m_consoleHandler.setHandler("bc_height", std::bind(&simple_wallet::show_blockchain_height, this, std::placeholders::_1), "Show blockchain height");
   m_consoleHandler.setHandler("transfer", std::bind(&simple_wallet::pq_transfer, this, std::placeholders::_1),
     "transfer <address> <amount> [-p <payment_id>] - Send funds to an address (or account number)");
@@ -2070,6 +2072,55 @@ bool simple_wallet::pq_consolidate(const std::vector<std::string> &args) {
     }
   } catch (const std::exception& e) {
     fail_msg_writer() << "Consolidation failed: " << e.what();
+  }
+  return true;
+}
+//----------------------------------------------------------------------------------------------------
+bool simple_wallet::pq_rescue(const std::vector<std::string> &args) {
+  if (args.size() > 1) {
+    fail_msg_writer() << "usage: rescue [<address>]";
+    return true;
+  }
+  if (m_trackingWallet) {
+    fail_msg_writer() << "This is a tracking wallet and cannot spend.";
+    return true;
+  }
+  auto* wl = dynamic_cast<CryptoNote::WalletLegacy*>(m_wallet.get());
+  if (!wl || !wl->pqEnabled()) {
+    fail_msg_writer() << "Spending is unavailable for this wallet.";
+    return true;
+  }
+  if (!CryptoPQ::xiProofBackendAvailable()) {
+    fail_msg_writer() << "This build has no xi-proof backend; rescue is unavailable.";
+    return true;
+  }
+  if (!wl->pqRecoveryActive()) {
+    fail_msg_writer() << "Recovery is not active on this network at the current height.";
+    return true;
+  }
+  CryptoNote::PqSendOutput dest{};
+  const CryptoNote::PqSendOutput* destPtr = nullptr;
+  if (args.size() == 1) {
+    uint64_t subaddrT = 0;
+    if (!resolvePqRecipient(args[0], dest.recipientViewPub, dest.recipientSpendPub, subaddrT)) {
+      fail_msg_writer() << "Recipient is not a valid address or account number.";
+      return true;
+    }
+    dest.subaddrIndexT = subaddrT;
+    destPtr = &dest;
+  }
+  try {
+    const CryptoNote::PqRescueResult r = wl->rescuePqOutputs(destPtr);
+    success_msg_writer(true) << "Rescued " << m_currency.formatAmount(r.amount) << " from "
+                             << r.selected.size() << " output(s) with "
+                             << r.transaction.tx.pqXiProofs.size() << " xi-proof(s), fee "
+                             << m_currency.formatAmount(r.fee) << ", transaction "
+                             << Common::podToHex(CryptoNote::getObjectHash(r.transaction.tx));
+    if (r.remainingInputs > 0) {
+      success_msg_writer() << r.remainingInputs << " output(s) remain; run rescue again once this confirms.";
+    }
+  } catch (const std::exception& e) {
+    fail_msg_writer() << "Rescue failed: " << e.what();
   }
   return true;
 }
