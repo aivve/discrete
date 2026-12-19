@@ -193,6 +193,22 @@ bool DaemonCommandsHandler::status(const std::vector<std::string>& args) {
       << "\n" << std::endl;
   }
 
+  // Outdated-node warning (messaging only): see RejectedChainState.
+  const CryptoNote::RejectedChainState rejected = protocolQuery.getRejectedChainState();
+  if (rejected.active) {
+    std::cout
+      << ColouredMsg("upgrade  : peers offer a longer chain this node rejects", Common::Console::Color::BrightRed) << "\n"
+      << "  stuck_at          : " << rejected.localTopIndex << " (for " << rejected.stalledSeconds / 60 << " min)\n"
+      << "  rejected_block    : " << rejected.rejectedBlockHeight << "\n"
+      << "  offered_tip       : " << rejected.offeredTopIndex << "\n"
+      << "  refusals          : " << rejected.rejections << " from " << rejected.peers << " peer(s)\n"
+      << ColouredMsg(
+           "  If the network has activated an upgrade, this node is running an outdated version:\n"
+           "  install the latest release and restart it.",
+           Common::Console::Color::BrightRed)
+      << "\n" << std::endl;
+  }
+
   return true;
 }
 
@@ -552,9 +568,13 @@ bool DaemonCommandsHandler::start_mining(const std::vector<std::string> &args) {
   {
     // Keep both the classical seed and the derived ML-DSA secret off swap and
     // scrub them as soon as the miner has taken its own copy.
-    Tools::SecretLock seedGuard(&spendSecret, sizeof(spendSecret));
     Tools::SecretLock pqGuard(pqSpendSk.data(), pqSpendSk.size());
-    CryptoNote::deriveMinerPqKeys(spendSecret, pqViewPub, pqSpendPub, pqSpendSk);
+    {
+      // The seed is needed only to derive the ML-DSA key: wipe it right after,
+      // before the miner is armed, so it is never held while mining.
+      Tools::SecretLock seedGuard(&spendSecret, sizeof(spendSecret));
+      CryptoNote::deriveMinerPqKeys(spendSecret, pqViewPub, pqSpendPub, pqSpendSk);
+    }
 
     // Same rule as the --start-mining startup path: never hash an unsynchronized
     // chain, because the work can only land on a stale tip. Arm instead, and let

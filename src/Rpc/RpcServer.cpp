@@ -45,6 +45,8 @@
 #include "CryptoNoteCore/CryptoNoteFormatUtils.h"
 #include "PqAddress.h"
 #include "CryptoNoteCore/Core.h"
+#include "CryptoNoteCore/CryptoNoteSerialization.h"
+#include "Serialization/BinaryInputStreamSerializer.h"
 #include "CryptoNoteCore/IBlock.h"
 #include "CryptoNoteCore/Miner.h"
 #include "CryptoNoteCore/TransactionExtra.h"
@@ -1108,9 +1110,14 @@ bool RpcServer::on_get_transactions_details_by_heights(const COMMAND_RPC_GET_TRA
         throw JsonRpc::JsonRpcError{ CORE_RPC_ERROR_CODE_WRONG_PARAM,
           std::string("The range is set to true but heights size is not equal to 2") };
       }
-      uint32_t upperBound = std::min(req.heights[1], m_core.getCurrentBlockchainHeight());
-      for (uint32_t i = 0; i < (upperBound - req.heights[0]); i++) {
-        heights.push_back(req.heights[0] + i);
+      const uint32_t first = req.heights[0];
+      const uint32_t end = std::min(req.heights[1], m_core.getCurrentBlockchainHeight());
+      if (first > end || end - first > BLOCK_LIST_MAX_COUNT) {
+        throw JsonRpc::JsonRpcError{ CORE_RPC_ERROR_CODE_WRONG_PARAM, "Invalid or oversized block height range" };
+      }
+      heights.reserve(end - first);
+      for (uint32_t height = first; height < end; ++height) {
+        heights.push_back(height);
       }
     }
     else {
@@ -1170,6 +1177,9 @@ bool RpcServer::on_get_transactions_details_by_heights(const COMMAND_RPC_GET_TRA
       }
     }
     rsp.transactions = std::move(transactions);
+  }
+  catch (const JsonRpc::JsonRpcError&) {
+    throw;
   }
   catch (std::system_error& e) {
     throw JsonRpc::JsonRpcError{ CORE_RPC_ERROR_CODE_INTERNAL_ERROR, e.what() };
@@ -1390,6 +1400,16 @@ bool RpcServer::on_get_info(const COMMAND_RPC_GET_INFO::request& req, COMMAND_RP
     res.finality_hint = std::string();
   }
 
+  const CryptoNote::RejectedChainState rejected = m_protocolQuery.getRejectedChainState();
+  res.upgrade_warning = rejected.active;
+  res.rejected_block_height = rejected.active ? rejected.rejectedBlockHeight : 0;
+  res.upgrade_hint = rejected.active
+    ? "peers offer a longer chain whose block " + std::to_string(rejected.rejectedBlockHeight) +
+      " this node rejects (" + std::to_string(rejected.peers) + " peer(s), " + std::to_string(rejected.rejections) +
+      " refusals, stuck for " + std::to_string(rejected.stalledSeconds / 60) + " min); if the network has "
+      "activated an upgrade, this node is outdated: install the latest release"
+    : std::string();
+
   res.status = CORE_RPC_STATUS_OK;
   return true;
 }
@@ -1518,16 +1538,23 @@ bool RpcServer::on_send_raw_transaction(const COMMAND_RPC_SEND_RAW_TRANSACTION::
   logger(Logging::DEBUGGING) << "transaction " << transactionHash << " came in on_send_raw_tx";
 
   tx_verification_context tvc = boost::value_initialized<tx_verification_context>();
-  if (!m_core.handle_incoming_tx(tx_blob, tvc, false))
+  const bool processed = m_core.handle_incoming_tx(tx_blob, tvc, false);
+
+  // A refused transaction also makes handle_incoming_tx return false, so test
+  // the verdict first: it is the submitter's problem, not the node's.
+  if (tvc.m_verification_failed)
+  {
+    logger(Logging::INFO) << "[on_send_raw_tx]: Transaction verification failed"
+                          << (tvc.m_rejection_reason.empty() ? std::string() : ": " + tvc.m_rejection_reason);
+    throw JsonRpc::JsonRpcError{ CORE_RPC_ERROR_CODE_WRONG_PARAM,
+      tvc.m_rejection_reason.empty() ? std::string("Transaction verification failed")
+                                     : "Transaction verification failed: " + tvc.m_rejection_reason };
+  }
+
+  if (!processed)
   {
     logger(Logging::INFO) << "[on_send_raw_tx]: Failed to process tx";
     throw JsonRpc::JsonRpcError{ CORE_RPC_ERROR_CODE_INTERNAL_ERROR, "Failed to process tx" };
-  }
-
-  if (tvc.m_verification_failed)
-  {
-    logger(Logging::INFO) << "[on_send_raw_tx]: Transaction verification failed";
-    throw JsonRpc::JsonRpcError{ CORE_RPC_ERROR_CODE_WRONG_PARAM, "Transaction verification failed" };
   }
 
   if (!tvc.m_should_be_relayed)
@@ -1558,33 +1585,54 @@ bool RpcServer::on_start_mining(const COMMAND_RPC_START_MINING::request& req, CO
     return false;
   }
 
+  // Refusals are reported in res.status: wallets print it as is, while a thrown
+  // error reaches them only as "HTTP status: 500", without the reason.
+  if (!miner::validThreadCount(req.threads_count)) {
+    res.status = "Mining thread count outside the local worker limit";
+    return true;
+  }
+
+  // A wallet from before the key handoff sends its seed in fields this daemon no
+  // longer reads, so none of the mining keys arrive.
+  if (req.miner_pq_view_pub.empty() && req.miner_pq_spend_pub.empty() && req.miner_pq_spend_sk.empty()) {
+    res.status = "No mining keys in the request. Update simplewallet to the version of this daemon";
+    return true;
+  }
+
   if (m_protocolQuery.getPeerCount() == 0) {
     // Solo mining (e.g. bootstrapping a fresh network) is allowed — warn only.
     logger(Logging::INFO) << "Starting mining with no connected peers (solo).";
   }
 
   // Discrete: identity-bound mining. The reward goes to the miner's PQ identity
-  // AND the miner signs each block with that identity's spend key, both derived
-  // from the classical spend secret the (co-located) wallet sends over loopback
-  // RPC — the daemon cannot read the wallet's file itself because the wallet keeps
-  // it memory-mapped while running. The spend secret is mlocked and scrubbed as
-  // soon as the PQ keys are derived; it is never logged.
-  Crypto::Hash key_hash;
-  size_t size;
-  if (!Common::fromHex(req.miner_spend_key, &key_hash, sizeof(key_hash), size) || size != sizeof(key_hash)) {
-    sodium_memzero(&key_hash, sizeof(key_hash));
-    throw JsonRpc::JsonRpcError{ CORE_RPC_ERROR_CODE_WRONG_PARAM, "Failed to parse miner spend key" };
-  }
-  Crypto::SecretKey spendSecret = *(struct Crypto::SecretKey *) &key_hash;
-
+  // AND the miner signs each block with that identity's spend key. The wallet
+  // derives the identity itself and sends only what mining needs: the two public
+  // keys and the ML-DSA spend secret key. The master seed stays in the wallet.
+  // The decoded secret key is mlocked, checked against the public key and scrubbed
+  // once the miner holds its own copy; it is never logged. The hex text in the
+  // request buffers is not scrubbed.
   CryptoPQ::KemPublicKey pqViewPub;
   CryptoPQ::DsaPublicKey pqSpendPub;
   CryptoPQ::DsaSecretKey pqSpendSk;
   {
-    Tools::SecretLock hashGuard(&key_hash, sizeof(key_hash));
-    Tools::SecretLock seedGuard(&spendSecret, sizeof(spendSecret));
     Tools::SecretLock pqGuard(pqSpendSk.data(), pqSpendSk.size());
-    deriveMinerPqKeys(spendSecret, pqViewPub, pqSpendPub, pqSpendSk);
+    size_t size = 0;
+    if (!Common::fromHex(req.miner_pq_view_pub, pqViewPub.data(), pqViewPub.size(), size) ||
+        size != pqViewPub.size() ||
+        !Common::fromHex(req.miner_pq_spend_pub, pqSpendPub.data(), pqSpendPub.size(), size) ||
+        size != pqSpendPub.size()) {
+      res.status = "Failed to parse miner public keys";
+      return true;
+    }
+    if (!Common::fromHex(req.miner_pq_spend_sk, pqSpendSk.data(), pqSpendSk.size(), size) ||
+        size != pqSpendSk.size()) {
+      res.status = "Failed to parse miner spend key";
+      return true;
+    }
+    if (!minerPqKeysMatch(pqSpendPub, pqSpendSk)) {
+      res.status = "Miner spend key does not match its public key";
+      return true;
+    }
 
     // Same rule as the daemon console and the --start-mining startup path: an
     // unsynchronized node arms the miner instead of hashing, because work built
@@ -1594,7 +1642,8 @@ bool RpcServer::on_start_mining(const COMMAND_RPC_START_MINING::request& req, CO
       ? m_core.get_miner().startPq(pqViewPub, pqSpendPub, pqSpendSk, static_cast<size_t>(req.threads_count))
       : m_core.get_miner().startPqWhenSynchronized(pqViewPub, pqSpendPub, pqSpendSk, static_cast<size_t>(req.threads_count));
     if (!armed) {
-      res.status = "Already mining";
+      res.status = m_core.get_miner().is_mining() ? "Already mining"
+                                                  : "Could not start mining, see the daemon log";
       return true;
     }
     if (!synced) {
