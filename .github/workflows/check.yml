@@ -99,13 +99,13 @@ jobs:
 
           cmake --build build/security --config Release \
             --target PqGroupedAuthTests PqValidationTests PqTxBuilderTests PqSenderTests PqDeriveTests \
-                     PqChainTests PqDaemonTrustTests PqPaymentProofTests PqDomainsTests UnitTests \
+                     PqChainTests PqDaemonTrustTests PqPaymentProofTests PqDomainsTests PqMinerKeyTests UnitTests \
             -- -j"$(nproc)"
 
           # PqWalletSyncE2E is a filtered run of the UnitTests binary, so it needs
           # no target of its own.
           ctest --test-dir build/security -C Release --output-on-failure \
-            -R '^(PqGroupedAuthTests|PqValidationTests|PqTxBuilderTests|PqSenderTests|PqDeriveTests|PqChainTests|PqDaemonTrustTests|PqPaymentProofTests|PqDomainsTests|SynchronizationActivityTests|UnitTests|PqWalletSyncE2E)$'
+            -R '^(PqGroupedAuthTests|PqValidationTests|PqTxBuilderTests|PqSenderTests|PqDeriveTests|PqChainTests|PqDaemonTrustTests|PqPaymentProofTests|PqDomainsTests|PqMinerKeyTests|SynchronizationActivityTests|UnitTests|PqWalletSyncE2E)$'
 
       - name: Verify returned PQ transaction fees across reorg and restart
         run: ctest --test-dir build/security -C Release --output-on-failure -R '^ReturnedPqFeeTests$'
