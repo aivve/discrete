@@ -62,7 +62,7 @@ jobs:
       - name: Build and run the security-boundary test suites
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential cmake git libboost-all-dev libssl-dev pkg-config meson ninja-build
+          sudo apt-get install -y build-essential cmake git libboost-all-dev libssl-dev pkg-config
 
           # The suites that stand on a security boundary rather than on a feature,
           # so that a change which quietly reopens one fails here rather than in
@@ -90,9 +90,12 @@ jobs:
           #                         tables, no backward transitions
           #   PqRescueTests         rescue tree, commit, xi check and NUMS canary
           #                         against independently computed vectors
-          #   PqXiRecoveryTests     the RECOVERY path with the real faest-ref xi-proof
-          #                         backend (meson + ninja above): binding mutations,
-          #                         per-proof fee floor, bad-proof cache, self-test
+          #   PqXiRecoveryTests     the RECOVERY path with real xi-proofs: binding
+          #                         mutations, per-proof fee floor, bad-proof cache,
+          #                         self-test
+          #   XiProofTests          the xi-proof library: frozen proofs reproduced by
+          #                         every field code. Also run by every platform job
+          #                         below, because nodes must agree on each proof
           #
           # DISCRETE_BOOST_PREFER_MODULE: see the PoW KAT job -- Ubuntu's apt Boost
           # advertises a CMake config package whose static libraries mislink.
@@ -107,13 +110,16 @@ jobs:
           cmake --build build/security --config Release \
             --target PqGroupedAuthTests PqValidationTests PqTxBuilderTests PqSenderTests PqDeriveTests \
                      PqChainTests PqDaemonTrustTests PqPaymentProofTests PqDomainsTests \
-                     PqSuitesTests PqRescueTests PqXiRecoveryTests UnitTests \
+                     PqSuitesTests PqRescueTests PqXiRecoveryTests XiProofTests UnitTests \
             -- -j"$(nproc)"
 
           # PqWalletSyncE2E is a filtered run of the UnitTests binary, so it needs
           # no target of its own.
           ctest --test-dir build/security -C Release --output-on-failure \
-            -R '^(PqGroupedAuthTests|PqValidationTests|PqTxBuilderTests|PqSenderTests|PqDeriveTests|PqChainTests|PqDaemonTrustTests|PqPaymentProofTests|PqDomainsTests|PqSuitesTests|PqRescueTests|PqXiRecoveryTests|SynchronizationActivityTests|UnitTests|PqWalletSyncE2E)$'
+            -R '^(PqGroupedAuthTests|PqValidationTests|PqTxBuilderTests|PqSenderTests|PqDeriveTests|PqChainTests|PqDaemonTrustTests|PqPaymentProofTests|PqDomainsTests|PqSuitesTests|PqRescueTests|PqXiRecoveryTests|XiProofTests|SynchronizationActivityTests|UnitTests|PqWalletSyncE2E)$'
+
+      - name: Check the generated xi-proof tables against faest-ref
+        run: python3 external/xi_faest/generated/regenerate.py --check
 
       - name: Verify returned PQ transaction fees across reorg and restart
         run: ctest --test-dir build/security -C Release --output-on-failure -R '^ReturnedPqFeeTests$'
@@ -217,11 +223,15 @@ jobs:
             -DBOOST_ROOT="$BoostRoot" `
             -DBoost_ROOT="$BoostRoot" `
             -DOQS_BUILD_ONLY_LIB=ON `
+            -DBUILD_TESTS=ON `
             ..
           if ($LASTEXITCODE -ne 0) { throw "CMake configure failed with exit code $LASTEXITCODE" }
 
-          cmake --build . --config Release --target Daemon SimpleWallet GreenWallet PaymentGateService AdminTools -- /m /v:minimal
+          cmake --build . --config Release --target Daemon SimpleWallet GreenWallet PaymentGateService AdminTools XiProofTests -- /m /v:minimal
           if ($LASTEXITCODE -ne 0) { throw "CMake build failed with exit code $LASTEXITCODE" }
+
+          .\tests\Release\xi_proof_tests.exe
+          if ($LASTEXITCODE -ne 0) { throw "xi-proof tests failed" }
 
           $bin_dir = "src\Release"
           $package_dir = "$release_name"
@@ -330,9 +340,11 @@ jobs:
             -DBoost_USE_STATIC_RUNTIME=ON \
             -DBoost_USE_MULTITHREADED=ON \
             -DOQS_BUILD_ONLY_LIB=ON \
+            -DBUILD_TESTS=ON \
             -DBoost_DEBUG=ON
 
-          cmake --build . --config Release --target Daemon SimpleWallet GreenWallet PaymentGateService AdminTools -- -j$(nproc)
+          cmake --build . --config Release --target Daemon SimpleWallet GreenWallet PaymentGateService AdminTools XiProofTests -- -j$(nproc)
+          ./tests/xi_proof_tests.exe
 
       - name: Prepare release
         run: |
@@ -407,10 +419,11 @@ jobs:
             "${macos_flags[@]}"
 
           cmake --build . --config Release \
-            --target Daemon SimpleWallet GreenWallet PaymentGateService AdminTools PqPowTests \
+            --target Daemon SimpleWallet GreenWallet PaymentGateService AdminTools PqPowTests XiProofTests \
             -- -j"$(sysctl -n hw.ncpu)"
 
           ./tests/pq_pow_tests '--gtest_filter=-*Bench*'
+          ./tests/xi_proof_tests
 
           mkdir "$release_name"
 
@@ -492,9 +505,11 @@ jobs:
             -D BOOST_ROOT=/usr \
             -D DISCRETE_BOOST_PREFER_MODULE=ON \
             -DOQS_BUILD_ONLY_LIB=ON \
+            -DBUILD_TESTS=ON \
             ../..
 
-          cmake --build . --config Release --target Daemon SimpleWallet GreenWallet PaymentGateService AdminTools -- -j"$(nproc)"
+          cmake --build . --config Release --target Daemon SimpleWallet GreenWallet PaymentGateService AdminTools XiProofTests -- -j"$(nproc)"
+          ./tests/xi_proof_tests
 
           mkdir -p "$release_name"
           for bin in discreted simplewallet greenwallet walletd admin-tools; do
@@ -563,9 +578,11 @@ jobs:
             -D BOOST_ROOT=/usr \
             -D DISCRETE_BOOST_PREFER_MODULE=ON \
             -DOQS_BUILD_ONLY_LIB=ON \
+            -DBUILD_TESTS=ON \
             ../..
 
-          cmake --build . --config Release --target Daemon SimpleWallet GreenWallet PaymentGateService AdminTools -- -j"$(nproc)"
+          cmake --build . --config Release --target Daemon SimpleWallet GreenWallet PaymentGateService AdminTools XiProofTests -- -j"$(nproc)"
+          ./tests/xi_proof_tests
 
           mkdir -p "$release_name"
           for bin in discreted simplewallet greenwallet walletd admin-tools; do
@@ -647,9 +664,11 @@ jobs:
             -DDISCRETE_BOOST_PREFER_MODULE=ON \
             -DOPENSSL_USE_STATIC_LIBS=ON \
             -DOQS_BUILD_ONLY_LIB=ON \
+            -DBUILD_TESTS=ON \
             -DCMAKE_EXE_LINKER_FLAGS="-static"
 
-          cmake --build . --config Release --target Daemon SimpleWallet GreenWallet PaymentGateService AdminTools -- -j"$(nproc)"
+          cmake --build . --config Release --target Daemon SimpleWallet GreenWallet PaymentGateService AdminTools XiProofTests -- -j"$(nproc)"
+          ./tests/xi_proof_tests
 
           mkdir -p "$release_name"
           for bin in discreted simplewallet greenwallet walletd admin-tools; do

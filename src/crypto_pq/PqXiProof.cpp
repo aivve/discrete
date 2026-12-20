@@ -25,29 +25,11 @@
 #include <unordered_set>
 #include <string>
 
-#ifdef DISCRETE_XI_PROOF_FAEST
 extern "C" {
 #include "xi_proof.h"
 }
-#endif
 
 namespace CryptoPQ {
-
-#ifdef DISCRETE_XI_PROOF_FAEST
-namespace {
-// The faest-ref field backend chosen at build time. An AVX2 build would die on
-// its first proof on a CPU without AVX2; report it as "no backend" instead, so
-// the daemon's startup check stops cleanly rather than crashing mid-sync.
-bool cpuCanRunBackend() noexcept {
-#if defined(DISCRETE_XI_FAEST_NEEDS_AVX2) && (defined(__GNUC__) || defined(__clang__)) && \
-    (defined(__x86_64__) || defined(__i386__))
-  return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("pclmul");
-#else
-  return true;
-#endif
-}
-}  // namespace
-#endif
 
 namespace {
 thread_local uint64_t g_xiProofVerifications = 0;
@@ -73,32 +55,22 @@ std::string badKey(const std::vector<uint8_t>& context, const uint8_t* proof, st
 uint64_t xiProofVerificationCount() noexcept { return g_xiProofVerifications; }
 
 bool xiProofBackendAvailable() noexcept {
-#ifdef DISCRETE_XI_PROOF_FAEST
-  static const bool ok = cpuCanRunBackend();
+  // Builds the static tables and picks the field code for this CPU, once.
+  static const bool ok = xi_proof_init() == 0;
   return ok;
-#else
-  return false;
-#endif
 }
 
 const char* xiProofBackendName() noexcept {
-#ifdef DISCRETE_XI_PROOF_FAEST
   if (!xiProofBackendAvailable()) {
-    return "faest-ref EM-192f (built for AVX2; this CPU lacks it: unusable)";
+    return "faest-ref EM-192f (failed to initialize)";
   }
-  return "VOLE-in-the-head (faest-ref FAEST v3 EM-192f, degree-7 QuickSilver, fields=" DISCRETE_XI_FAEST_FIELDS_NAME ")";
-#else
-  return "none";
-#endif
+  static const std::string name =
+      std::string("VOLE-in-the-head (faest-ref FAEST v3 EM-192f, degree-7 QuickSilver, fields=") +
+      xi_proof_fields() + ")";
+  return name.c_str();
 }
 
-std::size_t xiProofSize() noexcept {
-#ifdef DISCRETE_XI_PROOF_FAEST
-  return xi_proof_size();
-#else
-  return 0;
-#endif
-}
+std::size_t xiProofSize() noexcept { return xiProofBackendAvailable() ? xi_proof_size() : 0; }
 
 std::vector<uint8_t> xiProofContext(const Hash256& chainId, const DsaPublicKey& spendPub,
                                     uint32_t keyRef, const Hash256& digest) {
@@ -130,7 +102,6 @@ bool xiProofVerify(const DsaPublicKey& spendPub, const std::vector<uint8_t>& con
   if (context.size() != kXiProofContextBytes || proof == nullptr || proofLen == 0) {
     return false;
   }
-#ifdef DISCRETE_XI_PROOF_FAEST
   if (!xiProofBackendAvailable() || proofLen != xi_proof_size()) {
     return false;
   }
@@ -161,10 +132,6 @@ bool xiProofVerify(const DsaPublicKey& spendPub, const std::vector<uint8_t>& con
     }
   }
   return ok;
-#else
-  (void)spendPub;
-  return false;
-#endif
 }
 
 std::vector<uint8_t> xiProofProve(const DsaKeypairSeed& xi, const DsaPublicKey& spendPub,
@@ -175,9 +142,8 @@ std::vector<uint8_t> xiProofProve(const DsaKeypairSeed& xi, const DsaPublicKey& 
   if (context.size() != kXiProofContextBytes) {
     throw std::runtime_error("xiProofProve: bad context length");
   }
-#ifdef DISCRETE_XI_PROOF_FAEST
   if (!xiProofBackendAvailable()) {
-    throw std::runtime_error("xiProofProve: the xi-proof backend cannot run on this CPU");
+    throw std::runtime_error("xiProofProve: the xi-proof backend failed to initialize");
   }
   std::vector<uint8_t> proof(xi_proof_size());
   if (xi_proof_prove(proof.data(), xi.data(), spendPub.data(), context.data(), context.size()) !=
@@ -185,9 +151,6 @@ std::vector<uint8_t> xiProofProve(const DsaKeypairSeed& xi, const DsaPublicKey& 
     throw std::runtime_error("xiProofProve: backend failed");
   }
   return proof;
-#else
-  throw std::runtime_error("xiProofProve: this binary has no xi-proof backend");
-#endif
 }
 
 bool xiProofSelfTest() noexcept {

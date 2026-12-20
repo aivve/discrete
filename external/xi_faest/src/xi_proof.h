@@ -10,6 +10,17 @@
 #define XI_PROOF_REJECT 1
 #define XI_PROOF_ERROR (-1)
 
+/* Sets up the static tables and picks the field code for this CPU. Not thread-safe: call it
+ * once before using the functions below from several threads. They call it themselves, so a
+ * single-threaded program may skip it. Returns 0, or XI_PROOF_ERROR when out of memory. */
+int xi_proof_init(void);
+/* Name of the field code in use. Call after xi_proof_init. */
+const char* xi_proof_fields(void);
+/* Tests and benchmarks: the i-th field code this CPU can run (NULL past the last one), and
+ * switching to one by name (0 on success). Not thread-safe. */
+const char* xi_proof_usable_fields(unsigned i);
+int xi_proof_select_fields(const char* name);
+
 size_t xi_proof_size(void);
 struct faest_paramset_t;
 const struct faest_paramset_t* xi_params(void);

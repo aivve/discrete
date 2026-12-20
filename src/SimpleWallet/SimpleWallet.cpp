@@ -2091,7 +2091,7 @@ bool simple_wallet::pq_rescue(const std::vector<std::string> &args) {
     return true;
   }
   if (!CryptoPQ::xiProofBackendAvailable()) {
-    fail_msg_writer() << "This build has no xi-proof backend; rescue is unavailable.";
+    fail_msg_writer() << "The recovery proof system failed to start; rescue is unavailable.";
     return true;
   }
   if (!wl->pqRecoveryActive()) {

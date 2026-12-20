@@ -73,83 +73,10 @@ target_link_libraries(CryptoPq PUBLIC oqs chacha20poly1305 Common Crypto)
 # don't propagate through the oqs target. Add the path explicitly here.
 target_include_directories(CryptoPq PUBLIC
   $<BUILD_INTERFACE:${CMAKE_BINARY_DIR}/external/liboqs/include>)
-# xi-proof backend (auth-resilience RECOVERY path, suite 0x0102): the Discrete
-# xi-proof on the unmodified faest-ref core (FAEST v3, EM-192f), both vendored
-# under external/ (MIT). This is the only construction for suite 0x0102: a node
-# without it rejects every recovery spend, so it is built by default and the
-# daemon refuses to run with the recovery path scheduled but no backend.
-#
-# faest-ref is built with its own meson build (meson + ninja are needed at build
-# time). The field arithmetic backend is fixed at build time because the xi-proof
-# circuit calls the field functions directly:
-#   avx2 (default on x86-64): ~7 ms per verification, needs an AVX2 CPU
-#   sse2 (any x86-64): ~70 ms;  neon (aarch64);  u64 (portable C): ~95 ms
-option(DISCRETE_XI_PROOF_FAEST "Build the faest-ref xi-proof backend (recovery path)" ON)
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
-  set(_xi_default_fields avx2)
-elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
-  set(_xi_default_fields neon)
-else()
-  set(_xi_default_fields u64)
-endif()
-set(DISCRETE_XI_FAEST_FIELDS "${_xi_default_fields}" CACHE STRING "faest-ref field backend for the xi-proof: avx2, sse2, neon or u64")
-set_property(CACHE DISCRETE_XI_FAEST_FIELDS PROPERTY STRINGS avx2 sse2 neon u64)
-
-set(_xi_backend_ok FALSE)
-if(DISCRETE_XI_PROOF_FAEST)
-  find_program(DISCRETE_MESON meson)
-  find_program(DISCRETE_NINJA ninja)
-  if(NOT DISCRETE_MESON OR NOT DISCRETE_NINJA)
-    message(WARNING "xi-proof backend: meson and ninja are needed to build faest-ref; "
-                    "building WITHOUT the recovery backend. This node will refuse to run "
-                    "once the recovery path is scheduled.")
-  else()
-    include(ExternalProject)
-    set(_fr_src "${CMAKE_SOURCE_DIR}/external/faest-ref")
-    set(_fr_bin "${CMAKE_BINARY_DIR}/external/faest-ref")
-    set(_fr_libs "${_fr_bin}/libfaest_no_random.a" "${_fr_bin}/libfaest.a")
-    ExternalProject_Add(faest_ref_build
-      SOURCE_DIR "${_fr_src}"
-      BINARY_DIR "${_fr_bin}"
-      CONFIGURE_COMMAND "${DISCRETE_MESON}" setup --reconfigure "${_fr_bin}" "${_fr_src}"
-        --buildtype=release -Db_lto=false -Dfields=${DISCRETE_XI_FAEST_FIELDS}
-        -Dmarch-native=disabled -Dopenssl=disabled -Dbenchmarks=disabled
-        -Ddocs=disabled -Dtv-generators=disabled -Dvalgrind=disabled
-      BUILD_COMMAND "${DISCRETE_NINJA}" -C "${_fr_bin}" libfaest_no_random.a libfaest.a
-      INSTALL_COMMAND ""
-      BUILD_BYPRODUCTS ${_fr_libs})
-    string(TOUPPER "${DISCRETE_XI_FAEST_FIELDS}" _xi_fields_uc)
-    add_library(XiFaest STATIC
-      "${CMAKE_SOURCE_DIR}/external/xi_faest/src/keccak_ref.c"
-      "${CMAKE_SOURCE_DIR}/external/xi_faest/src/xi_qs.c"
-      "${CMAKE_SOURCE_DIR}/external/xi_faest/src/xi_impl.c"
-      "${CMAKE_SOURCE_DIR}/external/xi_faest/src/xi_proof.c")
-    add_dependencies(XiFaest faest_ref_build)
-    set_target_properties(XiFaest PROPERTIES C_STANDARD 11)
-    target_compile_definitions(XiFaest PRIVATE _GNU_SOURCE HAVE_CONFIG_H FAEST_STATIC
-      FAEST_EXPORT= FAEST_FIELDS=FAEST_FIELDS_USE_${_xi_fields_uc})
-    target_include_directories(XiFaest PRIVATE "${_fr_bin}" "${_fr_src}" "${_fr_src}/sha3"
-      "${_fr_src}/sha3/opt64")
-    target_include_directories(XiFaest PUBLIC "${CMAKE_SOURCE_DIR}/external/xi_faest/src")
-    if(NOT MSVC AND DISCRETE_XI_FAEST_FIELDS STREQUAL "avx2")
-      target_compile_options(XiFaest PRIVATE -mavx2 -mpclmul)
-    elseif(NOT MSVC AND DISCRETE_XI_FAEST_FIELDS STREQUAL "sse2")
-      target_compile_options(XiFaest PRIVATE -msse2 -mpclmul)
-    endif()
-    target_link_libraries(XiFaest PUBLIC ${_fr_libs})
-    target_link_libraries(CryptoPq PRIVATE XiFaest)
-    target_compile_definitions(CryptoPq PRIVATE DISCRETE_XI_PROOF_FAEST=1
-      DISCRETE_XI_FAEST_FIELDS_NAME="${DISCRETE_XI_FAEST_FIELDS}")
-    if(DISCRETE_XI_FAEST_FIELDS STREQUAL "avx2")
-      target_compile_definitions(CryptoPq PRIVATE DISCRETE_XI_FAEST_NEEDS_AVX2=1)
-    endif()
-    set(_xi_backend_ok TRUE)
-    message(STATUS "xi-proof backend: faest-ref EM-192f, fields=${DISCRETE_XI_FAEST_FIELDS}")
-  endif()
-endif()
-if(NOT _xi_backend_ok)
-  message(STATUS "xi-proof backend: none (recovery transactions will be rejected)")
-endif()
+# xi-proof backend (auth-resilience RECOVERY path, suite 0x0102). Required, not
+# optional: a node without it would reject every recovery spend.
+add_subdirectory("${CMAKE_SOURCE_DIR}/external/xi_faest" "${CMAKE_BINARY_DIR}/external/xi_faest")
+target_link_libraries(CryptoPq PRIVATE XiFaest)
 add_library(CryptoNoteCore ${CryptoNoteCore})
 # CryptoPq provides PQ derivations (nullifiers) used by consensus state.
 target_link_libraries(CryptoNoteCore PUBLIC Checkpoints CryptoPq ${LMDB_LIBRARY})

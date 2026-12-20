@@ -212,7 +212,7 @@ struct PqRecoveryAuth {
 // be the context for the block the transaction targets with txType set to
 // TX_PQ_RECOVERY; it requires transcript v2 and grouped authorization. At most
 // parameters::MAX_XI_PROOFS_PER_TX distinct keys. Throws if this binary has no
-// xi-proof backend or a seed does not match its key.
+// usable xi-proof backend or a seed does not match its key.
 PqTransactionBuildResult buildPqRecoveryTransaction(
     const std::vector<PqSpendInput>& inputs,
     const std::vector<PqSendOutput>& outputs,

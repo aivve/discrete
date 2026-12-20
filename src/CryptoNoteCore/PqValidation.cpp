@@ -543,7 +543,7 @@ bool checkPqTransactionInputs(const Transaction& tx,
     // bound to the network, the suite, the full key, the group's index and the
     // group's transcript-v2 digest.
     if (!CryptoPQ::xiProofBackendAvailable()) {
-      return fail(error, "xi-proof backend not available in this build");
+      return fail(error, "xi-proof backend not available");
     }
     for (size_t k = 0; k < signers.size(); ++k) {
       const PqInput& in = boost::get<PqInput>(tx.inputs[signers[k]]);

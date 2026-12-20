@@ -22,9 +22,16 @@ static unsigned fixed_size(const faest_paramset_t* p, unsigned ell) {
          (D_ZK - 1) * lb + lb + IV_SIZE + 4;
 }
 
+#if defined(XI_RUNTIME_FIELDS)
+#include "xi_fields.h"
+#else
+static void xi_fields_init(void) { xi_qs_init(); }
+#endif
+
 const faest_paramset_t* xi_params(void) {
   static faest_paramset_t* P;
   if (!P) {
+    xi_fields_init();
     const faest_paramset_t* base = faest_get_paramset(XI_BASE);
     faest_paramset_t tmp         = *base;
     const unsigned decom         = base->sig_size - fixed_size(base, base->ell);
@@ -37,6 +44,8 @@ const faest_paramset_t* xi_params(void) {
   }
   return P;
 }
+
+int xi_proof_init(void) { return xi_params() ? 0 : XI_PROOF_ERROR; }
 
 size_t xi_proof_size(void) {
   const faest_paramset_t* p = xi_params();

@@ -69,6 +69,7 @@ add_executable(PqGenesisTests test_pq_genesis.cpp)
 add_executable(PqSenderTests test_pq_sender.cpp)
 add_executable(PqGroupedAuthTests test_pq_grouped_auth.cpp)
 add_executable(PqXiRecoveryTests test_pq_xi_recovery.cpp)
+add_executable(XiProofTests test_xi_proof.cpp)
 add_executable(PqFinalityTests test_pq_finality.cpp)
 add_executable(PqPowTests test_pq_pow.cpp)
 add_executable(PqDnsCheckpointTests test_dns_checkpoint.cpp)
@@ -113,6 +114,7 @@ target_link_libraries(PqGenesisTests CryptoNoteCore Serialization System Logging
 target_link_libraries(PqSenderTests Wallet CryptoNoteCore Serialization System Logging Common Crypto CryptoPq gtest ${Boost_LIBRARIES})
 target_link_libraries(PqGroupedAuthTests Wallet CryptoNoteCore Serialization System Logging Common Crypto CryptoPq gtest ${Boost_LIBRARIES})
 target_link_libraries(PqXiRecoveryTests Wallet CryptoNoteCore Serialization System Logging Common Crypto CryptoPq gtest ${Boost_LIBRARIES})
+target_link_libraries(XiProofTests XiFaest CryptoPq gtest ${Boost_LIBRARIES})
 target_link_libraries(PqFinalityTests Checkpoints CryptoNoteCore Serialization System Logging Common Crypto CryptoPq gtest ${Boost_LIBRARIES})
 target_link_libraries(PqPowTests CryptoNoteCore Serialization System Logging Common Crypto CryptoPq gtest ${Boost_LIBRARIES})
 target_link_libraries(PqDnsCheckpointTests CheckpointsDns CryptoNoteCore Serialization System Logging Common Crypto CryptoPq gtest ${Boost_LIBRARIES})
@@ -212,6 +214,7 @@ set_property(TARGET
   PqSenderTests
   PqGroupedAuthTests
   PqXiRecoveryTests
+  XiProofTests
   PqFinalityTests
   PqPowTests
   PqDnsCheckpointTests
@@ -251,6 +254,7 @@ set_property(TARGET PqGenesisTests PROPERTY OUTPUT_NAME "pq_genesis_tests")
 set_property(TARGET PqSenderTests PROPERTY OUTPUT_NAME "pq_sender_tests")
 set_property(TARGET PqGroupedAuthTests PROPERTY OUTPUT_NAME "pq_grouped_auth_tests")
 set_property(TARGET PqXiRecoveryTests PROPERTY OUTPUT_NAME "pq_xi_recovery_tests")
+set_property(TARGET XiProofTests PROPERTY OUTPUT_NAME "xi_proof_tests")
 set_property(TARGET PqFinalityTests PROPERTY OUTPUT_NAME "pq_finality_tests")
 set_property(TARGET PqPowTests PROPERTY OUTPUT_NAME "pq_pow_tests")
 set_property(TARGET PqDnsCheckpointTests PROPERTY OUTPUT_NAME "pq_dns_checkpoint_tests")
@@ -297,6 +301,7 @@ add_test(PqGenesisTests pq_genesis_tests)
 add_test(PqSenderTests pq_sender_tests)
 add_test(PqGroupedAuthTests pq_grouped_auth_tests)
 add_test(PqXiRecoveryTests pq_xi_recovery_tests)
+add_test(XiProofTests xi_proof_tests)
 add_test(PqFinalityTests pq_finality_tests)
 add_test(PqPowTests pq_pow_tests)
 add_test(PqDnsCheckpointTests pq_dns_checkpoint_tests)

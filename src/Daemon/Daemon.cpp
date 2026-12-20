@@ -307,7 +307,7 @@ int main(int argc, char* argv[])
     // and run a prove/verify/reject self-test so a broken build fails loudly here.
     if (currency.pqUpgradeHeights().recoveryOnly != 0xFFFFFFFFu) {
       if (!CryptoPQ::xiProofBackendAvailable()) {
-        logger(ERROR, BRIGHT_RED) << "RECOVERY_ONLY is scheduled but this build has no usable xi-proof backend ("
+        logger(ERROR, BRIGHT_RED) << "RECOVERY_ONLY is scheduled but the xi-proof backend is not usable ("
                                   << CryptoPQ::xiProofBackendName() << "). Refusing to start.";
         return 1;
       }

@@ -27,15 +27,11 @@
 // bound context below, so it authorizes exactly one key group of one
 // transaction on one network.
 //
-// The proof system is a pluggable backend. The backend is external/xi_faest:
-// VOLE-in-the-head on the vendored faest-ref (FAEST v3, EM-192f, MIT), built by
-// default when meson and ninja are found (DISCRETE_XI_PROOF_FAEST,
-// DISCRETE_XI_FAEST_FIELDS). Without a backend, or on a CPU that cannot run the
-// field code it was built with, xiProofBackendAvailable() is false, every
-// verification fails and proving throws: a node built that way rejects recovery
-// transactions, which is only acceptable while RECOVERY_ONLY is unscheduled. The
-// daemon refuses to start with RECOVERY_ONLY scheduled unless the backend is
-// available and xiProofSelfTest() passes.
+// The backend is external/xi_faest: VOLE-in-the-head on the vendored faest-ref
+// (FAEST v3, EM-192f, MIT). Every build carries it, with field code for each kind
+// of CPU the binary may run on; the choice is made at run time and does not change
+// any byte of a proof or any verdict. The daemon refuses to start with
+// RECOVERY_ONLY scheduled unless xiProofSelfTest() passes.
 
 #include <cstddef>
 #include <cstdint>
@@ -52,9 +48,9 @@ constexpr std::size_t kXiProofDomainBytes = sizeof(kXiProofDomain) - 1;  // 23
 // domain || LE16(suite) || chainId || SHA3-256(spend_pub) || LE32(keyRef) || digest
 constexpr std::size_t kXiProofContextBytes = kXiProofDomainBytes + 2 + 32 + 32 + 4 + 32;
 
-// True when this binary carries a xi-proof backend.
+// Sets up the backend on the first call. False only when that ran out of memory.
 bool xiProofBackendAvailable() noexcept;
-// Proof length of the built backend (0 without one). Exact: other lengths reject.
+// Proof length (0 when the backend is not available). Exact: other lengths reject.
 std::size_t xiProofSize() noexcept;
 // Full xi-proof verifications run on this thread (cache hits not counted). The
 // P2P layer charges peers for verifications that land nothing in the pool.
@@ -62,7 +58,7 @@ uint64_t xiProofVerificationCount() noexcept;
 // Prove and verify a throwaway proof, and check it rejects another context and a
 // flipped bit. The daemon runs it at startup when the recovery path is scheduled.
 bool xiProofSelfTest() noexcept;
-// Human-readable backend name and parameter set, or "none".
+// Human-readable backend name, parameter set and field code in use.
 const char* xiProofBackendName() noexcept;
 
 // The spec 8.2 bound context for one key group: keyRef is the index of the
@@ -74,12 +70,12 @@ std::vector<uint8_t> xiProofContext(const Hash256& chainId, const DsaPublicKey& 
 bool xiMatchesKey(const DsaKeypairSeed& xi, const DsaPublicKey& spendPub) noexcept;
 
 // Verify a proof for spendPub's rho_key under `context`. False on any failure,
-// including a missing backend.
+// including an unavailable backend.
 bool xiProofVerify(const DsaPublicKey& spendPub, const std::vector<uint8_t>& context,
                    const uint8_t* proof, std::size_t proofLen) noexcept;
 
 // Prove knowledge of xi for spendPub under `context`. Throws std::runtime_error
-// when there is no backend or xi does not match the key.
+// when the backend is unavailable or xi does not match the key.
 std::vector<uint8_t> xiProofProve(const DsaKeypairSeed& xi, const DsaPublicKey& spendPub,
                                   const std::vector<uint8_t>& context);
 

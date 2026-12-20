@@ -49,7 +49,7 @@ int xi_test_ignore_bad;
 static unsigned rhopi_perm[NB]; /* out[rhopi_perm[i]] = in[i] */
 static int tables_ready;
 
-static void init_tables(void) {
+void xi_qs_init(void) {
   if (tables_ready)
     return;
   for (unsigned x = 0; x < 5; x++)
@@ -525,7 +525,7 @@ out:
 int xi_qs_prove(uint8_t* a0_tilde, uint8_t* a1toi_tilde, const uint8_t* w, const byte_matrix_t* V,
                 const uint8_t* u_bar, const uint8_t* v_bar, const uint8_t* rho_key,
                 const uint8_t* chall_2, const faest_paramset_t* params) {
-  init_tables();
+  xi_qs_init();
   const unsigned int ell          = params->ell;
   const unsigned int lambda_bytes = params->lambda / 8;
   if (params->lambda != 192 || ell != XI_ELL)
@@ -563,7 +563,7 @@ int xi_qs_prove(uint8_t* a0_tilde, uint8_t* a1toi_tilde, const uint8_t* w, const
 int xi_qs_verify(uint8_t* a0_tilde, const uint8_t* d, const byte_matrix_t* Q, const uint8_t* q_bar,
                  const uint8_t* rho_key, const uint8_t* chall_2, const uint8_t* delta,
                  const uint8_t* a1toi_tilde, const faest_paramset_t* params) {
-  init_tables();
+  xi_qs_init();
   const unsigned int ell          = params->ell;
   const unsigned int lambda_bytes = params->lambda / 8;
   if (params->lambda != 192 || ell != XI_ELL)

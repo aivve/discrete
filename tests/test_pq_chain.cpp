@@ -1782,8 +1782,7 @@ bool runGroupedAuthGate(uint32_t activationHeight) {
 // boundaries in spec 8.4: a normal spend before activation, the normal path
 // refused from 20 (pool and block), a recovery spend refused at 20 and at
 // 39 = K - 1, admitted and mined at 40, a double spend refused, and a proof
-// moved into another transaction refused. Without a xi-proof backend the
-// recovery spend must stay refused after activation too.
+// moved into another transaction refused.
 bool runRecoveryDrill() {
   using namespace CryptoNote;
   Logging::ConsoleLogger logger(Logging::ERROR);
@@ -1884,15 +1883,6 @@ bool runRecoveryDrill() {
     if (!expect(!submit(lateNormal).m_added_to_pool, "recovery: normal spend refused at RECOVERY_ONLY")) return false;
     if (!expect(!mineBlockWithTxs(core, currency, gen, miner, ts, {lateNormal}),
                 "recovery: a block carrying a normal spend is refused")) return false;
-
-    if (!CryptoPQ::xiProofBackendAvailable()) {
-      // No backend: building a recovery spend must fail, and none can ever pass.
-      bool threw = false;
-      try { (void)recoverySpend({coinbaseInput(2)}, 50); } catch (const std::exception&) { threw = true; }
-      if (!expect(threw, "recovery: no backend, no recovery spend")) return false;
-      std::cout << "[SKIP] recovery drill proof steps: no xi-proof backend" << std::endl;
-      return true;
-    }
 
     // Recovery spends: refused until the activation is K deep.
     const std::vector<PqSpendInput> rescueIns = {coinbaseInput(2), coinbaseInput(3)};

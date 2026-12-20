@@ -181,7 +181,7 @@ public:
   // legacy outputs with xi-proofs, to `destination` or (null) this wallet's own
   // primary address. One transaction per call; result.remainingInputs says how
   // many outputs are left. Throws when recovery is not active yet or this binary
-  // has no xi-proof backend.
+  // has no usable xi-proof backend.
   PqRescueResult rescuePqOutputs(const PqSendOutput* destination = nullptr);
   bool pqRecoveryActive() const;
   PqSendResult preparePqTransferWithSeed(const CryptoPQ::SeedMaster& seedMaster,

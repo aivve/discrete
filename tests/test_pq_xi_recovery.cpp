@@ -7,10 +7,8 @@
 // zero-knowledge proof of knowledge of the keygen seed xi behind the key.
 //
 // These tests pin the schedule and its gating, the wire form and its parser
-// bounds, the semantic rules, and — when the binary carries a xi-proof backend —
-// acceptance of an honest recovery spend and rejection of every binding
-// mutation listed in spec 8.4. Without a backend the proof tests are skipped and
-// a recovery spend must be refused.
+// bounds, the semantic rules, acceptance of an honest recovery spend and
+// rejection of every binding mutation listed in spec 8.4.
 
 #include "gtest/gtest.h"
 
@@ -32,10 +30,13 @@
 #include "PqTxType.h"
 
 #include <cstring>
-#include <iostream>
 #include <limits>
 #include <string>
 #include <vector>
+
+#ifdef ERROR
+#undef ERROR  // windows.h; clashes with Logging::ERROR
+#endif
 
 using namespace CryptoNote;
 namespace P = CryptoNote::parameters;
@@ -130,7 +131,7 @@ Built buildRecovery(const std::vector<Funded>& funded, const std::vector<const O
 }
 
 // A recovery-shaped transaction without real proofs (for wire and shape tests
-// that must also run without a backend): a grouped v2 transfer, relabelled, with
+// that need no proof): a grouped v2 transfer, relabelled, with
 // placeholder proofs in place of its signatures.
 Built fakeRecovery(const std::vector<Funded>& funded, const std::vector<const Owner*>& owners,
                    std::size_t proofBytes = 1000) {
@@ -303,26 +304,7 @@ TEST(PqXiRecoveryInputs, RefusedWithoutTranscriptV2AndGrouping) {
   EXPECT_FALSE(inputsAccepted(b, noGroup, &why));
 }
 
-TEST(PqXiRecoveryInputs, WithoutABackendEveryRecoverySpendIsRefused) {
-  if (CryptoPQ::xiProofBackendAvailable()) return;  // backend present: covered by PqXiRecoveryProof
-  const Owner a = ownerOf(3, 1);
-  Built b = fakeRecovery({fundedBy(a.pub, 1000, 1)}, {&a});
-  std::string why;
-  EXPECT_FALSE(inputsAccepted(b, recoveryContext(), &why));
-  EXPECT_NE(why.find("backend"), std::string::npos) << why;
-  EXPECT_ANY_THROW(buildRecovery({fundedBy(a.pub, 1000, 1)}, {&a}));
-}
-
-// --- Proofs (backend required) -------------------------------------------------
-
-// This gtest has no GTEST_SKIP: a test without a backend returns early and says so.
-#define REQUIRE_XI_BACKEND()                                                     \
-  do {                                                                           \
-    if (!CryptoPQ::xiProofBackendAvailable()) {                                  \
-      std::cout << "[  SKIPPED ] no xi-proof backend in this build" << std::endl; \
-      return;                                                                    \
-    }                                                                            \
-  } while (0)
+// --- Proofs ---------------------------------------------------------------------
 
 class PqXiRecoveryProof : public ::testing::Test {
  protected:
@@ -331,7 +313,6 @@ class PqXiRecoveryProof : public ::testing::Test {
 };
 
 TEST_F(PqXiRecoveryProof, HonestSpendIsAcceptedOneProofPerKeyGroup) {
-  REQUIRE_XI_BACKEND();
   // A, A, B, A: two key groups, the later A inputs are key references.
   const Built tx = buildRecovery({fundedBy(a.pub, 1000, 1), fundedBy(a.pub, 2000, 2),
                                   fundedBy(b.pub, 3000, 3), fundedBy(a.pub, 4000, 4)},
@@ -348,14 +329,12 @@ TEST_F(PqXiRecoveryProof, HonestSpendIsAcceptedOneProofPerKeyGroup) {
 }
 
 TEST_F(PqXiRecoveryProof, TheSeedMustMatchTheKey) {
-  REQUIRE_XI_BACKEND();
   Owner forger = a;
   forger.xi = b.xi;  // someone else's xi
   EXPECT_ANY_THROW(buildRecovery({fundedBy(a.pub, 1000, 1)}, {&forger}));
 }
 
 TEST_F(PqXiRecoveryProof, AnotherNetworkRejects) {
-  REQUIRE_XI_BACKEND();
   const Built tx = buildRecovery({fundedBy(a.pub, 1000, 1)}, {&a});
   std::string why;
   EXPECT_FALSE(inputsAccepted(tx, recoveryContext(chainB()), &why));
@@ -363,7 +342,6 @@ TEST_F(PqXiRecoveryProof, AnotherNetworkRejects) {
 }
 
 TEST_F(PqXiRecoveryProof, ChangedOutputsOrFeeRejects) {
-  REQUIRE_XI_BACKEND();
   Built tx = buildRecovery({fundedBy(a.pub, 1000, 1)}, {&a});
   tx.tx.outputs[0].amount -= 1;  // fee + 1: a different digest
   std::string why;
@@ -372,7 +350,6 @@ TEST_F(PqXiRecoveryProof, ChangedOutputsOrFeeRejects) {
 }
 
 TEST_F(PqXiRecoveryProof, AProofMovedToAnotherTransactionRejects) {
-  REQUIRE_XI_BACKEND();
   const Built one = buildRecovery({fundedBy(a.pub, 1000, 1)}, {&a}, 1);
   Built two = buildRecovery({fundedBy(a.pub, 1000, 1)}, {&a}, 2);
   two.tx.pqXiProofs[0] = one.tx.pqXiProofs[0];
@@ -381,7 +358,6 @@ TEST_F(PqXiRecoveryProof, AProofMovedToAnotherTransactionRejects) {
 }
 
 TEST_F(PqXiRecoveryProof, SwappedKeyGroupsReject) {
-  REQUIRE_XI_BACKEND();
   Built tx = buildRecovery({fundedBy(a.pub, 1000, 1), fundedBy(b.pub, 2000, 2)}, {&a, &b});
   std::swap(tx.tx.pqXiProofs[0], tx.tx.pqXiProofs[1]);
   std::string why;
@@ -389,7 +365,6 @@ TEST_F(PqXiRecoveryProof, SwappedKeyGroupsReject) {
 }
 
 TEST_F(PqXiRecoveryProof, ASecondFullKeyWithTheSamePrefixRejects) {
-  REQUIRE_XI_BACKEND();
   // An output committed to a different full key that shares a's rho_key prefix.
   // The proof for a's prefix is sound for that prefix, but it is bound to the
   // full key, so it cannot authorize the other key.
@@ -408,7 +383,6 @@ TEST_F(PqXiRecoveryProof, ASecondFullKeyWithTheSamePrefixRejects) {
 }
 
 TEST_F(PqXiRecoveryProof, AnOutputThatDoesNotOpenIsRefusedBeforeAnyProof) {
-  REQUIRE_XI_BACKEND();
   Built tx = buildRecovery({fundedBy(a.pub, 1000, 1)}, {&a});
   tx.resolved[0].spendCommit.data[0] ^= 1;
   std::string why;
@@ -417,7 +391,6 @@ TEST_F(PqXiRecoveryProof, AnOutputThatDoesNotOpenIsRefusedBeforeAnyProof) {
 }
 
 TEST_F(PqXiRecoveryProof, CorruptedProofBytesReject) {
-  REQUIRE_XI_BACKEND();
   Built tx = buildRecovery({fundedBy(a.pub, 1000, 1)}, {&a});
   for (std::size_t at : {std::size_t(60), tx.tx.pqXiProofs[0].size() / 2, tx.tx.pqXiProofs[0].size() - 1}) {
     Built bad = tx;
@@ -432,7 +405,6 @@ TEST_F(PqXiRecoveryProof, CorruptedProofBytesReject) {
 }
 
 TEST_F(PqXiRecoveryProof, WalletRescueSweepsUpToFourKeyGroups) {
-  REQUIRE_XI_BACKEND();
   // A wallet with outputs in its primary bucket and five deposit buckets
   // (AggregatedMultikey: each deposit has its own derived key).
   const CryptoPQ::SeedMaster seed = seedBytes(21, 4);
@@ -480,7 +452,6 @@ TEST_F(PqXiRecoveryProof, WalletRescueSweepsUpToFourKeyGroups) {
 }
 
 TEST_F(PqXiRecoveryProof, ProofsAreRandomizedForTheSameContext) {
-  REQUIRE_XI_BACKEND();
   // Same key and the same bound context: two proofs must differ beyond the
   // public 48-byte header. Identical proofs would mean the prover's root seed is
   // a function of public data, which lets any verifier read xi (the upstream
@@ -509,7 +480,6 @@ TEST(PqXiRecoveryFee, EachProofAddsToTheFloor) {
 }
 
 TEST_F(PqXiRecoveryProof, ConsensusFloorChargesPerProof) {
-  REQUIRE_XI_BACKEND();
   const uint64_t m = P::MINIMUM_FEE;
   const uint64_t oldFloor = P::pqTxFeeFloor(m, 0);
   const uint64_t newFloor = P::pqRecoveryFeeFloor(m, 0, 2);
@@ -527,13 +497,11 @@ TEST_F(PqXiRecoveryProof, ConsensusFloorChargesPerProof) {
 }
 
 TEST_F(PqXiRecoveryProof, SelfTestPasses) {
-  REQUIRE_XI_BACKEND();
   EXPECT_TRUE(CryptoPQ::xiProofSelfTest());
   EXPECT_EQ(CryptoPQ::xiProofSize(), 47018u);
 }
 
 TEST_F(PqXiRecoveryProof, KnownBadProofsAreRejectedFromTheCacheWithoutRework) {
-  REQUIRE_XI_BACKEND();
   CryptoPQ::Hash256 digest{};
   digest[0] = 0x42;
   const std::vector<uint8_t> ctx = CryptoPQ::xiProofContext(chainA(), a.pub, 0, digest);
