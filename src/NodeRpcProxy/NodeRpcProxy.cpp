@@ -362,6 +362,9 @@ void NodeRpcProxy::updateBlockchainStatus() {
 
     m_minimalFee.store(getInfoResp.min_fee, std::memory_order_relaxed);
     m_nodeHeight.store(getInfoResp.height, std::memory_order_relaxed);
+    m_pqRecoveryOnlyHeight.store(getInfoResp.recovery_only_height == 0 ? 0xFFFFFFFFu : getInfoResp.recovery_only_height,
+                                 std::memory_order_relaxed);
+    m_pqCanaryDrill.store(getInfoResp.canary_drill, std::memory_order_relaxed);
     m_nextDifficulty.store(getInfoResp.difficulty, std::memory_order_relaxed);
     m_nextReward.store(getInfoResp.next_reward, std::memory_order_relaxed);
     m_transactionsCount.store(getInfoResp.transactions_count, std::memory_order_relaxed);
@@ -476,6 +479,14 @@ uint64_t NodeRpcProxy::getAlreadyGeneratedCoins() const {
 BlockHeaderInfo NodeRpcProxy::getLastLocalBlockHeaderInfo() const {
   std::lock_guard<std::mutex> lock(m_mutex);
   return lastLocalBlockHeaderInfo;
+}
+
+uint32_t NodeRpcProxy::getPqRecoveryOnlyHeight() const {
+  return m_pqRecoveryOnlyHeight.load(std::memory_order_relaxed);
+}
+
+bool NodeRpcProxy::isPqCanaryDrill() const {
+  return m_pqCanaryDrill.load(std::memory_order_relaxed);
 }
 
 uint32_t NodeRpcProxy::getNodeHeight() const {

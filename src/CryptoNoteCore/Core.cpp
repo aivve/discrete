@@ -1440,6 +1440,14 @@ bool Core::getPqAccountNumber(const Crypto::Hash& accountId,
   return m_blockchain.getPqAccountNumber(accountId, blockHeight, txIndex);
 }
 
+uint32_t Core::getPqCanaryTriggerHeight() {
+  return m_blockchain.pqCanaryTriggerHeight();
+}
+
+uint32_t Core::getPqRecoveryOnlyHeight() {
+  return m_blockchain.pqRecoveryOnlyHeight();
+}
+
 bool Core::getCanonicalAccountRegistrationsCount(uint64_t& count) {
   return m_blockchain.getCanonicalAccountRegistrationsCount(count);
 }

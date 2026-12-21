@@ -75,6 +75,10 @@ namespace CryptoNote {
     virtual bool haveSpentKeyImages(const CryptoNote::Transaction& tx) override;
     virtual bool checkTransactionSize(size_t blobSize) override;
     virtual std::string lastInputRejectionReason() const override;
+    virtual uint32_t pqCanaryTriggerHeight() override;
+    // The effective RECOVERY_ONLY height on this chain: scheduled, or set off by
+    // a canary spend.
+    uint32_t pqRecoveryOnlyHeight();
 
     bool init() { return init(Tools::getDefaultDataDirectory(), true); }
     bool init(const std::string& config_folder, bool load_existing);

@@ -69,7 +69,9 @@ enum WalletErrorCodes {
   // the recipient. Both of these are refusals to publish, not failures to
   // compute: the wallet's full address is unaffected and always safe to use.
   UNTRUSTED_DAEMON,
-  ACCOUNT_NUMBER_UNCONFIRMED
+  ACCOUNT_NUMBER_UNCONFIRMED,
+  // The network is in recovery mode (ML-DSA considered broken).
+  RECOVERY_MODE
 };
 
 // custom category:
@@ -123,6 +125,7 @@ public:
     case SIMPLE_WALLET_FILE:            return "This file is a simplewallet wallet file; open it with simplewallet, or restore it in greenwallet/walletd from its mnemonic seed";
     case UNTRUSTED_DAEMON:              return "The connected daemon is not trusted to say where this account is registered, and whatever it answered would decide who gets paid; connect to your own daemon or start with --trusted-daemon, or use the full address";
     case ACCOUNT_NUMBER_UNCONFIRMED:    return "This account's number could not be confirmed against the chain; it may not be buried deep enough for payers to resolve it yet. Use the full address for now";
+    case RECOVERY_MODE:                 return "The network is in recovery mode because ML-DSA is considered broken. Spending pauses for 20 blocks after the switch, then payments are made with xi-proofs; consolidation is unavailable, use rescue instead";
     default:                            return "Unknown error";
     }
   }

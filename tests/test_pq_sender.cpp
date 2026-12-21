@@ -684,6 +684,60 @@ TEST(PqConsolidation, DeclaresTheDeliverySubtypeForItsSigningHeight) {
     EXPECT_EQ(buildPqConsolidation(inputs, me).transaction.tx.txType, TX_PQ);
 }
 
+TEST(PqSenderRecovery, PausesThenPaysWithXiProofsAndRefusesConsolidation) {
+    PqWalletKeys me = derivePqWalletKeys(spendSecret(57, 3));
+    PqWalletKeys to = derivePqWalletKeys(spendSecret(59, 5));
+    const std::vector<PqSpendInput> inputs = {mkInput(5000, 0x61), mkInput(7000, 0x62)};
+    const uint32_t R = 100;
+    const uint32_t K = P::PQ_RECOVERY_ACTIVATION_DEPTH;
+
+    PqSendRequest req;
+    req.genesisId = testGenesis();
+    req.scheme = PqDepositScheme::SingleKeyIndex;
+    req.deliveryV2Height = 0;
+    req.upgradeHeights.transcriptV2 = 0;
+    req.upgradeHeights.groupedAuth = 0;
+    req.upgradeHeights.recoveryOnly = R;
+    req.recipients.push_back(PqSendOutput{to.viewPub, to.spendPub, 9000});
+
+    // Before R: an ordinary signed transfer.
+    req.signingHeight = R - 1;
+    EXPECT_EQ(buildPqSend(inputs, me, req).tx.txType, TX_PQ_V2);
+    // From R until the activation is K deep: refused, with its own code.
+    for (uint32_t h : {R, R + K - 1}) {
+        req.signingHeight = h;
+        try {
+            buildPqSend(inputs, me, req);
+            FAIL() << "expected the recovery pause at " << h;
+        } catch (const PqSendError& e) {
+            EXPECT_EQ(e.code, PqSendErrorCode::RecoveryMode);
+        }
+    }
+    // Then the same call builds a recovery transaction: one xi-proof for the one
+    // key, no signatures, the recovery fee floor, change back to the wallet.
+    req.signingHeight = R + K;
+    const PqSendResult r = buildPqSend(inputs, me, req);
+    EXPECT_EQ(r.tx.txType, TX_PQ_RECOVERY);
+    EXPECT_EQ(r.tx.pqXiProofs.size(), 1u);
+    EXPECT_EQ(r.fee, P::pqRecoveryFeeFloor(P::MINIMUM_FEE, 0, 1));
+    EXPECT_EQ(r.sent, 9000u);
+    EXPECT_EQ(r.sent + r.fee + r.change, 12000u);
+
+    PqConsolidationRequest creq;
+    creq.genesisId = testGenesis();
+    creq.scheme = PqDepositScheme::SingleKeyIndex;
+    creq.deliveryV2Height = 0;
+    creq.upgradeHeights = req.upgradeHeights;
+    creq.signingHeight = R + K;
+    const std::vector<PqSpendInput> dust = {mkInput(1, 0x71), mkInput(1, 0x72), mkInput(1, 0x73)};
+    try {
+        buildPqConsolidation(dust, me, creq);
+        FAIL() << "expected consolidation to be refused in recovery mode";
+    } catch (const PqSendError& e) {
+        EXPECT_EQ(e.code, PqSendErrorCode::RecoveryMode);
+    }
+}
+
 TEST(PqConsolidation, AggregatedDepositsUseTheirOwnSigningKeys) {
     PqWalletKeys me = derivePqWalletKeys(spendSecret(49, 29));
     const auto dep3 = CryptoPQ::deriveDepositSpendKeys(me.seedMaster, 3);

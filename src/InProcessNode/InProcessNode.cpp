@@ -383,6 +383,11 @@ uint64_t InProcessNode::getMinimalFee() const {
   return core.getMinimalFee();
 }
 
+uint32_t InProcessNode::getPqRecoveryOnlyHeight() const {
+  std::unique_lock<std::mutex> lock(mutex);
+  return core.getPqRecoveryOnlyHeight();
+}
+
 uint64_t InProcessNode::getNextDifficulty() const {
   std::unique_lock<std::mutex> lock(mutex);
   if (state != INITIALIZED) {

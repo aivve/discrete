@@ -265,6 +265,13 @@ static_assert(PQ_GROUPED_AUTH_HEIGHT_TESTNET >= PQ_TRANSCRIPT_V2_HEIGHT_TESTNET,
 // CurrencyBuilder::pqRecoveryOnlyHeight (or the daemon's testnet option).
 const uint32_t PQ_RECOVERY_ONLY_HEIGHT                      = UINT32_MAX;
 const uint32_t PQ_RECOVERY_ONLY_HEIGHT_TESTNET              = UINT32_MAX;
+// NUMS canary (spec 9.1): from this height a block that spends an output of
+// the canary key (crypto_pq/PqCanary.h) switches ML-DSA-65 to RECOVERY_ONLY
+// from the next height, with no further release. Ships with the dormant
+// recovery fork; unscheduled until that release picks its height, which may
+// not precede grouped authorization or v2 delivery.
+const uint32_t PQ_CANARY_HEIGHT                             = UINT32_MAX;
+const uint32_t PQ_CANARY_HEIGHT_TESTNET                     = UINT32_MAX;
 // K = 2 x finality depth: the activation cannot be reorganized away under the
 // first-seen finality rule before any recovery spend relies on it.
 const uint32_t PQ_RECOVERY_ACTIVATION_DEPTH                 = 2 * CRYPTONOTE_FINALITY_DEPTH;
@@ -273,7 +280,10 @@ const uint32_t PQ_RECOVERY_ACTIVATION_DEPTH                 = 2 * CRYPTONOTE_FIN
 // qualification targets for the backend; these are what consensus enforces.
 const uint64_t MAX_XI_PROOF_SIZE                            = 64 * 1024;
 const uint64_t MAX_XI_PROOFS_PER_TX                         = 4;
-const uint64_t MAX_XI_PROOFS_PER_BLOCK                      = 64;
+// 20 proofs are ~940 KB, so a full set fits the 1 MB full-reward zone, and a
+// block of them verifies in ~0.15 s with AVX2 and ~1.5 s on the slowest code
+// measured (NEON, portable C). That is still ~19,000 rescued keys a day.
+const uint64_t MAX_XI_PROOFS_PER_BLOCK                      = 20;
 // Fee weight of one xi-proof (spec 8.2 rule 5: fees weighted by verification
 // units). A suite-0x0102 proof is ~47 KB and costs ~7 ms to verify on AVX2 (an
 // ML-DSA-65 input is ~5 KB and ~0.1 ms), so a flat per-transaction fee would let

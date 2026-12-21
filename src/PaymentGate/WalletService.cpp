@@ -1846,6 +1846,8 @@ std::error_code WalletService::consolidateOutputs(const ConsolidateOutputs::Requ
     switch (e.code) {
       case CryptoNote::PqSendErrorCode::InsufficientFunds:
         return make_error_code(CryptoNote::error::INSUFFICIENT_FUNDS);
+      case CryptoNote::PqSendErrorCode::RecoveryMode:
+        return make_error_code(CryptoNote::error::RECOVERY_MODE);
       case CryptoNote::PqSendErrorCode::TooLarge:
         // No useful batch: fewer than two spendable outputs, or the fee would eat them.
         return make_error_code(CryptoNote::error::WRONG_PARAMETERS);
@@ -2012,6 +2014,8 @@ std::error_code WalletService::createTransaction(const SendTransaction::Request&
         return make_error_code(CryptoNote::error::WRONG_PARAMETERS);
       case CryptoNote::PqSendErrorCode::UnsupportedUnlockHeight:
         return make_error_code(CryptoNote::error::WRONG_PARAMETERS);
+      case CryptoNote::PqSendErrorCode::RecoveryMode:
+        return make_error_code(CryptoNote::error::RECOVERY_MODE);
     }
     return make_error_code(CryptoNote::error::INTERNAL_WALLET_ERROR);
   } catch (std::system_error& x) {

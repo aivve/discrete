@@ -159,6 +159,7 @@ bool LMDBBlockchainDB::open(const std::string& path) {
     openDb(setupTxn, "hash_to_height",    0,                         m_dbiHashToHeight);
     openDb(setupTxn, "spent_keys",        0,                         m_dbiSpentKeys);
     openDb(setupTxn, "pq_acct_reg",       0,                         m_dbiPqAcctReg);
+    openDb(setupTxn, "pq_canary",         0,                         m_dbiPqCanary);
     openDb(setupTxn, "tx_indices",        0,                         m_dbiTxIndices);
     openDb(setupTxn, "payment_id_idx",    MDB_DUPSORT | MDB_DUPFIXED, m_dbiPaymentIdIdx);
     openDb(setupTxn, "timestamp_idx",     0,                         m_dbiTimestampIdx);
@@ -221,6 +222,7 @@ void LMDBBlockchainDB::clear() {
   dropDb(m_dbiHashToHeight);
   dropDb(m_dbiSpentKeys);
   dropDb(m_dbiPqAcctReg);
+  dropDb(m_dbiPqCanary);
   dropDb(m_dbiTxIndices);
   dropDb(m_dbiPaymentIdIdx);
   dropDb(m_dbiTimestampIdx);
@@ -792,6 +794,55 @@ bool LMDBBlockchainDB::getPqAccountRegistrationsCount(uint64_t& count) const {
   checkRc(rc, "getPqAccountRegistrationsCount");
 
   count = static_cast<uint64_t>(stat.ms_entries);
+  return true;
+}
+
+// ─── pq_canary ──────────────────────────────────────────────────────────────
+
+namespace {
+void pqCanaryKey(uint8_t (&buf)[4 + sizeof(Crypto::Hash)], uint32_t height, const Crypto::Hash& txHash) {
+  buf[0] = static_cast<uint8_t>(height >> 24);
+  buf[1] = static_cast<uint8_t>(height >> 16);
+  buf[2] = static_cast<uint8_t>(height >> 8);
+  buf[3] = static_cast<uint8_t>(height);
+  std::memcpy(buf + 4, &txHash, sizeof(txHash));
+}
+}  // namespace
+
+bool LMDBBlockchainDB::putPqCanarySpend(uint32_t height, const Crypto::Hash& txHash) {
+  assert(m_writeTxn);
+  uint8_t keyBuf[4 + sizeof(Crypto::Hash)];
+  pqCanaryKey(keyBuf, height, txHash);
+  MDB_val k = {sizeof(keyBuf), keyBuf};
+  MDB_val v = {0, nullptr};
+  int rc = mdb_put(m_writeTxn, m_dbiPqCanary, &k, &v, 0);
+  checkRc(rc, "putPqCanarySpend");
+  return true;
+}
+
+bool LMDBBlockchainDB::removePqCanarySpend(uint32_t height, const Crypto::Hash& txHash) {
+  assert(m_writeTxn);
+  uint8_t keyBuf[4 + sizeof(Crypto::Hash)];
+  pqCanaryKey(keyBuf, height, txHash);
+  MDB_val k = {sizeof(keyBuf), keyBuf};
+  int rc = mdb_del(m_writeTxn, m_dbiPqCanary, &k, nullptr);
+  if (rc == MDB_NOTFOUND) return false;
+  checkRc(rc, "removePqCanarySpend");
+  return true;
+}
+
+bool LMDBBlockchainDB::getFirstPqCanarySpendHeight(uint32_t& height) const {
+  auto guard = readTxn();
+  MDB_cursor* cur = nullptr;
+  int rc = mdb_cursor_open(guard.txn, m_dbiPqCanary, &cur);
+  checkRc(rc, "getFirstPqCanarySpendHeight:cursor_open");
+  MDB_val key{}, val{};
+  rc = mdb_cursor_get(cur, &key, &val, MDB_FIRST);
+  mdb_cursor_close(cur);
+  if (rc == MDB_NOTFOUND) return false;
+  checkRc(rc, "getFirstPqCanarySpendHeight");
+  if (key.mv_size < 4) return false;
+  height = decBE32(static_cast<const uint8_t*>(key.mv_data));
   return true;
 }
 

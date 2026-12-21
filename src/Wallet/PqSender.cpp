@@ -63,7 +63,28 @@ InputCaps capsFor(const PqSigningContext& signing) {
   const std::size_t total = signing.groupedAuth
                                 ? static_cast<std::size_t>(P::MAX_PQ_GROUPED_INPUTS_PER_TX)
                                 : static_cast<std::size_t>(P::MAX_PQ_INPUTS_PER_TX);
-  return {total, static_cast<std::size_t>(P::MAX_PQ_INPUTS_PER_TX)};
+  const std::size_t keys = signing.txType == TX_PQ_RECOVERY
+                               ? static_cast<std::size_t>(P::MAX_XI_PROOFS_PER_TX)
+                               : static_cast<std::size_t>(P::MAX_PQ_INPUTS_PER_TX);
+  return {total, keys};
+}
+
+// Recovery authority for each selected input: its spend key and keygen seed.
+std::vector<PqRecoveryAuth> recoveryAuthFor(const std::vector<PqSpendInput>& sel,
+                                            const PqWalletKeys& keys, PqDepositScheme scheme) {
+  std::vector<PqRecoveryAuth> auth(sel.size());
+  for (std::size_t i = 0; i < sel.size(); ++i) {
+    if (keyGroupOf(sel[i], scheme) == PQ_PRIMARY_DEPOSIT) {
+      auth[i].spendPub = keys.spendPub;
+      auth[i].xi = CryptoPQ::deriveSpendSeed(keys.seedMaster);
+    } else {
+      auto derived = CryptoPQ::deriveDepositSpendKeys(keys.seedMaster, sel[i].depositIndex);
+      Tools::SecretLock scrubDerived(derived.second.data(), derived.second.size());
+      auth[i].spendPub = derived.first;
+      auth[i].xi = CryptoPQ::deriveDepositSpendSeed(keys.seedMaster, sel[i].depositIndex);
+    }
+  }
+  return auth;
 }
 
 // A growing input selection that respects both caps.
@@ -183,22 +204,25 @@ PqSendResult buildPqSend(const std::vector<PqSpendInput>& available,
                       "too many recipients for one PQ transaction; split into smaller transfers");
   }
 
-  // Flat fee: MINIMUM_FEE plus the tx_extra surcharge. It is exact up front, so
-  // coin selection needs no size-measurement fixed point.
-  const uint64_t fee = req.explicitFee != 0
-                           ? req.explicitFee
-                           : P::pqTxFeeFloor(P::MINIMUM_FEE, req.extra.size());
-  if (sent > std::numeric_limits<uint64_t>::max() - fee) {
-    throw PqSendError(PqSendErrorCode::TooLarge, "payment plus fee overflow");
+  // After RECOVERY_ONLY (auth-resilience) the ML-DSA normal path is closed: a
+  // payment is a TX_PQ_RECOVERY, with one xi-proof per key group instead of
+  // signatures. Between the activation and its depth K neither path is open.
+  const uint32_t recoveryOnly = req.upgradeHeights.recoveryOnly;
+  const bool recovery = recoveryOnly != 0xFFFFFFFFu && req.signingHeight >= recoveryOnly;
+  if (recovery && static_cast<uint64_t>(req.signingHeight) <
+                      static_cast<uint64_t>(recoveryOnly) + P::PQ_RECOVERY_ACTIVATION_DEPTH) {
+    throw PqSendError(PqSendErrorCode::RecoveryMode,
+                      "spending is paused: the network entered recovery mode at height " +
+                          std::to_string(recoveryOnly) + "; payments resume at height " +
+                          std::to_string(static_cast<uint64_t>(recoveryOnly) + P::PQ_RECOVERY_ACTIVATION_DEPTH));
   }
-  const uint64_t required = sent + fee;
 
   // One context for the whole transaction, derived once through the shared
   // consensus helper, so every input of this transaction signs under the same
   // transcript and under the same rule the verifier will apply.
   const PqSigningContext signing = [&] {
     PqSigningContext ctx = pqSigningContextForHeight(req.signingHeight, req.upgradeHeights, req.genesisId);
-    ctx.txType = pqTransferTypeForHeight(req.signingHeight, req.deliveryV2Height);
+    ctx.txType = recovery ? TX_PQ_RECOVERY : pqTransferTypeForHeight(req.signingHeight, req.deliveryV2Height);
     return ctx;
   }();
 
@@ -206,6 +230,23 @@ PqSendResult buildPqSend(const std::vector<PqSpendInput>& available,
   std::vector<PqSpendInput> sorted = filterBuckets(available, req.sourceBuckets);
   std::sort(sorted.begin(), sorted.end(),
             [](const PqSpendInput& a, const PqSpendInput& b) { return a.amount > b.amount; });
+
+  // Flat fee: MINIMUM_FEE plus the tx_extra surcharge. It is exact up front, so
+  // coin selection needs no size-measurement fixed point. A recovery payment also
+  // pays per xi-proof; it is priced for every key group the wallet could use (at
+  // most MAX_XI_PROOFS_PER_TX), which is exact for a single-key wallet.
+  const uint64_t fee = [&] {
+    if (req.explicitFee != 0) return req.explicitFee;
+    if (!recovery) return P::pqTxFeeFloor(P::MINIMUM_FEE, req.extra.size());
+    std::set<uint32_t> groups;
+    for (const auto& si : sorted) groups.insert(keyGroupOf(si, req.scheme));
+    const uint64_t proofs = std::min<uint64_t>(std::max<std::size_t>(groups.size(), 1), P::MAX_XI_PROOFS_PER_TX);
+    return P::pqRecoveryFeeFloor(P::MINIMUM_FEE, req.extra.size(), proofs);
+  }();
+  if (sent > std::numeric_limits<uint64_t>::max() - fee) {
+    throw PqSendError(PqSendErrorCode::TooLarge, "payment plus fee overflow");
+  }
+  const uint64_t required = sent + fee;
 
   // Total spendable funds. The selection can only take so many inputs, so
   // distinguish "no funds" from "funds exist but need more inputs than one tx
@@ -321,12 +362,17 @@ PqSendResult buildPqSend(const std::vector<PqSpendInput>& available,
       outputs.push_back(c);
     }
 
-    std::vector<PqInputAuth> inputAuth = authForSelection(selected.inputs);
-    Tools::SecretLock scrubAuth(inputAuth.data(), inputAuth.size() * sizeof(PqInputAuth));
     // Every rebuild signs under the SAME context: the loop varies only the input
     // set, so re-deriving the transcript here would let a resized draft be signed
     // under different rules from the one the caller asked for.
-    draft = buildPqTransactionWithProof(selected.inputs, outputs, inputAuth, 0, req.extra, signing);
+    if (recovery) {
+      std::vector<PqRecoveryAuth> recoveryAuth = recoveryAuthFor(selected.inputs, keys, req.scheme);
+      draft = buildPqRecoveryTransaction(selected.inputs, outputs, recoveryAuth, req.extra, signing);
+    } else {
+      std::vector<PqInputAuth> inputAuth = authForSelection(selected.inputs);
+      Tools::SecretLock scrubAuth(inputAuth.data(), inputAuth.size() * sizeof(PqInputAuth));
+      draft = buildPqTransactionWithProof(selected.inputs, outputs, inputAuth, 0, req.extra, signing);
+    }
     if (toBinaryArray(draft.tx).size() <= P::MAX_PQ_TX_SIZE) {
       break;
     }
@@ -424,19 +470,7 @@ PqRescueResult buildPqRescue(const std::vector<PqSpendInput>& available,
   r.amount = total - r.fee;
 
   // Per-input authority: the spend key of the input's bucket and its keygen seed.
-  std::vector<PqRecoveryAuth> auth(r.selected.size());
-  for (std::size_t i = 0; i < r.selected.size(); ++i) {
-    const PqSpendInput& si = r.selected[i];
-    if (keyGroupOf(si, req.scheme) == PQ_PRIMARY_DEPOSIT) {
-      auth[i].spendPub = keys.spendPub;
-      auth[i].xi = CryptoPQ::deriveSpendSeed(keys.seedMaster);
-    } else {
-      auto derived = CryptoPQ::deriveDepositSpendKeys(keys.seedMaster, si.depositIndex);
-      Tools::SecretLock scrubDerived(derived.second.data(), derived.second.size());
-      auth[i].spendPub = derived.first;
-      auth[i].xi = CryptoPQ::deriveDepositSpendSeed(keys.seedMaster, si.depositIndex);
-    }
-  }
+  std::vector<PqRecoveryAuth> auth = recoveryAuthFor(r.selected, keys, req.scheme);
 
   PqSendOutput destination = req.hasDestination ? req.destination
                                                 : PqSendOutput{keys.viewPub, keys.spendPub, 0, 0, 0};
@@ -455,6 +489,10 @@ PqConsolidationResult buildPqConsolidation(
     const std::vector<PqSpendInput>& available,
     const PqWalletKeys& keys,
     const PqConsolidationRequest& req) {
+  if (req.upgradeHeights.recoveryOnly != 0xFFFFFFFFu && req.signingHeight >= req.upgradeHeights.recoveryOnly) {
+    throw PqSendError(PqSendErrorCode::RecoveryMode,
+                      "consolidation is unavailable in recovery mode; use rescue to merge outputs");
+  }
   ConsolidationSelection selection = selectConsolidationInputs(available, req);
   if (!selection.plan.useful()) {
     throw PqSendError(

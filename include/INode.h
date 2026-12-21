@@ -157,6 +157,13 @@ public:
   virtual uint64_t getWhitePeerlistSize() const = 0;
   virtual uint64_t getGreyPeerlistSize() const = 0;
   virtual std::string getNodeVersion() const = 0;
+  // The node's effective RECOVERY_ONLY height (auth-resilience: scheduled, or
+  // set off by a canary spend), or 0xFFFFFFFF if none. A wallet takes the lower
+  // of this and its own schedule; a node that lies can only make its spends fail.
+  virtual uint32_t getPqRecoveryOnlyHeight() const { return 0xFFFFFFFFu; }
+  // True when the node runs a testnet canary drill (the canary is a wallet
+  // whose mnemonic is public). Wallets honour it on testnet only.
+  virtual bool isPqCanaryDrill() const { return false; }
 
   virtual void setRootCert(const std::string &path) = 0;
   virtual void disableVerify() = 0;

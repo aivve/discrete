@@ -75,6 +75,8 @@
 #include "Common/ColouredMsg.h"
 #include "CryptoNoteCore/Account.h"
 #include "crypto_pq/PqXiProof.h"
+#include "crypto_pq/PqCanary.h"
+#include "crypto_pq/PqDerive.h"
 #include "AccountNumber.h"
 #include "PqAddress.h"  // pqAccountFingerprint
 #include "CryptoNoteCore/CryptoNoteFormatUtils.h"
@@ -442,6 +444,7 @@ simple_wallet::simple_wallet(System::Dispatcher& dispatcher, const CryptoNote::C
   m_consoleHandler.setHandler("payments", std::bind(&simple_wallet::show_payments, this, std::placeholders::_1), "payments <payment_id_1> [<payment_id_2> ... <payment_id_N>] - Show payments <payment_id_1>, ... <payment_id_N>");
   m_consoleHandler.setHandler("outputs", std::bind(&simple_wallet::show_unlocked_outputs_count, this, std::placeholders::_1), "Show the number of unlocked outputs available for a transaction");
   m_consoleHandler.setHandler("consolidate", std::bind(&simple_wallet::pq_consolidate, this, std::placeholders::_1), "Merge the smallest spendable outputs into one (as many as one transaction may carry; repeat as needed). Pays the fee; the merged amount is unavailable until the transaction confirms");
+  m_consoleHandler.setHandler("canary", std::bind(&simple_wallet::show_canary, this, std::placeholders::_1), "Show the canary fund address (donations welcome: whoever breaks ML-DSA can claim it only by proving the break), its public audit key, and whether the network is in recovery mode");
   m_consoleHandler.setHandler("rescue", std::bind(&simple_wallet::pq_rescue, this, std::placeholders::_1), "rescue [<address>] - After RECOVERY_ONLY (a lattice break), move spendable outputs with a xi-proof instead of an ML-DSA signature; to this wallet by default. Repeat until nothing remains");
   m_consoleHandler.setHandler("bc_height", std::bind(&simple_wallet::show_blockchain_height, this, std::placeholders::_1), "Show blockchain height");
   m_consoleHandler.setHandler("transfer", std::bind(&simple_wallet::pq_transfer, this, std::placeholders::_1),
@@ -2103,7 +2106,13 @@ bool simple_wallet::pq_rescue(const std::vector<std::string> &args) {
     return true;
   }
   if (!wl->pqRecoveryActive()) {
-    fail_msg_writer() << "Recovery is not active on this network at the current height.";
+    const uint32_t start = wl->pqRecoveryOnlyHeight();
+    if (start == 0xFFFFFFFFu) {
+      fail_msg_writer() << "Recovery is not active on this network.";
+    } else {
+      fail_msg_writer() << "Recovery mode started at height " << start << "; rescue opens at height "
+                        << static_cast<uint64_t>(start) + CryptoNote::parameters::PQ_RECOVERY_ACTIVATION_DEPTH << ".";
+    }
     return true;
   }
   CryptoNote::PqSendOutput dest{};
@@ -2129,6 +2138,51 @@ bool simple_wallet::pq_rescue(const std::vector<std::string> &args) {
     }
   } catch (const std::exception& e) {
     fail_msg_writer() << "Rescue failed: " << e.what();
+  }
+  return true;
+}
+//----------------------------------------------------------------------------------------------------
+bool simple_wallet::show_canary(const std::vector<std::string> &args) {
+  // Computed locally from the genesis block, never taken from the daemon, so a
+  // remote node cannot substitute its own address for donations. The one thing
+  // a node can say is that it runs a testnet drill, and only on testnet.
+  PqTrackingKeys keys;
+  keys.viewPub = m_currency.pqCanaryViewPub();
+  keys.viewSk = m_currency.pqCanaryViewSecret();
+  keys.spendPub = m_currency.pqCanarySpendPub();
+  const bool drill = m_currency.isTestnet() && m_node && m_node->isPqCanaryDrill();
+  if (drill) {
+    CryptoPQ::Hash256 chainId{};
+    std::memcpy(chainId.data(), m_currency.genesisBlockHash().data, chainId.size());
+    const CryptoPQ::SeedMaster seed = CryptoPQ::canaryDrillSeed(chainId);
+    auto view = CryptoPQ::deriveViewKeys(seed);
+    keys.viewPub = view.first;
+    keys.viewSk = view.second;
+    keys.spendPub = CryptoPQ::deriveSpendKeys(seed).first;
+  }
+  success_msg_writer(true) << (drill ? "Drill canary address (testnet drill)" : "Canary fund address")
+                           << (m_currency.isTestnet() && !drill ? " (testnet)" : "") << ":";
+  success_msg_writer() << encodePqTrackingAddress(keys, m_currency.isTestnet());
+  if (drill) {
+    success_msg_writer() << "\nThe node runs a canary drill: this canary is a wallet whose mnemonic the node prints\n"
+                         << "at start-up, so anyone can spend it and rehearse a break. Spending it after the\n"
+                         << "arming height switches the drill network to recovery mode.";
+  } else {
+    success_msg_writer() << "\nNobody holds the key of this address. Coins sent here can be taken only with a forged\n"
+                         << "ML-DSA signature, and that spend switches the network to recovery mode, so the fund is\n"
+                         << "both a bounty and an alarm. Send with: transfer <address above> <amount>";
+  }
+  success_msg_writer() << "\nAudit key (public on purpose; import it into a tracking wallet to see the balance):";
+  success_msg_writer() << encodePqTrackingKey(keys);
+
+  auto* wl = dynamic_cast<CryptoNote::WalletLegacy*>(m_wallet.get());
+  const uint32_t recoveryOnly = wl ? wl->pqRecoveryOnlyHeight() : m_currency.pqUpgradeHeights().recoveryOnly;
+  if (recoveryOnly == 0xFFFFFFFFu) {
+    success_msg_writer() << "\nNetwork state: normal (no recovery activation known to this wallet or its node).";
+  } else {
+    success_msg_writer() << "\nNetwork state: RECOVERY MODE from height " << recoveryOnly
+                         << ". Payments use xi-proofs from height "
+                         << static_cast<uint64_t>(recoveryOnly) + CryptoNote::parameters::PQ_RECOVERY_ACTIVATION_DEPTH << ".";
   }
   return true;
 }

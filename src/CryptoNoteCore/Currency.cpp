@@ -36,6 +36,9 @@
 #include "crypto_pq/PqHash.h"
 #include "crypto_pq/PqDsa.h"
 #include "crypto_pq/PqDerive.h"
+#include "crypto_pq/PqCanary.h"
+#include "crypto_pq/PqSeed.h"
+#include <cstring>
 #include "PqTxType.h"
 
 #undef ERROR
@@ -103,6 +106,31 @@ namespace CryptoNote {
       if (m_pqUpgradeHeights.recoveryOnly == parameters::PQ_RECOVERY_ONLY_HEIGHT) {
         m_pqUpgradeHeights.recoveryOnly = parameters::PQ_RECOVERY_ONLY_HEIGHT_TESTNET;
       }
+      if (m_pqCanaryHeight == parameters::PQ_CANARY_HEIGHT) {
+        m_pqCanaryHeight = parameters::PQ_CANARY_HEIGHT_TESTNET;
+      }
+    }
+
+    if (m_pqCanaryDrill && !isTestnet()) {
+      logger(ERROR, BRIGHT_RED) << "The canary drill is only allowed on testnet";
+      return false;
+    }
+    {
+      CryptoPQ::Hash256 chainId{};
+      std::memcpy(chainId.data(), m_genesisBlockHash.data, chainId.size());
+      if (m_pqCanaryDrill) {
+        CryptoPQ::SeedMaster seed = CryptoPQ::canaryDrillSeed(chainId);
+        auto view = CryptoPQ::deriveViewKeys(seed);
+        auto spend = CryptoPQ::deriveSpendKeys(seed);
+        m_pqCanaryViewPub = view.first;
+        m_pqCanaryViewSecret = view.second;
+        m_pqCanarySpendPub = spend.first;  // the seed is public: nothing to wipe
+      } else {
+        auto view = CryptoPQ::canaryViewKeys(chainId);
+        m_pqCanaryViewPub = view.first;
+        m_pqCanaryViewSecret = view.second;
+        m_pqCanarySpendPub = CryptoPQ::canaryNumsPublicKey(chainId);
+      }
     }
 
     // Key references are only defined under the version-2 digest (it is what
@@ -119,6 +147,14 @@ namespace CryptoNote {
         (m_pqUpgradeHeights.recoveryOnly < m_pqUpgradeHeights.groupedAuth ||
          m_pqUpgradeHeights.recoveryOnly < m_pqDeliveryV2Height)) {
       logger(ERROR, BRIGHT_RED) << "RECOVERY_ONLY height " << m_pqUpgradeHeights.recoveryOnly
+                                << " is below grouped authorization or v2 delivery";
+      return false;
+    }
+    // A canary spend activates RECOVERY_ONLY at the next height, so the same
+    // floor applies to the arming height.
+    if (m_pqCanaryHeight != 0xFFFFFFFFu &&
+        (m_pqCanaryHeight < m_pqUpgradeHeights.groupedAuth || m_pqCanaryHeight < m_pqDeliveryV2Height)) {
+      logger(ERROR, BRIGHT_RED) << "Canary height " << m_pqCanaryHeight
                                 << " is below grouped authorization or v2 delivery";
       return false;
     }
@@ -537,6 +573,7 @@ namespace CryptoNote {
     pqDeliveryV2Height(parameters::PQ_DELIVERY_V2_HEIGHT);
     pqTranscriptV2Height(parameters::PQ_TRANSCRIPT_V2_HEIGHT);
     pqRecoveryOnlyHeight(parameters::PQ_RECOVERY_ONLY_HEIGHT);
+    pqCanaryHeight(parameters::PQ_CANARY_HEIGHT);
     pqGroupedAuthHeight(parameters::PQ_GROUPED_AUTH_HEIGHT);
     testnet(false);
   }

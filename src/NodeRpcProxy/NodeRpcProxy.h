@@ -95,6 +95,8 @@ public:
   virtual uint64_t getNextReward() const override;
   virtual uint64_t getAlreadyGeneratedCoins() const override;
   virtual uint32_t getNodeHeight() const override;
+  virtual uint32_t getPqRecoveryOnlyHeight() const override;
+  virtual bool isPqCanaryDrill() const override;
   virtual BlockHeaderInfo getLastLocalBlockHeaderInfo() const override;
   virtual uint64_t getTransactionsCount() const override;
   virtual uint64_t getTransactionsPoolSize() const override;
@@ -219,6 +221,8 @@ private:
   std::atomic<size_t> m_peerCount;
   std::atomic<uint32_t> m_networkHeight;
   std::atomic<uint32_t> m_nodeHeight;
+  std::atomic<uint32_t> m_pqRecoveryOnlyHeight{0xFFFFFFFFu};
+  std::atomic<bool> m_pqCanaryDrill{false};
   std::atomic<uint64_t> m_minimalFee;
   std::atomic<uint64_t> m_nextDifficulty;
   std::atomic<uint64_t> m_nextReward;

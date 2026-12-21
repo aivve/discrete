@@ -205,6 +205,33 @@ uint32_t Blockchain::getCurrentBlockchainHeight() {
   return m_db.getChainHeight();
 }
 
+uint32_t Blockchain::pqCanaryTriggerHeight() {
+  std::lock_guard<decltype(m_blockchain_lock)> lk(m_blockchain_lock);
+  uint32_t height = 0;
+  return m_db.getFirstPqCanarySpendHeight(height) ? height : 0xFFFFFFFFu;
+}
+
+uint32_t Blockchain::pqRecoveryOnlyHeight() {
+  return m_currency.pqRecoveryOnlyHeight(pqCanaryTriggerHeight());
+}
+
+namespace {
+// True if one of the transaction's inputs reveals the canary key. Only valid
+// transactions reach the chain, so such an input carries a valid ML-DSA-65
+// signature under a key nobody holds: a proof of break (spec 9.1).
+bool spendsPqCanary(const CryptoNote::Transaction& tx, const CryptoPQ::DsaPublicKey& canary) {
+  for (const auto& in : tx.inputs) {
+    if (in.type() != typeid(CryptoNote::PqInput)) continue;
+    const auto& pq = boost::get<CryptoNote::PqInput>(in);
+    if (pq.authPub.size() == canary.size() &&
+        std::memcmp(pq.authPub.data(), canary.data(), canary.size()) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+}  // namespace
+
 // ─── init / deinit ───────────────────────────────────────────────────────────
 
 bool Blockchain::init(const std::string& config_folder, bool load_existing) {
@@ -1947,13 +1974,14 @@ bool Blockchain::checkTransactionInputs(const Transaction& tx, const Crypto::Has
       // marker cannot be backdated below the activation height.
       const uint32_t height =
           validationHeight == AT_TIP ? getCurrentBlockchainHeight() : validationHeight;
-      if (!m_currency.isPqTransferTypeAllowedAt(tx.txType, height)) {
+      const uint32_t canaryTrigger = pqCanaryTriggerHeight();
+      if (!m_currency.isPqTransferTypeAllowedAt(tx.txType, height, canaryTrigger)) {
         logger(INFO, BRIGHT_WHITE)
             << "Rejecting tx " << getObjectHash(tx) << ": PQ transfer subtype "
             << static_cast<int>(tx.txType) << " is not accepted at height " << height
             << " (outContext-v2 declaration activates at "
             << m_currency.pqDeliveryV2Height() << ", RECOVERY_ONLY at "
-            << m_currency.pqUpgradeHeights().recoveryOnly << ")";
+            << m_currency.pqRecoveryOnlyHeight(canaryTrigger) << ")";
         return false;
       }
       return checkPqInputs(tx, pmax_used_block_height);
@@ -2993,6 +3021,21 @@ bool Blockchain::pushTransaction(BlockEntry& block, const Crypto::Hash& transact
     }
   }
 
+  // NUMS canary (spec 9.1 rule 3): from the arming height, a spend of a canary
+  // output is recorded with its block; the first one sets RECOVERY_ONLY from
+  // the next height. A reorg removes it with the block (popTransaction).
+  if (transactionIndex.transaction != 0 && block.height >= m_currency.pqCanaryArmedHeight() &&
+      spendsPqCanary(tx, m_currency.pqCanarySpendPub())) {
+    uint32_t earlier = 0;
+    if (!m_db.getFirstPqCanarySpendHeight(earlier)) {
+      logger(WARNING, BRIGHT_RED) << "CANARY SPENT in block " << block.height << " (tx " << transactionHash
+                                  << "): ML-DSA-65 is broken. RECOVERY_ONLY from height " << block.height + 1
+                                  << ", recovery spends from height "
+                                  << block.height + 1 + parameters::PQ_RECOVERY_ACTIVATION_DEPTH;
+    }
+    m_db.putPqCanarySpend(block.height, transactionHash);
+  }
+
   // Serialize and store tx entry: [u32 tx_size][tx_blob][u32 num_gidx][u32 gidx...]
   BinaryArray txBlob = toBinaryArray(tx);
   uint32_t txSize  = static_cast<uint32_t>(txBlob.size());
@@ -3035,6 +3078,11 @@ void Blockchain::popTransaction(const Transaction& transaction,
     if (getPaymentIdFromTxExtra(transaction.extra, paymentId)) {
       m_db.removePaymentId(paymentId, transactionHash);
     }
+  }
+
+  if (blockHeight >= m_currency.pqCanaryArmedHeight() &&
+      spendsPqCanary(transaction, m_currency.pqCanarySpendPub())) {
+    m_db.removePqCanarySpend(blockHeight, transactionHash);
   }
 
   // Remove PQ account registration — mirrors first-reg-wins rollback: after the

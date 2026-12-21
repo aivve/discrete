@@ -215,6 +215,44 @@ TEST(PqXiRecoverySchedule, NormalPathEndsAtActivationRecoveryStartsKBlocksLater)
   EXPECT_FALSE(c.isPqTransferTypeAllowedAt(TX_PQ_V2, R + K));
 }
 
+TEST(PqXiRecoverySchedule, ACanarySpendActivatesFromTheNextHeight) {
+  Logging::ConsoleLogger logger(Logging::ERROR);
+  const uint32_t R = 200;
+  const uint32_t K = P::PQ_RECOVERY_ACTIVATION_DEPTH;
+  const uint32_t none = std::numeric_limits<uint32_t>::max();
+  const Currency c = CurrencyBuilder(logger)
+                         .testnet(true)
+                         .pqDeliveryV2Height(100)
+                         .pqTranscriptV2Height(100)
+                         .pqRecoveryOnlyHeight(R)
+                         .pqCanaryHeight(100)
+                         .currency();
+  EXPECT_EQ(c.pqRecoveryOnlyHeight(none), R);
+  EXPECT_EQ(c.pqRecoveryOnlyHeight(150), 151u);
+  EXPECT_EQ(c.pqRecoveryOnlyHeight(R), R);      // the schedule comes first
+  EXPECT_EQ(c.pqRecoveryOnlyHeight(R + 50), R);
+  EXPECT_TRUE(c.isPqTransferTypeAllowedAt(TX_PQ_V2, 150, 150));   // the trigger block itself
+  EXPECT_FALSE(c.isPqTransferTypeAllowedAt(TX_PQ_V2, 151, 150));
+  EXPECT_TRUE(c.isPqTransferTypeAllowedAt(TX_PQ_V2, 151, none));
+  EXPECT_FALSE(c.isPqTransferTypeAllowedAt(TX_PQ_RECOVERY, 151 + K - 1, 150));
+  EXPECT_TRUE(c.isPqTransferTypeAllowedAt(TX_PQ_RECOVERY, 151 + K, 150));
+  EXPECT_TRUE(c.isPqRecoveryActiveAt(151 + K, 150));
+  EXPECT_FALSE(c.isPqRecoveryActiveAt(151 + K, none));
+}
+
+TEST(PqXiRecoverySchedule, CanaryIsUnarmedByDefaultAndCannotPrecedeGrouping) {
+  Logging::ConsoleLogger logger(Logging::ERROR);
+  EXPECT_EQ(CurrencyBuilder(logger).currency().pqCanaryArmedHeight(), P::PQ_CANARY_HEIGHT);
+  EXPECT_EQ(CurrencyBuilder(logger).testnet(true).currency().pqCanaryArmedHeight(), P::PQ_CANARY_HEIGHT_TESTNET);
+  EXPECT_EQ(P::PQ_CANARY_HEIGHT, std::numeric_limits<uint32_t>::max());
+  EXPECT_EQ(P::PQ_CANARY_HEIGHT_TESTNET, std::numeric_limits<uint32_t>::max());
+  EXPECT_ANY_THROW(CurrencyBuilder(logger).testnet(true).pqDeliveryV2Height(100)
+                       .pqTranscriptV2Height(100).pqCanaryHeight(99).currency());
+  EXPECT_NO_THROW(CurrencyBuilder(logger).testnet(true).pqDeliveryV2Height(100)
+                      .pqTranscriptV2Height(100).pqCanaryHeight(100).currency());
+  EXPECT_ANY_THROW(CurrencyBuilder(logger).pqCanaryDrill(true).currency());
+}
+
 TEST(PqXiRecoverySchedule, RecoveryCannotPrecedeTranscriptGroupingOrDelivery) {
   Logging::ConsoleLogger logger(Logging::ERROR);
   EXPECT_ANY_THROW(CurrencyBuilder(logger).testnet(true).pqDeliveryV2Height(100)

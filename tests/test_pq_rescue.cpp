@@ -150,6 +150,35 @@ TEST(PqCanary, KnownAnswer) {
             "ab49e71e5644a159fb8558fbf459b2eb457a7cf74a9e075b1f97faca4c971490");
 }
 
+namespace {
+template <std::size_t N> std::array<uint8_t, N> fromHexArray(const char* hex) {
+  std::array<uint8_t, N> out{};
+  for (std::size_t i = 0; i < N; ++i) {
+    unsigned v = 0;
+    std::sscanf(hex + 2 * i, "%2x", &v);
+    out[i] = static_cast<uint8_t>(v);
+  }
+  return out;
+}
+}  // namespace
+
+TEST(PqCanary, FundViewKeyAndDrillSeedMatchIndependentVectors) {
+  // chainId = 00 01 ... 1f. The seeds were computed with Python's
+  // hashlib.shake_256 over kDomainCanaryNums || chainId || selector.
+  const Hash256 chainId = counting(0x00);
+  const auto viewSeed = fromHexArray<kKemKeypairSeedBytes>(
+      "5467f1fd466e1f9f1b8311e8b6a2f4a10a72eacee32fbdd2e2eb0802624c0019"
+      "bbb300c40473fa0e83758821f27493bd302af9e8e5b36ed61cbd67b3f65f0ed3");
+  const auto view = canaryViewKeys(chainId);
+  const auto expected = kem_keygen_from_seed(viewSeed);
+  EXPECT_EQ(view.first, expected.first);
+  EXPECT_EQ(view.second, expected.second);
+  EXPECT_EQ(toHex(canaryDrillSeed(chainId)),
+            "678d14c39597bdd42a3b1cf86f35857033aa15c6bb9f6c9ac4f271e2cf943d6b");
+  // Distinct per network, like the spend key.
+  EXPECT_NE(canaryViewKeys(genesisId(false)).first, canaryViewKeys(genesisId(true)).first);
+}
+
 // ===========================================================================
 // xi check (spec 8.2 step 3)
 // ===========================================================================

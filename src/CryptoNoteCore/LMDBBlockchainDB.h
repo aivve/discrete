@@ -162,6 +162,14 @@ public:
   bool removePqAcctReg(const Crypto::Hash& accountId);
   bool getPqAccountRegistrationsCount(uint64_t& count) const;
 
+  // ── pq_canary ─────────────────────────────────────────────────────────────
+  // Transactions that spent a canary output at or above the arming height
+  // (auth-resilience spec 9.1). Key: BE32(height) || txHash, so the first key is
+  // the trigger. Written and removed with their block, like the nullifiers.
+  bool putPqCanarySpend(uint32_t height, const Crypto::Hash& txHash);
+  bool removePqCanarySpend(uint32_t height, const Crypto::Hash& txHash);
+  bool getFirstPqCanarySpendHeight(uint32_t& height) const;
+
   // ── tx_indices ────────────────────────────────────────────────────────────
   bool putTxIndex(const Crypto::Hash& txHash, uint32_t block, uint16_t txSlot);
   bool getTxIndex(const Crypto::Hash& txHash, uint32_t& block, uint16_t& txSlot) const;
@@ -235,6 +243,7 @@ private:
   MDB_dbi m_dbiHashToHeight;
   MDB_dbi m_dbiSpentKeys;
   MDB_dbi m_dbiPqAcctReg;
+  MDB_dbi m_dbiPqCanary;
   MDB_dbi m_dbiTxIndices;
   MDB_dbi m_dbiPaymentIdIdx;
   MDB_dbi m_dbiTimestampIdx;

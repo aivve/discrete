@@ -49,4 +49,16 @@ DsaPublicKey canaryNumsPublicKey(const Hash256& chainId) noexcept {
   return pk;
 }
 
+std::pair<KemPublicKey, KemSecretKey> canaryViewKeys(const Hash256& chainId) {
+  KemKeypairSeed seed{};
+  canaryShake(chainId, 0x02, seed.data(), seed.size());
+  return kem_keygen_from_seed(seed);
+}
+
+SeedMaster canaryDrillSeed(const Hash256& chainId) noexcept {
+  SeedMaster seed{};
+  canaryShake(chainId, 0x03, seed.data(), seed.size());
+  return seed;
+}
+
 }  // namespace CryptoPQ

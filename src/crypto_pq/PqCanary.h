@@ -22,14 +22,21 @@
 //
 // A valid ML-DSA-65 signature under this key is a proof of break that consensus
 // can check by itself: the key is a hash output, so nobody knows a secret for it
-// and a short secret almost surely does not exist. Phase 1 will let a spend of a
-// canary output switch ML-DSA-65 to RecoveryOnly.
+// and a short secret almost surely does not exist. Once the canary is armed
+// (Currency::pqCanaryArmedHeight), a block that spends a canary output switches
+// ML-DSA-65 to RECOVERY_ONLY from the next height.
 //
-// PHASE 0: library function only. Nothing in validation, the mempool, mining or
-// the wallet calls it.
+// The canary fund is an ordinary address: the NUMS key as its spend key, and an
+// ML-KEM view key whose SECRET is public too. Any wallet can pay it, and anyone
+// can import its tracking key to audit the balance. The view secret only reveals
+// what the fund received; spending still needs an ML-DSA forgery.
 
 #include "PqDsa.h"
 #include "PqHash.h"
+#include "PqKem.h"
+#include "PqSeed.h"
+
+#include <utility>
 
 namespace CryptoPQ {
 
@@ -40,5 +47,16 @@ namespace CryptoPQ {
 // no rejection sampling is needed. chainId is the genesis block id, as in
 // txSigningDigestV2, which makes the canary distinct per network.
 DsaPublicKey canaryNumsPublicKey(const Hash256& chainId) noexcept;
+
+// The canary fund's view key pair: ML-KEM-768 keygen from
+//   SHAKE256(kDomainCanaryNums || chainId || 0x02)[0..64].
+// Public on purpose (see above).
+std::pair<KemPublicKey, KemSecretKey> canaryViewKeys(const Hash256& chainId);
+
+// Testnet drill only: a seedMaster that everyone knows,
+//   SHAKE256(kDomainCanaryNums || chainId || 0x03)[0..32].
+// A drill network uses the wallet derived from it as its canary, so restoring
+// that wallet "breaks" the canary. Never used on mainnet.
+SeedMaster canaryDrillSeed(const Hash256& chainId) noexcept;
 
 }  // namespace CryptoPQ

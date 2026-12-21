@@ -38,6 +38,9 @@
 #include "crypto_pq/PqSeed.h"
 #include "crypto_pq/PqDerive.h"
 #include "crypto_pq/PqDsa.h"
+#include "crypto_pq/PqCanary.h"
+#include "crypto_pq/PqScan.h"
+#include "Wallet/PqSender.h"
 
 #include <cstdint>
 #include <cstring>
@@ -1920,6 +1923,258 @@ bool runRecoveryDrill() {
   return ok;
 }
 
+
+// NUMS canary drill (DISCRETE-AUTH-SPEC-001 section 9.1) on a live Core. The
+// drill canary is a wallet whose seed everyone knows, so the test can "break"
+// it. Armed at 18: a canary spend below that changes nothing; the first one at
+// or above it switches the chain to RECOVERY_ONLY from the next height, with no
+// schedule. A reorg that removes the canary block removes the activation. The
+// wallet's own transfer then builds a recovery transaction by itself.
+bool runCanaryDrill() {
+  using namespace CryptoNote;
+  Logging::ConsoleLogger logger(Logging::ERROR);
+  const uint32_t kArmed = 18;
+  const uint32_t K = parameters::PQ_RECOVERY_ACTIVATION_DEPTH;
+  const Currency currency = CurrencyBuilder(logger)
+      .testnet(true)
+      .upgradeHeightV2(1).upgradeHeightV3(1).upgradeHeightV4(1)
+      .upgradeHeightV5(11).upgradeHeightV6(12)
+      .pqDeliveryV2Height(13)
+      .pqTranscriptV2Height(13)
+      .pqCanaryHeight(kArmed)
+      .pqCanaryDrill(true)
+      .currency();
+  CryptoPQ::Hash256 chainId{};
+  std::memcpy(chainId.data(), currency.genesisBlockHash().data, chainId.size());
+  const CryptoPQ::SeedMaster drillSeed = CryptoPQ::canaryDrillSeed(chainId);
+  const auto drillSpend = CryptoPQ::deriveSpendKeys(drillSeed);
+  if (!expect(currency.pqCanarySpendPub() == drillSpend.first &&
+              currency.pqCanaryViewPub() == CryptoPQ::deriveViewKeys(drillSeed).first,
+              "canary: drill canary is the drill wallet")) return false;
+  {
+    // Without the drill flag the canary is the NUMS key, and no drill is allowed off testnet.
+    const Currency nums = CurrencyBuilder(logger).testnet(true).currency();
+    CryptoPQ::Hash256 numsId{};
+    std::memcpy(numsId.data(), nums.genesisBlockHash().data, numsId.size());
+    if (!expect(nums.pqCanarySpendPub() == CryptoPQ::canaryNumsPublicKey(numsId) &&
+                nums.pqCanaryViewPub() == CryptoPQ::canaryViewKeys(numsId).first &&
+                nums.pqCanaryArmedHeight() == parameters::PQ_CANARY_HEIGHT_TESTNET,
+                "canary: NUMS canary by default")) return false;
+    bool refused = false;
+    try { CurrencyBuilder(logger).pqCanaryDrill(true).currency(); } catch (const std::exception&) { refused = true; }
+    if (!expect(refused, "canary: drill refused on mainnet")) return false;
+  }
+
+  const std::filesystem::path dataDir("pq_canary_drill_data");
+  std::error_code ec;
+  std::filesystem::remove_all(dataDir, ec);
+  std::filesystem::create_directories(dataDir, ec);
+  System::Dispatcher dispatcher;
+  Core core(currency, nullptr, logger, dispatcher);
+  CoreConfig config; config.configFolder = dataDir.string();
+  MinerConfig minerConfig;
+  if (!expect(core.init(config, minerConfig, false), "canary: init")) return false;
+  bool ok = [&]() {
+    test_generator gen(currency);
+    gen.setBlockchain(&core.get_blockchain_storage());
+    AccountBase miner; miner.generate();
+    Block genesis;
+    if (!expect(core.getBlockByHash(core.getBlockIdByHeight(0), genesis), "canary: genesis")) return false;
+    std::vector<size_t> genesisSizes;
+    gen.addBlock(genesis, 0, 0, genesisSizes, 0);
+    uint64_t ts = static_cast<uint64_t>(std::time(nullptr)) - 86400 * 2;
+    const uint64_t step = currency.difficultyTarget() * 10;
+    auto mineTo = [&](uint32_t height) {
+      while (core.getCurrentBlockchainHeight() < height) {
+        if (!mineBlock(core, currency, gen, miner, ts)) return false;
+        ts += step;
+      }
+      return true;
+    };
+    auto mineWith = [&](const Transaction& tx) {
+      const bool mined = mineBlockWithTxs(core, currency, gen, miner, ts, {tx});
+      ts += step;
+      return mined;
+    };
+    auto coinbaseInput = [&](uint32_t height) {
+      Block b;
+      core.getBlockByHash(core.getBlockIdByHeight(height), b);
+      PqSpendInput in{};
+      in.prevTxid = getObjectHash(b.baseTransaction);
+      in.amount = b.baseTransaction.outputs.at(0).amount;
+      in.rho = CryptoPQ::coinbaseRho(miner.pqSpendPk(), height, 0);
+      return in;
+    };
+    auto submit = [&](const Transaction& built) {
+      const BinaryArray blob = toBinaryArray(built);
+      Transaction tx;
+      tx_verification_context tvc{};
+      if (!fromBinaryArray(tx, blob)) return tvc;
+      core.handleIncomingTransaction(tx, getObjectHash(tx), blob.size(), tvc, false,
+                                     core.getCurrentBlockchainHeight());
+      return tvc;
+    };
+    PqSigningContext normal;
+    normal.useV2 = true;
+    normal.groupedAuth = true;
+    normal.txType = TX_PQ_V2;
+    std::memcpy(normal.chainId.data(), currency.genesisBlockHash().data, normal.chainId.size());
+    PqSigningContext recovery = normal;
+    recovery.txType = TX_PQ_RECOVERY;
+    const PqWalletKeys user = pqKeysFromPattern(9, 2);
+    const uint64_t fee = 50;
+
+    if (!expect(mineTo(14), "canary: fund")) return false;
+
+    // Donations: two outputs to the canary address, from an ordinary transfer.
+    const PqSpendInput cb1 = coinbaseInput(1);
+    const uint64_t half = (cb1.amount - fee) / 2;
+    const PqSendOutput toCanary{currency.pqCanaryViewPub(), currency.pqCanarySpendPub(), half};
+    PqTransactionBuildResult fund = buildPqTransactionWithProof(
+        {cb1}, {toCanary, PqSendOutput{currency.pqCanaryViewPub(), currency.pqCanarySpendPub(), cb1.amount - fee - half}},
+        std::vector<PqInputAuth>{PqInputAuth{miner.pqSpendPk(), miner.pqSpendSk()}}, 0, {}, normal);
+    gen.setTxFee(getObjectHash(fund.tx), fee);
+    if (!expect(submit(fund.tx).m_added_to_pool && mineWith(fund.tx), "canary: donation mined")) return false;
+
+    // The audit key is public: anyone finds the donations with it.
+    const CryptoPQ::Hash256 fundInputs = pqTransactionInputsHash(fund.tx);
+    std::vector<PqSpendInput> canaryOuts;
+    for (uint32_t j = 0; j < 2; ++j) {
+      const auto& out = boost::get<PqOutput>(fund.tx.outputs[j].target);
+      CryptoPQ::PqScanOutput scan;
+      scan.outputIndex = j;
+      scan.amount = fund.tx.outputs[j].amount;
+      std::memcpy(scan.kemCt.data(), out.kemCt.data(), scan.kemCt.size());
+      scan.encPayload = out.encPayload;
+      std::memcpy(scan.spendCommit.data(), out.spendCommit.data, scan.spendCommit.size());
+      const auto owned = CryptoPQ::scanPqOutput(
+          CryptoPQ::PqScanKeys{currency.pqCanaryViewSecret(), currency.pqCanarySpendPub()}, fundInputs, scan);
+      if (!expect(owned.has_value() && owned->rho == fund.outputRhos[j], "canary: audit key sees the donation")) return false;
+      PqSpendInput in{};
+      in.prevTxid = getObjectHash(fund.tx);
+      in.prevOutIndex = j;
+      in.amount = fund.tx.outputs[j].amount;
+      in.rho = owned->rho;
+      canaryOuts.push_back(in);
+    }
+
+    auto canarySpend = [&](const PqSpendInput& in) {
+      Transaction tx = buildPqTransaction({in}, {PqSendOutput{user.viewPub, user.spendPub, in.amount - fee}},
+                                          drillSpend.first, drillSpend.second, 0, {}, normal);
+      gen.setTxFee(getObjectHash(tx), fee);
+      return tx;
+    };
+    Transaction paidTx;  // the user's spendable output, for the wallet transfer below
+    CryptoPQ::Rho paidRho{};
+    auto normalSpend = [&](const PqSpendInput& in, bool keep) {
+      PqTransactionBuildResult r = buildPqTransactionWithProof(
+          {in}, {PqSendOutput{user.viewPub, user.spendPub, in.amount - fee}},
+          std::vector<PqInputAuth>{PqInputAuth{miner.pqSpendPk(), miner.pqSpendSk()}}, 0, {}, normal);
+      gen.setTxFee(getObjectHash(r.tx), fee);
+      if (keep) { paidTx = r.tx; paidRho = r.outputRhos[0]; }
+      return r.tx;
+    };
+
+    // Below the arming height a canary spend is just a spend.
+    if (!expect(mineTo(kArmed - 1), "canary: donations mature")) return false;
+    const Transaction earlyCanary = canarySpend(canaryOuts[0]);
+    if (!expect(submit(earlyCanary).m_added_to_pool, "canary: spend below the arming height admitted")) return false;
+    if (!expect(mineWith(earlyCanary), "canary: spend below the arming height mined")) return false;
+    if (!expect(core.getPqCanaryTriggerHeight() == 0xFFFFFFFFu && core.getPqRecoveryOnlyHeight() == 0xFFFFFFFFu,
+                "canary: no trigger below the arming height")) return false;
+    const Transaction payUser = normalSpend(coinbaseInput(2), true);
+    if (!expect(submit(payUser).m_added_to_pool && mineWith(payUser), "canary: normal path still open")) return false;
+
+    // Armed: the first canary spend switches the chain.
+    if (!expect(mineTo(kArmed + 1), "canary: reach arming")) return false;
+    const uint32_t T = core.getCurrentBlockchainHeight();
+    const Transaction breakTx = canarySpend(canaryOuts[1]);
+    if (!expect(submit(breakTx).m_added_to_pool && mineWith(breakTx), "canary: armed canary spend mined")) return false;
+    if (!expect(core.getPqCanaryTriggerHeight() == T && core.getPqRecoveryOnlyHeight() == T + 1,
+                "canary: RECOVERY_ONLY from the next height")) return false;
+    const Transaction lateNormal = normalSpend(coinbaseInput(3), false);
+    if (!expect(!submit(lateNormal).m_added_to_pool, "canary: normal spend refused after the trigger")) return false;
+    if (!expect(!mineWith(lateNormal), "canary: block with a normal spend refused after the trigger")) return false;
+
+    // A reorg that drops the canary block drops the activation with it: a
+    // longer branch from T - 1 without the canary spend.
+    {
+      Crypto::Hash parent = core.getBlockIdByHeight(T - 1);
+      block_verification_context last{};
+      for (uint32_t h = T; h <= T + 1; ++h) {
+        uint64_t generated = gen.getAlreadyGeneratedCoins(parent);
+        std::vector<size_t> sizes;
+        gen.getLastNBlockSizes(sizes, parent, currency.rewardBlocksWindow());
+        gen.defaultMajorVersion = core.getBlockMajorVersionForHeight(h);
+        Block blk;
+        if (!expect(gen.constructBlock(blk, h, parent, miner, ts, generated, sizes, {}), "canary: build branch")) return false;
+        ts += step;
+        const Difficulty diff = core.get_blockchain_storage().getDifficultyForNextBlock(parent);
+        if (diff > 1) fillNonce(blk, diff, &core.get_blockchain_storage(), miner);
+        gen.addBlock(blk, 0, 0, sizes, generated);
+        last = block_verification_context{};
+        core.handle_incoming_block(blk, last, false, false);
+        parent = get_block_hash(blk);
+      }
+      if (!expect(last.m_switched_to_alt_chain && !last.m_verification_failed, "canary: branch without the canary wins")) return false;
+    }
+    if (!expect(core.getPqCanaryTriggerHeight() == 0xFFFFFFFFu && core.getPqRecoveryOnlyHeight() == 0xFFFFFFFFu,
+                "canary: reorg removes the trigger")) return false;
+    if (!expect(submit(lateNormal).m_added_to_pool, "canary: normal path reopens after the reorg")) return false;
+    const uint32_t T2 = core.getCurrentBlockchainHeight();
+    if (!expect(mineWith(breakTx), "canary: canary spend mined again")) return false;
+    if (!expect(core.getPqCanaryTriggerHeight() == T2, "canary: trigger re-applied")) return false;
+    if (!expect(!mineWith(lateNormal), "canary: normal spend refused again")) return false;
+
+    // Recovery spends: closed until the activation is K deep.
+    std::vector<PqRecoveryAuth> auth(2);
+    for (auto& a : auth) { a.spendPub = miner.pqSpendPk(); a.xi = miner.pqSpendXi(); }
+    const std::vector<PqSpendInput> rescueIns = {coinbaseInput(4), coinbaseInput(5)};
+    uint64_t rescueTotal = 0;
+    for (const auto& in : rescueIns) rescueTotal += in.amount;
+    const Transaction rescue = buildPqRecoveryTransaction(
+        rescueIns, {PqSendOutput{user.viewPub, user.spendPub, rescueTotal - fee}}, auth, {}, recovery).tx;
+    gen.setTxFee(getObjectHash(rescue), fee);
+    if (!expect(!submit(rescue).m_added_to_pool, "canary: recovery refused right after the trigger")) return false;
+    if (!expect(mineTo(T2 + K) && !submit(rescue).m_added_to_pool, "canary: recovery refused at K - 1")) return false;
+    if (!expect(mineTo(T2 + 1 + K), "canary: reach K")) return false;
+    const tx_verification_context admitted = submit(rescue);
+    if (!expect(admitted.m_added_to_pool && !admitted.m_verification_failed && mineWith(rescue),
+                "canary: recovery admitted and mined at K")) return false;
+
+    // The wallet's ordinary transfer now builds a recovery transaction by itself.
+    PqSpendInput userIn{};
+    userIn.prevTxid = getObjectHash(paidTx);
+    userIn.prevOutIndex = 0;
+    userIn.amount = paidTx.outputs[0].amount;
+    userIn.rho = paidRho;
+    PqSendRequest req;
+    req.recipients.push_back(PqSendOutput{miner.pqViewPk(), miner.pqSpendPk(), userIn.amount / 2});
+    req.genesisId = chainId;
+    req.signingHeight = core.getCurrentBlockchainHeight();
+    req.deliveryV2Height = currency.pqDeliveryV2Height();
+    req.upgradeHeights = currency.pqUpgradeHeights();
+    req.upgradeHeights.recoveryOnly = core.getPqRecoveryOnlyHeight();
+    req.scheme = PqDepositScheme::SingleKeyIndex;
+    const PqSendResult transfer = buildPqSend({userIn}, user, req);
+    if (!expect(transfer.tx.txType == TX_PQ_RECOVERY && transfer.tx.pqXiProofs.size() == 1 &&
+                transfer.fee == parameters::pqRecoveryFeeFloor(parameters::MINIMUM_FEE, 0, 1) && transfer.change > 0,
+                "canary: wallet transfer is a recovery transaction")) return false;
+    gen.setTxFee(getObjectHash(transfer.tx), transfer.fee);
+    const tx_verification_context sent = submit(transfer.tx);
+    if (!expect(sent.m_added_to_pool && !sent.m_verification_failed && mineWith(transfer.tx),
+                "canary: wallet recovery transfer admitted and mined")) return false;
+
+    std::cout << "[PASS] canary drill: no effect below " << kArmed << ", trigger at " << T
+              << " reverted by a reorg and re-applied at " << T2 << ", recovery at " << T2 + 1 + K
+              << ", wallet transfer as a recovery transaction" << std::endl;
+    return true;
+  }();
+  core.deinit();
+  std::filesystem::remove_all(dataDir, ec);
+  return ok;
+}
+
 }  // namespace
 
 // A checkpoint authenticates only the block at its own height. A block between
@@ -2152,6 +2407,10 @@ bool runCoinbaseOutputMaturity() {
 int main() {
   if (!runRecoveryDrill()) {
     std::cerr << "[FAIL] PQ auth-resilience recovery drill" << std::endl;
+    return 1;
+  }
+  if (!runCanaryDrill()) {
+    std::cerr << "[FAIL] PQ auth-resilience canary drill" << std::endl;
     return 1;
   }
   if (!runDeliveryV2HistoricalSpend()) return 1;

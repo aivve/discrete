@@ -136,20 +136,48 @@ public:
   // activation block is parameters::PQ_RECOVERY_ACTIVATION_DEPTH deep. Pool and
   // chain both decide through here, so the pool drops normal-path spends at the
   // activation height and admits recovery spends exactly when blocks may.
-  bool isPqTransferTypeAllowedAt(uint8_t txType, uint32_t height) const {
-    const bool recoveryOnly = height >= m_pqUpgradeHeights.recoveryOnly;
+  //
+  // `canaryTrigger` is the height of the chain's first block that spent a
+  // canary output once the canary was armed (Blockchain::pqCanaryTriggerHeight),
+  // or 0xFFFFFFFF. Consensus and the pool must pass it; the two-argument forms
+  // know only the schedule.
+  bool isPqTransferTypeAllowedAt(uint8_t txType, uint32_t height, uint32_t canaryTrigger) const {
+    const bool recoveryOnly = height >= pqRecoveryOnlyHeight(canaryTrigger);
     if (txType == TX_PQ)    return height <  m_pqDeliveryV2Height && !recoveryOnly;
     if (txType == TX_PQ_V2) return height >= m_pqDeliveryV2Height && !recoveryOnly;
-    if (txType == TX_PQ_RECOVERY) return isPqRecoveryActiveAt(height);
+    if (txType == TX_PQ_RECOVERY) return isPqRecoveryActiveAt(height, canaryTrigger);
     return false;
   }
+  bool isPqTransferTypeAllowedAt(uint8_t txType, uint32_t height) const {
+    return isPqTransferTypeAllowedAt(txType, height, 0xFFFFFFFFu);
+  }
   // True once a recovery spend may appear in a block at `height`.
-  bool isPqRecoveryActiveAt(uint32_t height) const {
-    const uint32_t start = m_pqUpgradeHeights.recoveryOnly;
+  bool isPqRecoveryActiveAt(uint32_t height, uint32_t canaryTrigger) const {
+    const uint32_t start = pqRecoveryOnlyHeight(canaryTrigger);
     if (start == 0xFFFFFFFFu) return false;
     const uint64_t first = static_cast<uint64_t>(start) + parameters::PQ_RECOVERY_ACTIVATION_DEPTH;
     return static_cast<uint64_t>(height) >= first;
   }
+  bool isPqRecoveryActiveAt(uint32_t height) const { return isPqRecoveryActiveAt(height, 0xFFFFFFFFu); }
+  // The effective RECOVERY_ONLY height: the scheduled one, or the height after
+  // a canary spend if that comes first (spec 9.1 rule 3).
+  uint32_t pqRecoveryOnlyHeight(uint32_t canaryTrigger) const {
+    uint32_t h = m_pqUpgradeHeights.recoveryOnly;
+    if (canaryTrigger != 0xFFFFFFFFu && canaryTrigger + 1 < h) h = canaryTrigger + 1;
+    return h;
+  }
+
+  // NUMS canary (spec 9.1). A spend of an output of pqCanarySpendPub() in a
+  // block at or above pqCanaryArmedHeight() switches ML-DSA-65 to RECOVERY_ONLY.
+  uint32_t pqCanaryArmedHeight() const { return m_pqCanaryHeight; }
+  // Testnet drill: the canary is the wallet of CryptoPQ::canaryDrillSeed, which
+  // anyone can restore, so a drill can "break" it.
+  bool pqCanaryDrill() const { return m_pqCanaryDrill; }
+  const CryptoPQ::DsaPublicKey& pqCanarySpendPub() const { return m_pqCanarySpendPub; }
+  // The canary fund's view key pair. The secret is public by design: anyone can
+  // audit what the fund holds.
+  const CryptoPQ::KemPublicKey& pqCanaryViewPub() const { return m_pqCanaryViewPub; }
+  const CryptoPQ::KemSecretKey& pqCanaryViewSecret() const { return m_pqCanaryViewSecret; }
 
   const Block& genesisBlock() const { return m_genesisBlock; }
   const Crypto::Hash& genesisBlockHash() const { return m_genesisBlockHash; }
@@ -255,6 +283,11 @@ private:
   bool m_testnet;
   uint32_t m_pqDeliveryV2Height;
   PqUpgradeHeights m_pqUpgradeHeights;
+  uint32_t m_pqCanaryHeight = 0xFFFFFFFFu;
+  bool m_pqCanaryDrill = false;
+  CryptoPQ::DsaPublicKey m_pqCanarySpendPub{};
+  CryptoPQ::KemPublicKey m_pqCanaryViewPub{};
+  CryptoPQ::KemSecretKey m_pqCanaryViewSecret{};
 
   Block m_genesisBlock;
   Crypto::Hash m_genesisBlockHash;
@@ -351,6 +384,10 @@ public:
   CurrencyBuilder& pqGroupedAuthHeight(uint32_t val) { m_currency.m_pqUpgradeHeights.groupedAuth = val; return *this; }
   // RECOVERY_ONLY activation for ML-DSA-65. Unscheduled by default; set for drills.
   CurrencyBuilder& pqRecoveryOnlyHeight(uint32_t val) { m_currency.m_pqUpgradeHeights.recoveryOnly = val; return *this; }
+  // NUMS canary arming height. Unscheduled by default.
+  CurrencyBuilder& pqCanaryHeight(uint32_t val) { m_currency.m_pqCanaryHeight = val; return *this; }
+  // Testnet only: use the publicly known drill wallet as the canary.
+  CurrencyBuilder& pqCanaryDrill(bool val) { m_currency.m_pqCanaryDrill = val; return *this; }
 
   CurrencyBuilder& testnet(bool val) { m_currency.m_testnet = val; return *this; }
 

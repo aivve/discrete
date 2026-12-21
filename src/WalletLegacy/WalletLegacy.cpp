@@ -1054,7 +1054,7 @@ PqConsolidationRequest WalletLegacy::pqConsolidationRequest(uint64_t fee) const 
               request.genesisId.size());
   request.signingHeight = pqSigningHeight();
   request.deliveryV2Height = m_currency.pqDeliveryV2Height();
-  request.upgradeHeights = m_currency.pqUpgradeHeights();
+  request.upgradeHeights = pqEffectiveUpgradeHeights();
   request.scheme = PqDepositScheme::SingleKeyIndex;
   return request;
 }
@@ -1286,7 +1286,7 @@ PqSendResult WalletLegacy::sendPqTransferWithSeed(
               req.genesisId.size());
   req.signingHeight = pqSigningHeight();
   req.deliveryV2Height = m_currency.pqDeliveryV2Height();
-  req.upgradeHeights = m_currency.pqUpgradeHeights();
+  req.upgradeHeights = pqEffectiveUpgradeHeights();
   // Single key pair: outputs attributed to a subaddress index T (see initSync)
   // are still authorized by the primary spend key.
   req.scheme = PqDepositScheme::SingleKeyIndex;
@@ -1362,8 +1362,22 @@ PqSendResult WalletLegacy::sendPqTransferWithSeed(
   return result;
 }
 
+PqUpgradeHeights WalletLegacy::pqEffectiveUpgradeHeights() const {
+  PqUpgradeHeights heights = m_currency.pqUpgradeHeights();
+  // The node also knows about a canary spend, which no schedule does.
+  const uint32_t nodeRecoveryOnly = m_node.getPqRecoveryOnlyHeight();
+  if (nodeRecoveryOnly < heights.recoveryOnly) heights.recoveryOnly = nodeRecoveryOnly;
+  return heights;
+}
+
+uint32_t WalletLegacy::pqRecoveryOnlyHeight() const {
+  return pqEffectiveUpgradeHeights().recoveryOnly;
+}
+
 bool WalletLegacy::pqRecoveryActive() const {
-  return m_currency.isPqRecoveryActiveAt(pqSigningHeight());
+  const uint32_t start = pqRecoveryOnlyHeight();
+  return start != 0xFFFFFFFFu &&
+         static_cast<uint64_t>(pqSigningHeight()) >= static_cast<uint64_t>(start) + parameters::PQ_RECOVERY_ACTIVATION_DEPTH;
 }
 
 PqRescueResult WalletLegacy::rescuePqOutputs(const PqSendOutput* destination) {
@@ -1371,7 +1385,7 @@ PqRescueResult WalletLegacy::rescuePqOutputs(const PqSendOutput* destination) {
     throw std::runtime_error("Spending is unavailable for this wallet");
   }
   const uint32_t height = pqSigningHeight();
-  if (!m_currency.isPqRecoveryActiveAt(height)) {
+  if (!pqRecoveryActive()) {
     throw std::runtime_error("recovery is not active at height " + std::to_string(height));
   }
   AccountKeys keys;
@@ -1388,7 +1402,7 @@ PqRescueResult WalletLegacy::rescuePqOutputs(const PqSendOutput* destination) {
   PqRescueRequest request;
   std::memcpy(request.genesisId.data(), m_currency.genesisBlockHash().data, request.genesisId.size());
   request.signingHeight = height;
-  request.upgradeHeights = m_currency.pqUpgradeHeights();
+  request.upgradeHeights = pqEffectiveUpgradeHeights();
   request.scheme = PqDepositScheme::SingleKeyIndex;
   if (destination != nullptr) {
     request.hasDestination = true;
@@ -1576,7 +1590,7 @@ PqSendResult WalletLegacy::preparePqTransferWithSeed(
               req.genesisId.size());
   req.signingHeight = pqSigningHeight();
   req.deliveryV2Height = m_currency.pqDeliveryV2Height();
-  req.upgradeHeights = m_currency.pqUpgradeHeights();
+  req.upgradeHeights = pqEffectiveUpgradeHeights();
   req.scheme = PqDepositScheme::SingleKeyIndex;
 
   std::vector<PqSpendInput> spendable = pqSpendableInputs();

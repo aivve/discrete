@@ -212,7 +212,10 @@ enum class PqSendErrorCode {
   ZeroAmount,
   InsufficientFunds,
   TooLarge,
-  UnsupportedUnlockHeight
+  UnsupportedUnlockHeight,
+  // Auth-resilience recovery mode: spending is paused (activation not yet K
+  // deep), or the operation (consolidation) has no recovery form.
+  RecoveryMode
 };
 
 struct PqSendError : std::runtime_error {

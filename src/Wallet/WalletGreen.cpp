@@ -2561,6 +2561,10 @@ PqSendResult WalletGreen::sendPqTransfer(const std::vector<PqSendOutput>& recipi
   req.signingHeight = pqSigningHeight();
   req.deliveryV2Height = m_currency.pqDeliveryV2Height();
   req.upgradeHeights = m_currency.pqUpgradeHeights();
+  // A canary spend is known to the node only; take the earlier activation.
+  if (m_node.getPqRecoveryOnlyHeight() < req.upgradeHeights.recoveryOnly) {
+    req.upgradeHeights.recoveryOnly = m_node.getPqRecoveryOnlyHeight();
+  }
   // The scheme drives per-input key selection inside buildPqSend (the one key vs a
   // per-deposit derived key for AggregatedMultikey deposit inputs).
   req.scheme = m_pqDepositScheme;
@@ -2684,6 +2688,10 @@ PqConsolidationRequest WalletGreen::pqConsolidationRequest(
   req.signingHeight = pqSigningHeight();
   req.deliveryV2Height = m_currency.pqDeliveryV2Height();
   req.upgradeHeights = m_currency.pqUpgradeHeights();
+  // A canary spend is known to the node only; take the earlier activation.
+  if (m_node.getPqRecoveryOnlyHeight() < req.upgradeHeights.recoveryOnly) {
+    req.upgradeHeights.recoveryOnly = m_node.getPqRecoveryOnlyHeight();
+  }
   req.scheme = m_pqDepositScheme;
   for (const auto& a : sourceAddresses) {
     uint32_t bucket = 0;
@@ -2807,6 +2815,10 @@ PqSendResult WalletGreen::preparePqTransfer(const std::vector<PqSendOutput>& rec
   req.signingHeight = pqSigningHeight();
   req.deliveryV2Height = m_currency.pqDeliveryV2Height();
   req.upgradeHeights = m_currency.pqUpgradeHeights();
+  // A canary spend is known to the node only; take the earlier activation.
+  if (m_node.getPqRecoveryOnlyHeight() < req.upgradeHeights.recoveryOnly) {
+    req.upgradeHeights.recoveryOnly = m_node.getPqRecoveryOnlyHeight();
+  }
   req.scheme = m_pqDepositScheme;
   for (const auto& address : sourceAddresses) {
     uint32_t bucket = 0;

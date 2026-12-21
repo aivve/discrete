@@ -38,6 +38,9 @@
 #include "CheckpointsDns/CheckpointsDnsFetch.h"
 #include "CryptoNoteCore/CryptoNoteTools.h"
 #include "crypto_pq/PqXiProof.h"
+#include "crypto_pq/PqCanary.h"
+#include "Mnemonics/electrum-words.h"
+#include <cstring>
 #include "CryptoNoteCore/CryptoNoteFormatUtils.h"
 #include "CryptoNoteCore/Core.h"
 #include "CryptoNoteCore/CoreConfig.h"
@@ -79,6 +82,12 @@ namespace
   const command_line::arg_descriptor<uint32_t>    arg_testnet_recovery_only     = { "testnet-recovery-only-height",
     "Testnet drills only: activate RECOVERY_ONLY for ML-DSA-65 at <height> (auth-resilience spec v0.6, section 8). "
     "Nodes that do not set the same height fork off, so use it only on an isolated drill network.", 0 };
+  const command_line::arg_descriptor<uint32_t>    arg_testnet_canary_height     = { "testnet-canary-height",
+    "Testnet drills only: arm the ML-DSA-65 canary at <height> (auth-resilience spec 9.1): a later spend of a canary "
+    "output switches the network to RECOVERY_ONLY. Use it only on an isolated drill network.", 0 };
+  const command_line::arg_descriptor<bool>        arg_testnet_canary_drill      = { "testnet-canary-drill",
+    "Testnet drills only: make the canary a wallet whose mnemonic is printed at startup, so the drill can spend it. "
+    "Every node of the drill network must set it.", false };
   const command_line::arg_descriptor<std::string> arg_load_checkpoints          = { "load-checkpoints", "<filename> Load checkpoints from csv file", "" };
   const command_line::arg_descriptor<bool>        arg_disable_checkpoints       = { "without-checkpoints", "Synchronize without checkpoints" };
   const command_line::arg_descriptor<std::string> arg_rollback                  = { "rollback", "Rollback blockchain to <height> (raw, unguarded — dev use)", "", true };
@@ -160,6 +169,8 @@ int main(int argc, char* argv[])
     command_line::add_arg(desc_cmd_sett, arg_no_console);
     command_line::add_arg(desc_cmd_sett, arg_testnet_on);
     command_line::add_arg(desc_cmd_sett, arg_testnet_recovery_only);
+    command_line::add_arg(desc_cmd_sett, arg_testnet_canary_height);
+    command_line::add_arg(desc_cmd_sett, arg_testnet_canary_drill);
     command_line::add_arg(desc_cmd_sett, arg_print_genesis_tx);
     command_line::add_arg(desc_cmd_sett, arg_load_checkpoints);
     command_line::add_arg(desc_cmd_sett, arg_disable_checkpoints);
@@ -289,6 +300,17 @@ int main(int argc, char* argv[])
                                      << recoveryOnlyHeight + CryptoNote::parameters::PQ_RECOVERY_ACTIVATION_DEPTH
                                      << ". This node forks off any network that does not use the same height.";
     }
+    const uint32_t canaryHeight = command_line::get_arg(vm, arg_testnet_canary_height);
+    const bool canaryDrill = command_line::get_arg(vm, arg_testnet_canary_drill);
+    if (canaryHeight != 0 || canaryDrill) {
+      if (!testnet_mode) {
+        logger(ERROR, BRIGHT_RED) << "--" << arg_testnet_canary_height.name << " and --"
+                                  << arg_testnet_canary_drill.name << " require --testnet";
+        return 1;
+      }
+      if (canaryHeight != 0) currencyBuilder.pqCanaryHeight(canaryHeight);
+      currencyBuilder.pqCanaryDrill(canaryDrill);
+    }
     try {
       currencyBuilder.currency();
     }
@@ -305,9 +327,27 @@ int main(int argc, char* argv[])
     // A node that cannot verify xi-proofs would reject every recovery spend and
     // fork itself off once RECOVERY_ONLY is scheduled. Refuse to start instead,
     // and run a prove/verify/reject self-test so a broken build fails loudly here.
-    if (currency.pqUpgradeHeights().recoveryOnly != 0xFFFFFFFFu) {
+    if (canaryHeight != 0 || canaryDrill) {
+      logger(WARNING, BRIGHT_YELLOW) << "CANARY DRILL: canary armed at height " << currency.pqCanaryArmedHeight()
+                                     << (canaryDrill ? ", drill canary wallet" : ", NUMS canary")
+                                     << ". This node forks off any network that does not use the same settings.";
+      if (canaryDrill) {
+        CryptoPQ::Hash256 chainId{};
+        std::memcpy(chainId.data(), currency.genesisBlockHash().data, chainId.size());
+        const CryptoPQ::SeedMaster seed = CryptoPQ::canaryDrillSeed(chainId);
+        Crypto::SecretKey seedKey;
+        std::memcpy(seedKey.data, seed.data(), sizeof(seedKey.data));
+        std::string mnemonic;
+        Crypto::ElectrumWords::bytes_to_words(seedKey, mnemonic, "English");
+        logger(WARNING, BRIGHT_YELLOW) << "CANARY DRILL: restore this mnemonic in simplewallet to spend the canary: "
+                                       << mnemonic;
+      }
+    }
+    // The canary can switch the network to RECOVERY_ONLY at any block once it is
+    // armed, so an armed canary needs a working backend just as a schedule does.
+    if (currency.pqUpgradeHeights().recoveryOnly != 0xFFFFFFFFu || currency.pqCanaryArmedHeight() != 0xFFFFFFFFu) {
       if (!CryptoPQ::xiProofBackendAvailable()) {
-        logger(ERROR, BRIGHT_RED) << "RECOVERY_ONLY is scheduled but the xi-proof backend is not usable ("
+        logger(ERROR, BRIGHT_RED) << "RECOVERY_ONLY is scheduled or the canary is armed, but the xi-proof backend is not usable ("
                                   << CryptoPQ::xiProofBackendName() << "). Refusing to start.";
         return 1;
       }

@@ -189,6 +189,10 @@ public:
   virtual bool resyncToMajority(std::string& message) = 0;
 
   virtual bool getCanonicalAccountRegistrationsCount(uint64_t& count) = 0;
+  // First block that spent the armed canary (auth-resilience spec 9.1), or 0xFFFFFFFF.
+  virtual uint32_t getPqCanaryTriggerHeight() { return 0xFFFFFFFFu; }
+  // Effective RECOVERY_ONLY height: scheduled, or the height after the canary trigger.
+  virtual uint32_t getPqRecoveryOnlyHeight() { return 0xFFFFFFFFu; }
 
   // PQ account registry. Concrete on Core (backed by the blockchain), but surfaced
   // on the interface so an in-process node — which holds only an ICore& — can

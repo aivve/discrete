@@ -52,6 +52,10 @@ namespace CryptoNote {
     // Why the last checkTransactionInputs call on this thread failed, when the
     // validator knows. Messaging only.
     virtual std::string lastInputRejectionReason() const { return std::string(); }
+    // Height of the first block that spent a canary output after the canary was
+    // armed (auth-resilience spec 9.1), or 0xFFFFFFFF. Feeds
+    // Currency::isPqTransferTypeAllowedAt.
+    virtual uint32_t pqCanaryTriggerHeight() { return 0xFFFFFFFFu; }
   };
 
 }

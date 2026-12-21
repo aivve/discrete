@@ -376,6 +376,14 @@ struct COMMAND_RPC_GET_INFO {
     bool upgrade_warning;
     uint32_t rejected_block_height;
     std::string upgrade_hint;
+    // Auth-resilience: the effective RECOVERY_ONLY height (scheduled or set off
+    // by the canary), the canary arming height and the canary trigger height.
+    // 0 = none (also when an older node leaves them out). canary_drill: a
+    // testnet drill where the canary is a wallet with a public mnemonic.
+    uint32_t recovery_only_height = 0;
+    uint32_t canary_height = 0;
+    uint32_t canary_trigger_height = 0;
+    bool canary_drill = false;
 
     void serialize(ISerializer &s) {
       KV_MEMBER(status)
@@ -414,6 +422,10 @@ struct COMMAND_RPC_GET_INFO {
       KV_MEMBER(upgrade_warning)
       KV_MEMBER(rejected_block_height)
       KV_MEMBER(upgrade_hint)
+      KV_MEMBER(recovery_only_height)
+      KV_MEMBER(canary_height)
+      KV_MEMBER(canary_trigger_height)
+      KV_MEMBER(canary_drill)
     }
   };
 };

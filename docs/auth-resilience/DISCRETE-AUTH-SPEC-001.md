@@ -503,6 +503,28 @@ Consensus rules:
    at depth K the activation is not final and RECOVERY-path spends are forbidden.
 4. Manual activation by hard fork remains for breaks the canary does not catch.
 
+Implementation (Phase 1; `docs/auth-resilience/CANARY.md` has the addresses):
+
+- **Fund address.** The canary is published as an ordinary address: spend key `pk_c`,
+  view key `ML-KEM-768 KeyGen(SHAKE256("discrete-pq-canary-nums-v1" || chainId ||
+  0x02)[0..64])`. The view secret is public, so any wallet can pay the canary, anyone can
+  audit it, and anyone can recover the `rho_out` of each funding output (rule 2's "public
+  rho_out"). Spending still needs a signature under `pk_c`.
+- **Detection.** A spend of a canary output is any input whose ML-DSA key (`authPub`) is
+  `pk_c`, in a valid block at or above `PQ_CANARY_HEIGHT`. Consensus has already checked
+  that the signature verifies and that the output's `spendCommit` opens under that key, so
+  the key alone identifies the canary.
+- **Arming height.** `PQ_CANARY_HEIGHT` (unscheduled) gates rule 3, because rule 3 makes
+  formerly valid blocks invalid: arming the canary is itself a hard fork. Currency refuses
+  an arming height below grouped authorization or v2 delivery.
+- **Activation state.** The first canary spend in the main chain is the trigger T. Nodes
+  keep it in a table keyed by `BE32(height) || txHash`, written when the block is applied
+  and removed when it is popped, so a reorg that drops block T drops the activation.
+  RECOVERY_ONLY is `min(scheduled height, T + 1)`.
+- **Drill.** On testnet only, `--testnet-canary-drill` replaces `pk_c` with the wallet of
+  the public seed `SHAKE256("discrete-pq-canary-nums-v1" || chainId || 0x03)[0..32]`, so
+  a drill can spend the canary.
+
 ### 9.2 Limits
 
 - A stealthy attacker steals instead of claiming the bounty. The canary catches public

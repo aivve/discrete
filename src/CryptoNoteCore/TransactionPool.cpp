@@ -377,7 +377,7 @@ bool getPqAccountRegistrationId(const Transaction& tx, Crypto::Hash& accountId) 
     for (const auto& tx : m_transactions) {
       // Cached input validity does not authorize a subtype at a new height.
       if (tx.tx.version == TRANSACTION_VERSION_1 && isPqTransfer(tx.tx.txType) &&
-          !m_currency.isPqTransferTypeAllowedAt(tx.tx.txType, m_core.getCurrentBlockchainHeight())) {
+          !m_currency.isPqTransferTypeAllowedAt(tx.tx.txType, m_core.getCurrentBlockchainHeight(), m_validator.pqCanaryTriggerHeight())) {
         continue;
       }
       TransactionCheckInfo checkInfo(tx);
@@ -515,7 +515,7 @@ bool getPqAccountRegistrationId(const Transaction& tx, Crypto::Hash& accountId) 
       const auto& txd = *i;
       if (!txd.keptByBlock || txd.fee != 0 || txd.tx.version != TRANSACTION_VERSION_1 ||
           !isPqTransfer(txd.tx.txType) ||
-          !m_currency.isPqTransferTypeAllowedAt(txd.tx.txType, m_core.getCurrentBlockchainHeight())) continue;
+          !m_currency.isPqTransferTypeAllowedAt(txd.tx.txType, m_core.getCurrentBlockchainHeight(), m_validator.pqCanaryTriggerHeight())) continue;
 
       TransactionCheckInfo checkInfo(txd);
       checkInfo.maxUsedBlock.clear();
@@ -549,7 +549,7 @@ bool getPqAccountRegistrationId(const Transaction& tx, Crypto::Hash& accountId) 
 
       // Re-evaluate the delivery era before either cached or uncached readiness.
       if (txd.tx.version == TRANSACTION_VERSION_1 && isPqTransfer(txd.tx.txType) &&
-          !m_currency.isPqTransferTypeAllowedAt(txd.tx.txType, m_core.getCurrentBlockchainHeight())) {
+          !m_currency.isPqTransferTypeAllowedAt(txd.tx.txType, m_core.getCurrentBlockchainHeight(), m_validator.pqCanaryTriggerHeight())) {
         continue;
       }
 
