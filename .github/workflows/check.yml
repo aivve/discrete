@@ -110,13 +110,13 @@ jobs:
           cmake --build build/security --config Release \
             --target PqGroupedAuthTests PqValidationTests PqTxBuilderTests PqSenderTests PqDeriveTests \
                      PqChainTests PqDaemonTrustTests PqPaymentProofTests PqDomainsTests \
-                     PqSuitesTests PqRescueTests PqXiRecoveryTests XiProofTests UnitTests \
+                     PqSuitesTests PqRescueTests PqXiRecoveryTests XiProofTests PqMinerKeyTests UnitTests \
             -- -j"$(nproc)"
 
           # PqWalletSyncE2E is a filtered run of the UnitTests binary, so it needs
           # no target of its own.
           ctest --test-dir build/security -C Release --output-on-failure \
-            -R '^(PqGroupedAuthTests|PqValidationTests|PqTxBuilderTests|PqSenderTests|PqDeriveTests|PqChainTests|PqDaemonTrustTests|PqPaymentProofTests|PqDomainsTests|PqSuitesTests|PqRescueTests|PqXiRecoveryTests|XiProofTests|SynchronizationActivityTests|UnitTests|PqWalletSyncE2E)$'
+            -R '^(PqGroupedAuthTests|PqValidationTests|PqTxBuilderTests|PqSenderTests|PqDeriveTests|PqChainTests|PqDaemonTrustTests|PqPaymentProofTests|PqDomainsTests|PqSuitesTests|PqRescueTests|PqXiRecoveryTests|XiProofTests|PqMinerKeyTests|SynchronizationActivityTests|UnitTests|PqWalletSyncE2E)$'
 
       - name: Check the generated xi-proof tables against faest-ref
         run: python3 external/xi_faest/generated/regenerate.py --check
