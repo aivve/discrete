@@ -722,6 +722,13 @@ TEST(PqSenderRecovery, PausesThenPaysWithXiProofsAndRefusesConsolidation) {
     EXPECT_EQ(r.fee, P::pqRecoveryFeeFloor(P::MINIMUM_FEE, 0, 1));
     EXPECT_EQ(r.sent, 9000u);
     EXPECT_EQ(r.sent + r.fee + r.change, 12000u);
+    // An explicit fee at the ordinary minimum (what pre-recovery callers pass) is
+    // raised to the recovery floor; a higher one is kept.
+    req.explicitFee = P::MINIMUM_FEE;
+    EXPECT_EQ(buildPqSend(inputs, me, req).fee, P::pqRecoveryFeeFloor(P::MINIMUM_FEE, 0, 1));
+    req.explicitFee = 50;
+    EXPECT_EQ(buildPqSend(inputs, me, req).fee, 50u);
+    req.explicitFee = 0;
 
     PqConsolidationRequest creq;
     creq.genesisId = testGenesis();

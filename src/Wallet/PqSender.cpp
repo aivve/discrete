@@ -222,7 +222,8 @@ PqSendResult buildPqSend(const std::vector<PqSpendInput>& available,
   // transcript and under the same rule the verifier will apply.
   const PqSigningContext signing = [&] {
     PqSigningContext ctx = pqSigningContextForHeight(req.signingHeight, req.upgradeHeights, req.genesisId);
-    ctx.txType = recovery ? TX_PQ_RECOVERY : pqTransferTypeForHeight(req.signingHeight, req.deliveryV2Height);
+    ctx.txType = recovery ? static_cast<uint8_t>(TX_PQ_RECOVERY)
+                          : pqTransferTypeForHeight(req.signingHeight, req.deliveryV2Height);
     return ctx;
   }();
 
@@ -234,14 +235,15 @@ PqSendResult buildPqSend(const std::vector<PqSpendInput>& available,
   // Flat fee: MINIMUM_FEE plus the tx_extra surcharge. It is exact up front, so
   // coin selection needs no size-measurement fixed point. A recovery payment also
   // pays per xi-proof; it is priced for every key group the wallet could use (at
-  // most MAX_XI_PROOFS_PER_TX), which is exact for a single-key wallet.
+  // most MAX_XI_PROOFS_PER_TX), which is exact for a single-key wallet. An
+  // explicit fee below that floor is raised to it: callers written before
+  // recovery mode pass the ordinary minimum, which consensus would refuse.
   const uint64_t fee = [&] {
-    if (req.explicitFee != 0) return req.explicitFee;
-    if (!recovery) return P::pqTxFeeFloor(P::MINIMUM_FEE, req.extra.size());
+    if (!recovery) return req.explicitFee != 0 ? req.explicitFee : P::pqTxFeeFloor(P::MINIMUM_FEE, req.extra.size());
     std::set<uint32_t> groups;
     for (const auto& si : sorted) groups.insert(keyGroupOf(si, req.scheme));
     const uint64_t proofs = std::min<uint64_t>(std::max<std::size_t>(groups.size(), 1), P::MAX_XI_PROOFS_PER_TX);
-    return P::pqRecoveryFeeFloor(P::MINIMUM_FEE, req.extra.size(), proofs);
+    return std::max(req.explicitFee, P::pqRecoveryFeeFloor(P::MINIMUM_FEE, req.extra.size(), proofs));
   }();
   if (sent > std::numeric_limits<uint64_t>::max() - fee) {
     throw PqSendError(PqSendErrorCode::TooLarge, "payment plus fee overflow");

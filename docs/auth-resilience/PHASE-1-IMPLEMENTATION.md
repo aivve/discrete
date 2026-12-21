@@ -94,6 +94,21 @@ cmake -S . -B build -DBUILD_TESTS=ON
 cmake --build build --target XiProofTests PqXiRecoveryTests PqChainTests
 ```
 
+Live canary drill, 2026-12-20: two Windows nodes on the saved testnet chain (height 115),
+`--testnet-canary-height 121 --testnet-canary-drill`, mining on one.
+
+- walletd donated 100.00 to the drill canary address (block 123); simplewallet restored
+  the printed mnemonic and its `canary` command showed the drill address and audit key.
+- The canary wallet spent 99.98 in block 127. Both nodes logged `CANARY SPENT in block
+  127` and reported `canary_trigger_height 127`, `recovery_only_height 128`.
+- At 128..147 simplewallet `transfer` refused with "spending is paused ... payments resume
+  at height 148", and walletd `sendTransaction` returned `RECOVERY_MODE`.
+- After 148: simplewallet `transfer` of 10.00 back to the canary built a TX_PQ_RECOVERY
+  (1 input, 1 ξ-proof, 51,406 B, fee 0.06), mined at 153. walletd `sendTransaction`
+  (fee 0.01 requested, raised to 0.06) built one with 13 inputs under one key and one
+  proof (52,210 B), mined at 158. `rescue` swept 3 outputs with one proof, mined at 162.
+  Both nodes stayed on the same tip.
+
 Isolated testnet drills: start every node of an isolated network with
 `--testnet --testnet-recovery-only-height <H>`, and from H + 20 a wallet runs `rescue` or
 `transfer`. For the canary, use `--testnet --testnet-canary-height <H>
