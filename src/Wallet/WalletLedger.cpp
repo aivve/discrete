@@ -62,8 +62,8 @@ void readPod(std::istream& is, T& v) {
 // v<=7 blob needs the one-shot remap in setDepositConfig(). Older blobs load with
 // the missing fields defaulted (history empty / depositIndex primary / spentTxid
 // zero / paymentId zero / coinbase false) and repopulate on the next rescan.
-// v9 appended PqWalletOutput::single (outputs paid to the wallet's SINGLE policy);
-// older blobs hold none, so the flag defaults to false.
+// v9 appends a trailer with PqWalletOutput::single per output (outputs paid to the
+// wallet's SINGLE policy); older blobs hold none, so the flag defaults to false.
 constexpr uint8_t kPqStateFormatVersion = 9;
 
 CryptoPQ::PqScanKeys scanKeysWithPolicy(const PqWalletKeys& keys) {
@@ -750,8 +750,6 @@ void WalletLedger::save(std::ostream& os) const {
     writePod(os, o.spentHeight);
     writePod(os, o.depositIndex);
     os.write(reinterpret_cast<const char*>(o.spentTxid.data), 32);  // v5
-    uint8_t single = o.single ? 1 : 0;
-    writePod(os, single);  // v9
   }
   // v4: transaction history.
   uint64_t hcount = m_history.size();
@@ -767,6 +765,12 @@ void WalletLedger::save(std::ostream& os) const {
     os.write(reinterpret_cast<const char*>(t.paymentId.data), 32);  // v6
     uint8_t coinbase = t.coinbase ? 1 : 0;
     writePod(os, coinbase);  // v7
+  }
+  // v9: one SINGLE flag per output, in output order, after everything else, so a
+  // v9 blob is a v8 blob plus this trailer.
+  for (const auto& o : m_outputs) {
+    uint8_t single = o.single ? 1 : 0;
+    writePod(os, single);
   }
 }
 
@@ -827,11 +831,6 @@ void WalletLedger::load(std::istream& is) {
     } else {
       o.spentTxid = Crypto::Hash{};  // pre-v5 did not record the spending tx
     }
-    if (version >= 9) {
-      uint8_t single = 0;
-      readPod(is, single);
-      o.single = single != 0;
-    }
     if (!is) break;
     m_byNullifier.emplace(o.nullifier, m_outputs.size());
     m_outputs.push_back(o);
@@ -862,6 +861,14 @@ void WalletLedger::load(std::istream& is) {
       if (!is) break;
       m_historyByTxid.emplace(t.txid, m_history.size());
       m_history.push_back(t);
+    }
+  }
+  // v9 trailer: SINGLE flags in output order.
+  if (version >= 9 && is) {
+    for (auto& o : m_outputs) {
+      uint8_t single = 0;
+      readPod(is, single);
+      o.single = single != 0;
     }
   }
   if (!is) {
