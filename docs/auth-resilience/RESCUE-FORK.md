@@ -103,6 +103,23 @@ cmake --build build --target PqSlhDsaTests PqPolicyTests PqSingleTests
 ctest --test-dir build -R '^(PqSlhDsaTests|PqPolicyTests|PqSingleTests)$'
 ```
 
+## Review against the FAEST signer rules
+
+On 2026-12-23 the xi-proof was checked against the signer rules in Anthropic's
+crypto-notes (note 000006, "Recommendations for signers", and note 000011, chapter 17).
+
+| Rule | Verdict | Where |
+|---|---|---|
+| One key per parameter set, or randomness bound to the set | Holds. Only the EM-192f layout is used, xi signs nothing else under FAEST, and every proof draws fresh randomness. | `external/xi_faest/src/xi_proof.c` (`xi_proof_prove`) |
+| Public input computed from the secret, never taken on trust | Holds. The prover recomputes `SHAKE256(xi ‖ 06 ‖ 05)[0..32]` and returns `XI_PROOF_BAD_WITNESS` with no proof when it differs from `rho_key`; the wallet checks the same before calling it. | `xi_proof_prove_rand`, `CryptoPQ::xiProofProve` (`xiMatchesKey`) |
+| Smallest admissible counter, no racing threads | Holds. One thread counts from 0 and stops at the first counter whose challenge decodes and opens. | `external/xi_faest/src/xi_impl.c` (`xi_faest_sign`, counter loop) |
+| No all-zero deterministic randomness | Holds. 32 fresh bytes from the OS generator per proof go into H3 with xi and mu; a generator failure aborts the proof. | `xi_proof_prove`, `hash_r_iv` |
+| Leading witness bits unguessable when the proof system is reused | Holds. The witness starts with the 32 bytes of xi, the uniformly random ML-DSA seed; the Keccak trace follows. | `build_witness` in `xi_proof.c` |
+
+SLH-DSA-SHAKE-192s also reproduces the note 000014 vectors for this set (CIRCL keygen and
+deterministic signature, two `slh_keygen_internal` samples), in addition to the ACVP
+vectors in `PqSlhDsaTests`.
+
 ## License
 
 `external/slh_dsa` is pq-code-package/slhdsa-c at `4d41884` (ISC; upstream also offers Apache-2.0 and MIT),
