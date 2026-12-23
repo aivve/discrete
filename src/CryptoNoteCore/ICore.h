@@ -193,6 +193,7 @@ public:
   virtual uint32_t getPqCanaryTriggerHeight() { return 0xFFFFFFFFu; }
   // Effective RECOVERY_ONLY height: scheduled, or the height after the canary trigger.
   virtual uint32_t getPqRecoveryOnlyHeight() { return 0xFFFFFFFFu; }
+  virtual uint32_t getPqSingleHeight() { return 0xFFFFFFFFu; }
 
   // PQ account registry. Concrete on Core (backed by the blockchain), but surfaced
   // on the interface so an in-process node — which holds only an ICore& — can

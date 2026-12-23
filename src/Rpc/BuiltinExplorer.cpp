@@ -793,6 +793,13 @@ bool BuiltinExplorer::on_get_explorer_tx_by_hash(const COMMAND_EXPLORER_GET_TRAN
       }
       body += "</ol>\n";
     }
+    // SLH-DSA-SHAKE-192s signatures, one per SINGLE policy input that carries its key.
+    if (!rawTx.pqPolicySignatures.empty()) {
+      body += "<h3>SINGLE policy signatures</h3>\n";
+      body += "<p>" + std::to_string(rawTx.pqPolicySignatures.size()) +
+              " SLH-DSA-SHAKE-192s signature(s), one per policy input that carries its key, " +
+              std::to_string(CryptoNote::PQ_SLH_SIGNATURE_SIZE) + " bytes each.</p>\n";
+    }
 
     body += index_finish;
 

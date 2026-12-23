@@ -73,6 +73,8 @@ public:
   // The wallet's address (base58). Full wallets derive it from the primary spend
   // secret; tracking wallets use their imported audit key.
   std::string getPqAddress() const;
+  // This wallet's address v2 (SINGLE policy); empty for a tracking wallet.
+  std::string getPqSingleAddress() const;
   bool getPqTrackingKeys(PqTrackingKeys& keys) const;
   // Hex-encode this wallet's identity pubkeys (view, spend) for account-number
   // registration queries. Returns false for tracking wallets because registration

@@ -1408,6 +1408,8 @@ bool RpcServer::on_get_info(const COMMAND_RPC_GET_INFO::request& req, COMMAND_RP
     res.canary_height = armed == 0xFFFFFFFFu ? 0 : armed;
     res.canary_trigger_height = trigger == 0xFFFFFFFFu ? 0 : trigger;
     res.canary_drill = m_core.currency().pqCanaryDrill();
+    const uint32_t single = m_core.currency().pqUpgradeHeights().single;
+    res.single_height = single == 0xFFFFFFFFu ? 0 : single;
   }
 
   const CryptoNote::RejectedChainState rejected = m_protocolQuery.getRejectedChainState();

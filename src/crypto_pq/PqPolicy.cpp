@@ -18,6 +18,8 @@
 #include "PqPolicy.h"
 
 #include <cstring>
+#include <map>
+#include <mutex>
 
 #include "PqAuthDomains.h"
 #include "PqSuites.h"
@@ -108,15 +110,6 @@ Hash256 policyHash(const Policy& policy) noexcept {
   return sha3_256(buf.data(), buf.size());
 }
 
-Hash256 policySpendCommit(const Hash256& ph, const Rho& rho) noexcept {
-  std::vector<uint8_t> buf;
-  buf.reserve(sizeof(kDomainPolicyCommit) + 64);
-  appendDomain(buf, kDomainPolicyCommit);
-  appendBytes(buf, ph.data(), ph.size());
-  appendBytes(buf, rho.data(), rho.size());
-  return sha3_256(buf.data(), buf.size());
-}
-
 Hash256 nullifierV2(const Hash256& ph, const Rho& rho,
                     const std::array<uint8_t, 32>& prevTxid, uint32_t prevOutIndex) noexcept {
   std::vector<uint8_t> buf;
@@ -155,6 +148,98 @@ SingleKeys deriveSingleKeys(const SeedMaster& seedMaster) {
   sodium_memzero(skSeed.data(), skSeed.size());
   sodium_memzero(skPrf.data(), skPrf.size());
   return keys;
+}
+
+namespace {
+
+void putLe32(std::vector<uint8_t>& buf, uint32_t v) {
+  for (int i = 0; i < 4; ++i) buf.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+}
+
+void putLe64(std::vector<uint8_t>& buf, uint64_t v) {
+  for (int i = 0; i < 8; ++i) buf.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+}
+
+void putBytes(std::vector<uint8_t>& buf, const uint8_t* p, std::size_t n) {
+  buf.insert(buf.end(), p, p + n);
+}
+
+}  // namespace
+
+std::vector<Hash256> txSigningDigestsV3(const UnsignedTx& tx, const Hash256& chainId,
+                                        const std::vector<uint32_t>& signers) {
+  std::vector<uint8_t> prefix;
+  prefix.reserve(sizeof(kDomainTxSignV3) + 64 + tx.inputs.size() * 170 + tx.outputs.size() * 1200 +
+                 tx.extra.size());
+  putBytes(prefix, reinterpret_cast<const uint8_t*>(kDomainTxSignV3), sizeof(kDomainTxSignV3) - 1);
+  putBytes(prefix, chainId.data(), chainId.size());
+  prefix.push_back(tx.version);
+  prefix.push_back(tx.txType);
+  putLe64(prefix, tx.unlockHeight);
+  putLe32(prefix, static_cast<uint32_t>(tx.inputs.size()));
+  const Hash256 zero{};
+  for (const auto& in : tx.inputs) {
+    putBytes(prefix, in.prevTxid.data(), in.prevTxid.size());
+    putLe32(prefix, in.prevOutIndex);
+    prefix.push_back(in.form);
+    prefix.push_back(in.path);
+    if (in.form == 0x02) {
+      const Hash256 kh = policyKeyHash(in.policyPub.data(), in.policyPub.size());
+      Policy p;
+      std::memcpy(p.data(), in.policy.data(), p.size());
+      const Hash256 ph = policyHash(p);
+      putBytes(prefix, kh.data(), kh.size());
+      putBytes(prefix, ph.data(), ph.size());
+    } else {
+      const Hash256 kh = policyKeyHash(in.authPub.data(), in.authPub.size());
+      putBytes(prefix, kh.data(), kh.size());
+      putBytes(prefix, zero.data(), zero.size());
+    }
+    putBytes(prefix, in.rhoReveal.data(), in.rhoReveal.size());
+    putLe32(prefix, in.keyRef);
+  }
+  putLe32(prefix, static_cast<uint32_t>(tx.outputs.size()));
+  for (const auto& out : tx.outputs) {
+    prefix.push_back(out.type);
+    putLe64(prefix, out.amount);
+    putLe64(prefix, out.unlockHeight);
+    putBytes(prefix, out.kemCt.data(), out.kemCt.size());
+    putBytes(prefix, out.encPayload.data(), out.encPayload.size());
+    putBytes(prefix, out.spendCommit.data(), out.spendCommit.size());
+  }
+  putLe32(prefix, static_cast<uint32_t>(tx.extra.size()));
+  putBytes(prefix, tx.extra.data(), tx.extra.size());
+  putLe64(prefix, tx.fee);
+
+  std::vector<Hash256> digests;
+  digests.reserve(signers.size());
+  for (uint32_t signer : signers) {
+    std::vector<uint8_t> buf = prefix;
+    putLe32(buf, signer);
+    digests.push_back(sha3_256(buf.data(), buf.size()));
+  }
+  return digests;
+}
+
+Hash256 singlePolicyHash(const SeedMaster& seedMaster) {
+  // Keygen of SLH-DSA-SHAKE-192s computes a 2^9-leaf tree (~0.2 s in portable C),
+  // and a wallet needs its policyHash on every open. Only public values are
+  // cached: the policyHash, keyed by a one-way tag of the seed.
+  static std::mutex lock;
+  static std::map<Hash256, Hash256> cache;
+  static constexpr char kCacheTag[] = "discrete-pq-single-cache-tag-v1";
+  const Hash256 tag = hkdf_sha3_256(seedMaster.data(), seedMaster.size(),
+                                    kCacheTag, sizeof(kCacheTag) - 1);
+  {
+    std::lock_guard<std::mutex> guard(lock);
+    auto it = cache.find(tag);
+    if (it != cache.end()) return it->second;
+  }
+  const SingleKeys keys = deriveSingleKeys(seedMaster);
+  std::lock_guard<std::mutex> guard(lock);
+  if (cache.size() >= 64) cache.clear();  // bounded; a process holds a few wallets
+  cache.emplace(tag, keys.policyHash);
+  return keys.policyHash;
 }
 
 }  // namespace CryptoPQ

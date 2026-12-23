@@ -1865,11 +1865,16 @@ size_t WalletGreen::transfer(const TransactionParameters& transactionParameters,
     CryptoPQ::KemPublicKey viewPub;
     CryptoPQ::DsaPublicKey spendPub;
     uint64_t subaddrT = 0;
-    if (!resolvePqRecipient(m_node, m_currency.isTestnet(), dst.address, viewPub, spendPub, subaddrT)) {
+    PqPolicyRecipient policy;
+    if (!resolvePqRecipient(m_node, m_currency.isTestnet(), dst.address, viewPub, spendPub, subaddrT,
+                            nullptr, &policy)) {
       m_logger(ERROR, BRIGHT_RED) << "Invalid recipient: " << dst.address;
       throw std::system_error(make_error_code(error::BAD_ADDRESS));
     }
-    recipients.push_back(PqSendOutput{viewPub, spendPub, dst.amount, subaddrT});
+    PqSendOutput out{viewPub, spendPub, dst.amount, subaddrT};
+    out.toPolicy = policy.toPolicy;
+    out.recipientPolicyHash = policy.policyHash;
+    recipients.push_back(out);
   }
 
   std::vector<uint8_t> extra(transactionParameters.extra.begin(), transactionParameters.extra.end());
@@ -2501,6 +2506,21 @@ std::string WalletGreen::getPqAddress() const {
   return encodePqAddress(addr, pqBech32Hrp(m_currency.isTestnet()));
 }
 
+std::string WalletGreen::getPqSingleAddress() const {
+  throwIfNotInitialized();
+  throwIfStopped();
+  if (m_pqTrackingKeys || getAddressCount() == 0) {
+    return std::string();
+  }
+  CryptoPQ::SeedMaster seed = primarySeedMaster();
+  if (seed == CryptoPQ::SeedMaster{}) {
+    return std::string();
+  }
+  PqPolicyAddress addr = pqWalletSingleAddress(
+      derivePqWalletKeys(seed), CryptoNote::parameters::CRYPTONOTE_PUBLIC_ADDRESS_BASE58_PREFIX);
+  return encodePqPolicyAddress(addr, pqBech32Hrp(m_currency.isTestnet()));
+}
+
 bool WalletGreen::getPqTrackingKeys(PqTrackingKeys& keys) const {
   throwIfNotInitialized();
   throwIfStopped();
@@ -2564,6 +2584,9 @@ PqSendResult WalletGreen::sendPqTransfer(const std::vector<PqSendOutput>& recipi
   // A canary spend is known to the node only; take the earlier activation.
   if (m_node.getPqRecoveryOnlyHeight() < req.upgradeHeights.recoveryOnly) {
     req.upgradeHeights.recoveryOnly = m_node.getPqRecoveryOnlyHeight();
+  }
+  if (m_node.getPqSingleHeight() < req.upgradeHeights.single) {
+    req.upgradeHeights.single = m_node.getPqSingleHeight();
   }
   // The scheme drives per-input key selection inside buildPqSend (the one key vs a
   // per-deposit derived key for AggregatedMultikey deposit inputs).
@@ -2692,6 +2715,9 @@ PqConsolidationRequest WalletGreen::pqConsolidationRequest(
   if (m_node.getPqRecoveryOnlyHeight() < req.upgradeHeights.recoveryOnly) {
     req.upgradeHeights.recoveryOnly = m_node.getPqRecoveryOnlyHeight();
   }
+  if (m_node.getPqSingleHeight() < req.upgradeHeights.single) {
+    req.upgradeHeights.single = m_node.getPqSingleHeight();
+  }
   req.scheme = m_pqDepositScheme;
   for (const auto& a : sourceAddresses) {
     uint32_t bucket = 0;
@@ -2819,6 +2845,9 @@ PqSendResult WalletGreen::preparePqTransfer(const std::vector<PqSendOutput>& rec
   if (m_node.getPqRecoveryOnlyHeight() < req.upgradeHeights.recoveryOnly) {
     req.upgradeHeights.recoveryOnly = m_node.getPqRecoveryOnlyHeight();
   }
+  if (m_node.getPqSingleHeight() < req.upgradeHeights.single) {
+    req.upgradeHeights.single = m_node.getPqSingleHeight();
+  }
   req.scheme = m_pqDepositScheme;
   for (const auto& address : sourceAddresses) {
     uint32_t bucket = 0;
@@ -2899,13 +2928,16 @@ Crypto::Hash WalletGreen::importPaymentProofs(const std::string& bytes) {
     CryptoPQ::KemPublicKey viewPub;
     CryptoPQ::DsaPublicKey spendPub;
     uint64_t subaddrT = 0;
+    PqPolicyRecipient policy;
     if (!resolvePqRecipient(m_node, m_currency.isTestnet(), entry.address,
-                            viewPub, spendPub, subaddrT))
+                            viewPub, spendPub, subaddrT, nullptr, &policy))
       throw std::runtime_error("payment-proof recipient cannot be resolved");
+    ResolvedRecipient resolved{viewPub, spendPub, subaddrT};
+    resolved.policy = policy.toPolicy;
+    resolved.policyHash = policy.policyHash;
     PqPaymentProof proof;
     if (!decodePqPaymentProof(entry.proof, m_currency.isTestnet(), proof) ||
-        verifyPqPaymentProof(proof, expectedGenesis, proofTx,
-                             ResolvedRecipient{viewPub, spendPub, subaddrT}) != entry.amount)
+        verifyPqPaymentProof(proof, expectedGenesis, proofTx, resolved) != entry.amount)
       throw std::runtime_error("payment-proof import verification failed");
   }
   System::EventLock lk(m_readyEvent);

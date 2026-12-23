@@ -155,6 +155,8 @@ public:
                                     WalletSnapshotInfo& info,
                                     std::string& error);
   std::string getPqAddress() const;
+  // This wallet's address v2 (SINGLE policy); empty for a tracking wallet.
+  std::string getPqSingleAddress() const;
   // Convert an open full wallet into tracking-only state without restarting.
   // The caller receives the seed exactly once and must persist it safely before
   // saving the converted wallet. The existing PQ cache/history is preserved.

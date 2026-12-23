@@ -103,6 +103,11 @@ bool pqTrackingKeysMatchSeed(const PqTrackingKeys& tracking,
 PqAddress pqWalletAddress(const PqWalletKeys& keys, uint64_t networkPrefix);
 PqAddress pqWalletAddress(const PqTrackingKeys& keys, uint64_t networkPrefix);
 
+// The wallet's address v2 (spec 6.3): its view key plus the policyHash of the
+// SINGLE policy derived from the seed (spec 6.4). Needs the seed, so tracking
+// wallets have none. Payments to it are spent with the SLH-DSA recovery key.
+PqPolicyAddress pqWalletSingleAddress(const PqWalletKeys& keys, uint64_t networkPrefix);
+
 // Convenience: derive the wallet's PQ address straight from the spend secret.
 PqAddress pqWalletAddress(const Crypto::SecretKey& spendSecretKey, uint64_t networkPrefix);
 

@@ -39,6 +39,7 @@
 #include "PqHash.h"
 #include "PqDerive.h"
 #include "PqSeed.h"
+#include "PqRescue.h"
 #include "PqSlhDsa.h"
 
 namespace CryptoPQ {
@@ -82,12 +83,37 @@ bool isSupportedSinglePolicy(const Policy& policy) noexcept;
 Hash256 policyKeyHash(const uint8_t* primaryPub, std::size_t len) noexcept;
 // policyHash = SHA3-256("discrete-pq-policy-v1" || policy)
 Hash256 policyHash(const Policy& policy) noexcept;
-// spendCommit = SHA3-256("discrete-pq-policy-commit-v1" || policyHash || rho)
-Hash256 policySpendCommit(const Hash256& policyHash, const Rho& rho) noexcept;
+// spendCommit of a policy output: policySpendCommit(policyHash, rho), declared in
+// PqRescue.h (shared with RescueOutputs).
 // nullifier_v2 = SHA3-256("discrete-pq-nullifier-v2" || policyHash || rho ||
 //                         prevTxid || LE32(prevOutIndex))
 Hash256 nullifierV2(const Hash256& policyHash, const Rho& rho,
                     const std::array<uint8_t, 32>& prevTxid, uint32_t prevOutIndex) noexcept;
+
+// --- Transcript v3 (spec 7.2) ------------------------------------------------
+//
+// Used by every transfer that has at least one POLICY input; transfers with
+// legacy inputs only keep transcript v2, so their bytes and signatures do not
+// change. One digest per key-carrying input (`signer`):
+//
+//   SHA3-256( "discrete-pq-tx-sign-v3" || chainId(32)
+//           || version(1) || txType(1) || LE64(unlockHeight)
+//           || LE32(nInputs) || for each input:
+//                prevTxid(32) || LE32(prevOutIndex) || form(1) || path(1)
+//                || keyHash(32) || policyHash(32) || rho(32) || LE32(keyRef)
+//           || LE32(nOutputs) || for each output:
+//                type(1) || LE64(amount) || LE64(unlockHeight) || kemCt(1088)
+//                || encPayload(56) || spendCommit(32)
+//           || LE32(extraLen) || extra || LE64(fee)
+//           || LE32(signer) )
+//
+// keyHash = policyKeyHash(revealed key): the 1952-byte ML-DSA key of a LEGACY
+// input, the 48-byte SLH-DSA primary key of a POLICY input. policyHash is
+// policyHash(policy) for a POLICY input and 32 zero bytes for a LEGACY one.
+// Signatures and proofs are excluded. A key-reference input lists the key
+// and policy of the input it references, exactly as v2 lists its key.
+std::vector<Hash256> txSigningDigestsV3(const UnsignedTx& tx, const Hash256& chainId,
+                                        const std::vector<uint32_t>& signers);
 
 // --- The wallet's SINGLE key (spec 6.4) -------------------------------------
 //
@@ -109,5 +135,8 @@ struct SingleKeys {
 
 // Full derivation: keys, the SINGLE policy and its hash.
 SingleKeys deriveSingleKeys(const SeedMaster& seedMaster);
+
+// deriveSingleKeys(seedMaster).policyHash, cached per process (public value only).
+Hash256 singlePolicyHash(const SeedMaster& seedMaster);
 
 }  // namespace CryptoPQ

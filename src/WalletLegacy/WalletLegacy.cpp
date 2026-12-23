@@ -1101,6 +1101,17 @@ bool WalletLegacy::getPqTrackingKeys(PqTrackingKeys& keys) const {
   return true;
 }
 
+std::string WalletLegacy::getPqSingleAddress() const {
+  const AccountKeys& accountKeys = m_account.getAccountKeys();
+  if (accountKeys.spendSecretKey == NULL_SECRET_KEY) {
+    return std::string();  // tracking wallet: no seed, no SINGLE key
+  }
+  PqPolicyAddress addr = pqWalletSingleAddress(
+      derivePqWalletKeys(accountKeys.spendSecretKey),
+      CryptoNote::parameters::CRYPTONOTE_PUBLIC_ADDRESS_BASE58_PREFIX);
+  return encodePqPolicyAddress(addr, pqBech32Hrp(m_currency.isTestnet()));
+}
+
 std::string WalletLegacy::getPqAddress() const {
   PqTrackingKeys keys;
   if (!getPqTrackingKeys(keys)) {
@@ -1367,6 +1378,10 @@ PqUpgradeHeights WalletLegacy::pqEffectiveUpgradeHeights() const {
   // The node also knows about a canary spend, which no schedule does.
   const uint32_t nodeRecoveryOnly = m_node.getPqRecoveryOnlyHeight();
   if (nodeRecoveryOnly < heights.recoveryOnly) heights.recoveryOnly = nodeRecoveryOnly;
+  // A node started with --testnet-rescue-fork-height may know an earlier SINGLE
+  // height than the compiled schedule.
+  const uint32_t nodeSingle = m_node.getPqSingleHeight();
+  if (nodeSingle < heights.single) heights.single = nodeSingle;
   return heights;
 }
 
@@ -1667,13 +1682,16 @@ Crypto::Hash WalletLegacy::importPaymentProofs(const std::string& path) {
     CryptoPQ::KemPublicKey viewPub;
     CryptoPQ::DsaPublicKey spendPub;
     uint64_t subaddrT = 0;
+    PqPolicyRecipient policy;
     if (!resolvePqRecipient(m_node, m_currency.isTestnet(), entry.address,
-                            viewPub, spendPub, subaddrT))
+                            viewPub, spendPub, subaddrT, nullptr, &policy))
       throw std::runtime_error("payment-proof recipient cannot be resolved");
+    ResolvedRecipient resolved{viewPub, spendPub, subaddrT};
+    resolved.policy = policy.toPolicy;
+    resolved.policyHash = policy.policyHash;
     PqPaymentProof proof;
     if (!decodePqPaymentProof(entry.proof, m_currency.isTestnet(), proof) ||
-        verifyPqPaymentProof(proof, expectedGenesis, proofTx,
-                             ResolvedRecipient{viewPub, spendPub, subaddrT}) != entry.amount)
+        verifyPqPaymentProof(proof, expectedGenesis, proofTx, resolved) != entry.amount)
       throw std::runtime_error("payment-proof import verification failed");
   }
   std::unique_lock<std::mutex> lock(m_cacheMutex);
@@ -1890,7 +1908,9 @@ TransactionId WalletLegacy::sendTransactionImpl(
     CryptoPQ::KemPublicKey viewPub;
     CryptoPQ::DsaPublicKey spendPub;
     uint64_t subaddrT = 0;
-    if (!resolvePqRecipient(m_node, m_currency.isTestnet(), t.address, viewPub, spendPub, subaddrT)) {
+    PqPolicyRecipient policy;
+    if (!resolvePqRecipient(m_node, m_currency.isTestnet(), t.address, viewPub, spendPub, subaddrT,
+                            nullptr, &policy)) {
       // Most often an account number that this node cannot resolve: it is
       // unregistered on chain, or the node has no PQ registry (e.g. a bare
       // remote daemon). Log the destination so the failure is diagnosable
@@ -1898,7 +1918,10 @@ TransactionId WalletLegacy::sendTransactionImpl(
       m_logger(ERROR) << "sendTransaction: failed to resolve recipient '" << t.address << "'";
       throw std::system_error(make_error_code(CryptoNote::error::BAD_ADDRESS));
     }
-    recipients.push_back(PqSendOutput{viewPub, spendPub, static_cast<uint64_t>(t.amount), subaddrT});
+    PqSendOutput out{viewPub, spendPub, static_cast<uint64_t>(t.amount), subaddrT};
+    out.toPolicy = policy.toPolicy;
+    out.recipientPolicyHash = policy.policyHash;
+    recipients.push_back(out);
   }
 
   std::vector<uint8_t> extraBytes(extra.begin(), extra.end());
@@ -1986,14 +2009,17 @@ std::string WalletLegacy::prepareRawTransactionImpl(
     CryptoPQ::KemPublicKey viewPub;
     CryptoPQ::DsaPublicKey spendPub;
     uint64_t subaddrT = 0;
+    PqPolicyRecipient policy;
     if (!resolvePqRecipient(m_node, m_currency.isTestnet(), transfer.address,
-                            viewPub, spendPub, subaddrT)) {
+                            viewPub, spendPub, subaddrT, nullptr, &policy)) {
       m_logger(ERROR) << "prepareRawTransaction: failed to resolve recipient '"
                       << transfer.address << "'";
       throw std::system_error(make_error_code(CryptoNote::error::BAD_ADDRESS));
     }
-    recipients.push_back(PqSendOutput{viewPub, spendPub,
-                                      static_cast<uint64_t>(transfer.amount), subaddrT});
+    PqSendOutput out{viewPub, spendPub, static_cast<uint64_t>(transfer.amount), subaddrT};
+    out.toPolicy = policy.toPolicy;
+    out.recipientPolicyHash = policy.policyHash;
+    recipients.push_back(out);
   }
 
   const std::vector<uint8_t> extraBytes(extra.begin(), extra.end());

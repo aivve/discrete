@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 
 #include "PqPaymentProof.h"
+#include "PqRescue.h"
 
 #include <algorithm>
 #include <cstring>
@@ -116,7 +117,9 @@ PqPaymentProof makePqPaymentProof(
   PqPaymentProof proof;
   proof.genesisId = genesisId;
   proof.txid = txid;
-  proof.spendAuthorityHash = pqSpendAuthorityHash(recipient.spendPub);
+  // A policy is already a domain-separated hash of the recipient's authority.
+  proof.spendAuthorityHash = recipient.policy ? recipient.policyHash
+                                              : pqSpendAuthorityHash(recipient.spendPub);
   proof.entries = std::move(entries);
   return proof;
 }
@@ -159,7 +162,9 @@ uint64_t verifyPqPaymentProof(
   if (proof.txid != tx.txid) {
     throw PqPaymentProofError("payment proof transaction mismatch");
   }
-  if (proof.spendAuthorityHash != pqSpendAuthorityHash(recipient.spendPub)) {
+  const CryptoPQ::Hash256 authority = recipient.policy ? recipient.policyHash
+                                                       : pqSpendAuthorityHash(recipient.spendPub);
+  if (proof.spendAuthorityHash != authority) {
     throw PqPaymentProofError("payment proof spend authority mismatch");
   }
   if (proof.entries.empty() || proof.entries.size() > kMaxPqPaymentProofEntries) {
@@ -178,7 +183,10 @@ uint64_t verifyPqPaymentProof(
       throw PqPaymentProofError("non-canonical transaction output index");
     }
 
-    if (CryptoPQ::spendCommit(recipient.spendPub, entry.rho) != output.spendCommit) {
+    const CryptoPQ::Hash256 commit = recipient.policy
+        ? CryptoPQ::policySpendCommit(recipient.policyHash, entry.rho)
+        : CryptoPQ::spendCommit(recipient.spendPub, entry.rho);
+    if (commit != output.spendCommit) {
       throw PqPaymentProofError("payment proof spend commitment mismatch");
     }
     if (total > std::numeric_limits<uint64_t>::max() - output.amount) {

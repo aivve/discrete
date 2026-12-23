@@ -107,6 +107,14 @@ struct DigestInput {
   // the input carries its own (CryptoNote::PQ_NO_KEY_REF). Bound by the
   // version-2 transcript only; version 1 predates key references.
   uint32_t                keyRef = 0xFFFFFFFFu;
+  // Transcript v3 only (txSigningDigestsV3, crypto_pq/PqPolicy.h): the input's
+  // form (0x01 LEGACY, 0x02 POLICY), its path (0x00 NORMAL, 0x01 RECOVERY) and,
+  // for a POLICY input, the policy and the SLH-DSA primary key it reveals. A
+  // POLICY input leaves authPub zero. Versions 1 and 2 never see a POLICY input.
+  uint8_t                 form = 0x01;
+  uint8_t                 path = 0x00;
+  std::array<uint8_t, 70> policy{};
+  std::array<uint8_t, 48> policyPub{};
 };
 
 // Fields of one PqOutput as they enter the signing digest (spec §8.1).

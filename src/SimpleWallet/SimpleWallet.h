@@ -48,6 +48,7 @@
 #include "NodeRpcProxy/NodeRpcProxy.h"
 #include "crypto_pq/PqKem.h"
 #include "crypto_pq/PqDsa.h"
+#include "Wallet/PqRecipient.h"
 #include "Wallet/PqWallet.h"
 #include "WalletLegacy/WalletHelper.h"
 #include "WalletLegacy/WalletLegacy.h"
@@ -132,6 +133,7 @@ namespace CryptoNote
     bool sign_message(const std::vector<std::string> &args);
     bool verify_message(const std::vector<std::string> &args);
     bool pq_address(const std::vector<std::string> &args = std::vector<std::string>());
+    bool pq_single_address(const std::vector<std::string> &args = std::vector<std::string>());
     bool pq_balance(const std::vector<std::string> &args = std::vector<std::string>());
     bool pq_transfer(const std::vector<std::string> &args);
     bool pq_prepare(const std::vector<std::string> &args);
@@ -151,7 +153,8 @@ namespace CryptoNote
     // index). `subaddrIndexT` receives that T (0 for the first two). Returns false
     // if no form resolves.
     bool resolvePqRecipient(const std::string& s, CryptoPQ::KemPublicKey& viewPub,
-                            CryptoPQ::DsaPublicKey& spendPub, uint64_t& subaddrIndexT);
+                            CryptoPQ::DsaPublicKey& spendPub, uint64_t& subaddrIndexT,
+                            CryptoNote::PqPolicyRecipient* policy = nullptr);
 
     std::string get_formatted_wallet_keys();
 

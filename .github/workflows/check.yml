@@ -96,6 +96,15 @@ jobs:
           #   XiProofTests          the xi-proof library: frozen proofs reproduced by
           #                         every field code. Also run by every platform job
           #                         below, because nodes must agree on each proof
+          #   PqSlhDsaTests         SLH-DSA-SHAKE-192s against ACVP vectors, and the
+          #                         vendored code's sizes and parameter set
+          #   PqPolicyTests         SINGLE policy bytes, policyHash, recovery-key
+          #                         derivation, nullifier v2 and transcript v3 pins
+          #   PqSingleTests         the rescue fork's migration destination: one
+          #                         activation height, policy inputs and outputs,
+          #                         RECOVERY_ONLY never refusing an all-SINGLE spend,
+          #                         no xi-proof on a policy input, address v2, and
+          #                         the wallet's rescue, pause-window and ledger paths
           #
           # DISCRETE_BOOST_PREFER_MODULE: see the PoW KAT job -- Ubuntu's apt Boost
           # advertises a CMake config package whose static libraries mislink.
@@ -111,12 +120,13 @@ jobs:
             --target PqGroupedAuthTests PqValidationTests PqTxBuilderTests PqSenderTests PqDeriveTests \
                      PqChainTests PqDaemonTrustTests PqPaymentProofTests PqDomainsTests \
                      PqSuitesTests PqRescueTests PqXiRecoveryTests XiProofTests PqMinerKeyTests UnitTests \
+                     PqSlhDsaTests PqPolicyTests PqSingleTests \
             -- -j"$(nproc)"
 
           # PqWalletSyncE2E is a filtered run of the UnitTests binary, so it needs
           # no target of its own.
           ctest --test-dir build/security -C Release --output-on-failure \
-            -R '^(PqGroupedAuthTests|PqValidationTests|PqTxBuilderTests|PqSenderTests|PqDeriveTests|PqChainTests|PqDaemonTrustTests|PqPaymentProofTests|PqDomainsTests|PqSuitesTests|PqRescueTests|PqXiRecoveryTests|XiProofTests|PqMinerKeyTests|SynchronizationActivityTests|UnitTests|PqWalletSyncE2E)$'
+            -R '^(PqGroupedAuthTests|PqValidationTests|PqTxBuilderTests|PqSenderTests|PqDeriveTests|PqChainTests|PqDaemonTrustTests|PqPaymentProofTests|PqDomainsTests|PqSuitesTests|PqRescueTests|PqXiRecoveryTests|XiProofTests|PqMinerKeyTests|PqSlhDsaTests|PqPolicyTests|PqSingleTests|SynchronizationActivityTests|UnitTests|PqWalletSyncE2E)$'
 
       - name: Check the generated xi-proof tables against faest-ref
         run: python3 external/xi_faest/generated/regenerate.py --check

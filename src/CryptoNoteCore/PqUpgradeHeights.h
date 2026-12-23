@@ -21,6 +21,10 @@ struct PqUpgradeHeights {
   // valid once the activation is parameters::PQ_RECOVERY_ACTIVATION_DEPTH deep.
   // Unscheduled on every network; a drill sets it explicitly.
   uint32_t recoveryOnly = 0xFFFFFFFFu;
+  // SINGLE policy outputs (parameters::PQ_SINGLE_HEIGHT): from this height an
+  // input may spend an output committed to a SINGLE policy, signed with
+  // SLH-DSA-SHAKE-192s over transcript v3. Never below groupedAuth.
+  uint32_t single       = 0xFFFFFFFFu;
 };
 
 }  // namespace CryptoNote

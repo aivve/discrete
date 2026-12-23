@@ -23,6 +23,7 @@
 #include "INode.h"
 #include "crypto_pq/PqKem.h"
 #include "crypto_pq/PqDsa.h"
+#include "crypto_pq/PqHash.h"
 
 // The single recipient-string resolver shared by every front-end (simplewallet,
 // greenwallet, walletd). It turns a user-supplied destination into the view+spend
@@ -48,11 +49,24 @@ namespace CryptoNote {
 // user. Raw addresses carry both keys and are always accepted.
 extern const char* const kUntrustedResolverMessage;
 
+// An address v2 (spec 6.3) names a SINGLE spend policy instead of an ML-DSA spend
+// key: such a recipient is paid with toPolicy and its policyHash, and has no
+// spendPub (left zeroed). Callers that can pay a policy pass `policy`; a caller
+// that cannot (message verification, which needs an ML-DSA key) leaves it null and
+// an address v2 is refused with a message saying so.
+struct PqPolicyRecipient {
+  bool toPolicy = false;
+  CryptoPQ::Hash256 policyHash{};
+};
+
+extern const char* const kPolicyAddressNotAcceptedMessage;
+
 bool resolvePqRecipient(INode& node, bool testnet, const std::string& s,
                         CryptoPQ::KemPublicKey& viewPub,
                         CryptoPQ::DsaPublicKey& spendPub,
                         uint64_t& subaddrIndexT,
-                        std::string* error = nullptr);
+                        std::string* error = nullptr,
+                        PqPolicyRecipient* policy = nullptr);
 
 // ---------------------------------------------------------------------------
 // The other direction: publishing OUR OWN account number.
