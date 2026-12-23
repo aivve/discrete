@@ -49,6 +49,8 @@ add_executable(PqPrimitivesTests test_pq_primitives.cpp)
 add_executable(PqDomainsTests test_pq_domains.cpp)
 add_executable(PqDeriveTests test_pq_derive.cpp)
 add_executable(PqSuitesTests test_pq_suites.cpp)
+add_executable(PqSlhDsaTests test_pq_slh_dsa.cpp)
+add_executable(PqPolicyTests test_pq_policy.cpp)
 add_executable(PqRescueTests test_pq_rescue.cpp)
 add_executable(PqSeedAddressTests test_pq_seed_address.cpp)
 add_executable(PqExtraTests test_pq_extra.cpp)
@@ -94,6 +96,9 @@ target_link_libraries(PqPrimitivesTests CryptoPq gtest ${Boost_LIBRARIES})
 target_link_libraries(PqDomainsTests CryptoNoteCore Serialization System Logging Common Crypto CryptoPq gtest ${Boost_LIBRARIES})
 target_link_libraries(PqDeriveTests CryptoPq gtest ${Boost_LIBRARIES})
 target_link_libraries(PqSuitesTests CryptoPq gtest ${Boost_LIBRARIES})
+target_link_libraries(PqSlhDsaTests CryptoPq SlhDsa gtest ${Boost_LIBRARIES})
+target_compile_definitions(PqSlhDsaTests PRIVATE DISCRETE_TEST_VECTORS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/vectors")
+target_link_libraries(PqPolicyTests CryptoPq gtest ${Boost_LIBRARIES})
 target_link_libraries(PqRescueTests CryptoNoteCore Serialization System Logging Common Crypto CryptoPq gtest ${Boost_LIBRARIES})
 target_link_libraries(PqSeedAddressTests CryptoPq gtest ${Boost_LIBRARIES})
 target_link_libraries(PqExtraTests CryptoNoteCore Serialization System Logging Common Crypto gtest ${Boost_LIBRARIES})
@@ -194,6 +199,8 @@ set_property(TARGET
   PqDomainsTests
   PqDeriveTests
   PqSuitesTests
+  PqSlhDsaTests
+  PqPolicyTests
   PqRescueTests
   PqSeedAddressTests
   PqExtraTests
@@ -234,6 +241,8 @@ set_property(TARGET PqPrimitivesTests PROPERTY OUTPUT_NAME "pq_primitives_tests"
 set_property(TARGET PqDomainsTests PROPERTY OUTPUT_NAME "pq_domains_tests")
 set_property(TARGET PqDeriveTests PROPERTY OUTPUT_NAME "pq_derive_tests")
 set_property(TARGET PqSuitesTests PROPERTY OUTPUT_NAME "pq_suites_tests")
+set_property(TARGET PqSlhDsaTests PROPERTY OUTPUT_NAME "pq_slh_dsa_tests")
+set_property(TARGET PqPolicyTests PROPERTY OUTPUT_NAME "pq_policy_tests")
 set_property(TARGET PqRescueTests PROPERTY OUTPUT_NAME "pq_rescue_tests")
 set_property(TARGET PqSeedAddressTests PROPERTY OUTPUT_NAME "pq_seed_address_tests")
 set_property(TARGET PqExtraTests PROPERTY OUTPUT_NAME "pq_extra_tests")
@@ -281,6 +290,8 @@ add_test(PqPrimitivesTests pq_primitives_tests)
 add_test(PqDomainsTests pq_domains_tests)
 add_test(PqDeriveTests pq_derive_tests)
 add_test(PqSuitesTests pq_suites_tests)
+add_test(PqSlhDsaTests pq_slh_dsa_tests)
+add_test(PqPolicyTests pq_policy_tests)
 add_test(PqRescueTests pq_rescue_tests)
 add_test(PqSeedAddressTests pq_seed_address_tests)
 add_test(PqExtraTests pq_extra_tests)

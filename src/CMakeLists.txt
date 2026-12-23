@@ -77,6 +77,8 @@ target_include_directories(CryptoPq PUBLIC
 # optional: a node without it would reject every recovery spend.
 add_subdirectory("${CMAKE_SOURCE_DIR}/external/xi_faest" "${CMAKE_BINARY_DIR}/external/xi_faest")
 target_link_libraries(CryptoPq PRIVATE XiFaest)
+# SLH-DSA-SHAKE-192s (suite 0x0101): the SINGLE rescue destination.
+target_link_libraries(CryptoPq PRIVATE SlhDsa)
 add_library(CryptoNoteCore ${CryptoNoteCore})
 # CryptoPq provides PQ derivations (nullifiers) used by consensus state.
 target_link_libraries(CryptoNoteCore PUBLIC Checkpoints CryptoPq ${LMDB_LIBRARY})

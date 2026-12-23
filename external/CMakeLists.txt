@@ -65,7 +65,11 @@ add_subdirectory(liboqs)
 # public domain. See external/chacha20poly1305/UPSTREAM.md.
 add_subdirectory(chacha20poly1305)
 
-set_property(TARGET lmdb upnpc-static gtest gtest_main oqs chacha20poly1305 PROPERTY FOLDER "external")
+# SLH-DSA-SHAKE-192s (FIPS 205), ISC — suite 0x0101 for SINGLE rescue
+# destinations. See external/slh_dsa/UPSTREAM.md.
+add_subdirectory(slh_dsa)
+
+set_property(TARGET lmdb upnpc-static gtest gtest_main oqs chacha20poly1305 SlhDsa PROPERTY FOLDER "external")
 
 if(MSVC)
   if (STATIC)
