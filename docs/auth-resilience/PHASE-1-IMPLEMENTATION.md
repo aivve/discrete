@@ -66,9 +66,13 @@ on SLH-DSA are not needed for recovery to work.
    50 ms, so the portable code (32-bit and unusual CPUs) misses it, and so does NEON on
    the CI's ARM runner (68 ms). A full block of `MAX_XI_PROOFS_PER_BLOCK` (20) proofs takes
    about 0.13 s to verify on AVX2, 1 s on SSE2 and 1.4-2 s on NEON or the portable code.
-5. **Reorgs.** A reorg that removes the canary block is tested (the activation goes away,
-   the normal path reopens). A reorg across a scheduled activation height is not tested
-   separately; it uses the same height check on every block.
+5. **Reorgs and restart.** The canary drill removes the canary block and verifies
+   that the normal path reopens. Its canary state is checked after database reopens
+   with the trigger active, removed and reapplied, and after a confirmed recovery
+   transfer. The scheduled-recovery drill replaces branches
+   across RECOVERY_ONLY and the first recovery height, reconfirms the removed
+   recovery spend, and reopens the database with its tip, schedule and confirmation
+   intact. These are synthetic-chain tests through live Core objects.
 
 ## License
 

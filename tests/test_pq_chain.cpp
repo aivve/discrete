@@ -48,6 +48,7 @@
 #include <filesystem>
 #include <iostream>
 #include <list>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -1780,12 +1781,13 @@ bool runGroupedAuthGate(uint32_t activationHeight) {
 }
 
 // Auth-resilience RECOVERY drill (DISCRETE-AUTH-SPEC-001 v0.6, section 8) on a
-// live Core with forced activation: delivery v2 and transcript v2 at 13,
+// live Core using the version-1 ruleset: delivery v2 and transcript v2 at 13,
 // RECOVERY_ONLY at 20, so recovery spends become valid at 20 + K = 40. Walks the
 // boundaries in spec 8.4: a normal spend before activation, the normal path
 // refused from 20 (pool and block), a recovery spend refused at 20 and at
 // 39 = K - 1, admitted and mined at 40, a double spend refused, and a proof
-// moved into another transaction refused.
+// moved into another transaction refused. Shallow reorgs cross both scheduled
+// boundaries, and the reconfirmed recovery spend survives a restart.
 bool runRecoveryDrill() {
   using namespace CryptoNote;
   Logging::ConsoleLogger logger(Logging::ERROR);
@@ -1793,8 +1795,6 @@ bool runRecoveryDrill() {
   const uint32_t kFirstRecovery = kRecoveryOnly + parameters::PQ_RECOVERY_ACTIVATION_DEPTH;
   const Currency currency = CurrencyBuilder(logger)
       .testnet(true)
-      .upgradeHeightV2(1).upgradeHeightV3(1).upgradeHeightV4(1)
-      .upgradeHeightV5(11).upgradeHeightV6(12)
       .pqDeliveryV2Height(13)
       .pqTranscriptV2Height(13)
       .pqRecoveryOnlyHeight(kRecoveryOnly)
@@ -1804,10 +1804,14 @@ bool runRecoveryDrill() {
   std::filesystem::remove_all(dataDir, ec);
   std::filesystem::create_directories(dataDir, ec);
   System::Dispatcher dispatcher;
-  Core core(currency, nullptr, logger, dispatcher);
+  auto initialCore = std::make_unique<Core>(currency, nullptr, logger, dispatcher);
+  Core& core = *initialCore;
   CoreConfig config; config.configFolder = dataDir.string();
   MinerConfig minerConfig;
   if (!expect(core.init(config, minerConfig, false), "recovery: init")) return false;
+  Crypto::Hash recoveredTxId{};
+  Crypto::Hash expectedTip{};
+  uint32_t recoveredAt = 0;
   bool ok = [&]() {
     test_generator gen(currency);
     gen.setBlockchain(&core.get_blockchain_storage());
@@ -1824,6 +1828,27 @@ bool runRecoveryDrill() {
         ts += step;
       }
       return true;
+    };
+    auto switchToEmptyBranch = [&](uint32_t first, uint32_t last) {
+      Crypto::Hash parent = core.getBlockIdByHeight(first - 1);
+      block_verification_context bvc{};
+      for (uint32_t height = first; height <= last; ++height) {
+        const uint64_t generated = gen.getAlreadyGeneratedCoins(parent);
+        std::vector<size_t> sizes;
+        gen.getLastNBlockSizes(sizes, parent, currency.rewardBlocksWindow());
+        gen.defaultMajorVersion = core.getBlockMajorVersionForHeight(height);
+        Block alternative;
+        if (!gen.constructBlock(alternative, height, parent, miner, ts, generated, sizes, {})) return false;
+        ts += step;
+        const Difficulty difficulty = core.get_blockchain_storage().getDifficultyForNextBlock(parent);
+        if (difficulty > 1) fillNonce(alternative, difficulty, &core.get_blockchain_storage(), miner);
+        gen.addBlock(alternative, 0, 0, sizes, generated);
+        bvc = {};
+        core.handle_incoming_block(alternative, bvc, false, false);
+        if (bvc.m_verification_failed) return false;
+        parent = get_block_hash(alternative);
+      }
+      return bvc.m_switched_to_alt_chain && core.get_tail_id() == parent;
     };
     if (!expect(mineTo(14), "recovery: fund")) return false;
 
@@ -1886,6 +1911,10 @@ bool runRecoveryDrill() {
     if (!expect(!submit(lateNormal).m_added_to_pool, "recovery: normal spend refused at RECOVERY_ONLY")) return false;
     if (!expect(!mineBlockWithTxs(core, currency, gen, miner, ts, {lateNormal}),
                 "recovery: a block carrying a normal spend is refused")) return false;
+    if (!expect(mineTo(kRecoveryOnly + 1) && switchToEmptyBranch(kRecoveryOnly - 1, kRecoveryOnly + 1),
+                "recovery: alternate branch replaces the scheduled activation block")) return false;
+    if (!expect(core.getPqRecoveryOnlyHeight() == kRecoveryOnly && !submit(lateNormal).m_added_to_pool,
+                "recovery: scheduled activation still applies on the replacement branch")) return false;
 
     // Recovery spends: refused until the activation is K deep.
     const std::vector<PqSpendInput> rescueIns = {coinbaseInput(2), coinbaseInput(3)};
@@ -1914,11 +1943,45 @@ bool runRecoveryDrill() {
     if (!expect(!submit(forged).m_added_to_pool, "recovery: moved proof refused")) return false;
     // The honest one still goes through.
     if (!expect(submit(donor).m_added_to_pool, "recovery: honest spend of another output admitted")) return false;
+
+    recoveredTxId = getObjectHash(early);
+    uint32_t initialHeight = 0;
+    if (!expect(core.getTransactionHeight(recoveredTxId, initialHeight) && initialHeight == kFirstRecovery,
+                "recovery: original confirmation is at K")) return false;
+    if (!expect(switchToEmptyBranch(kFirstRecovery - 1, kFirstRecovery + 1),
+                "recovery: alternate branch replaces the first recovery block")) return false;
+    if (!expect(!core.getTransactionHeight(recoveredTxId, initialHeight),
+                "recovery: removed spend is no longer confirmed")) return false;
+    Transaction pooledRecovery;
+    if (!core.getPoolTransaction(recoveredTxId, pooledRecovery)) {
+      const auto retry = submit(early);
+      if (!expect(retry.m_added_to_pool && !retry.m_verification_failed,
+                  "recovery: removed spend is accepted on retry")) return false;
+    }
+    recoveredAt = core.getCurrentBlockchainHeight();
+    if (!expect(mineBlockWithTxs(core, currency, gen, miner, ts, {early}),
+                "recovery: the same spend is mined on the replacement branch")) return false;
+    expectedTip = core.get_tail_id();
     std::cout << "[PASS] recovery drill: normal path refused from " << kRecoveryOnly
-              << ", recovery refused at K-1, mined at " << kFirstRecovery << std::endl;
+              << ", recovery refused at K-1, mined at " << kFirstRecovery
+              << " and reconfirmed at " << recoveredAt << std::endl;
     return true;
   }();
   core.deinit();
+  initialCore.reset();
+  if (ok) {
+    Core reopened(currency, nullptr, logger, dispatcher);
+    if (expect(reopened.init(config, minerConfig, true), "recovery: reopen existing chain")) {
+      uint32_t persistedHeight = 0;
+      ok = expect(reopened.get_tail_id() == expectedTip && reopened.getPqRecoveryOnlyHeight() == kRecoveryOnly &&
+                      reopened.getTransactionHeight(recoveredTxId, persistedHeight) && persistedHeight == recoveredAt,
+                  "recovery: replacement tip, activation and confirmation survive restart");
+      reopened.deinit();
+      if (ok) std::cout << "[PASS] scheduled recovery reorg and restart" << std::endl;
+    } else {
+      ok = false;
+    }
+  }
   std::filesystem::remove_all(dataDir, ec);
   return ok;
 }
@@ -1937,8 +2000,6 @@ bool runCanaryDrill() {
   const uint32_t K = parameters::PQ_RECOVERY_ACTIVATION_DEPTH;
   const Currency currency = CurrencyBuilder(logger)
       .testnet(true)
-      .upgradeHeightV2(1).upgradeHeightV3(1).upgradeHeightV4(1)
-      .upgradeHeightV5(11).upgradeHeightV6(12)
       .pqDeliveryV2Height(13)
       .pqTranscriptV2Height(13)
       .pqCanaryHeight(kArmed)
@@ -1970,35 +2031,48 @@ bool runCanaryDrill() {
   std::filesystem::remove_all(dataDir, ec);
   std::filesystem::create_directories(dataDir, ec);
   System::Dispatcher dispatcher;
-  Core core(currency, nullptr, logger, dispatcher);
+  auto core = std::make_unique<Core>(currency, nullptr, logger, dispatcher);
   CoreConfig config; config.configFolder = dataDir.string();
   MinerConfig minerConfig;
-  if (!expect(core.init(config, minerConfig, false), "canary: init")) return false;
+  if (!expect(core->init(config, minerConfig, false), "canary: init")) return false;
   bool ok = [&]() {
     test_generator gen(currency);
-    gen.setBlockchain(&core.get_blockchain_storage());
+    gen.setBlockchain(&core->get_blockchain_storage());
+    auto reopenCore = [&](const std::string& checkpoint) {
+      const auto tip = core->get_tail_id();
+      const auto height = core->getCurrentBlockchainHeight();
+      core->deinit();
+      core.reset();
+      core = std::make_unique<Core>(currency, nullptr, logger, dispatcher);
+      if (!expect(core->init(config, minerConfig, true), "canary: reopen at " + checkpoint)) return false;
+      gen.setBlockchain(&core->get_blockchain_storage());
+      if (!expect(core->get_tail_id() == tip && core->getCurrentBlockchainHeight() == height,
+                  "canary: persisted tip at " + checkpoint)) return false;
+      std::cout << "[PASS] canary database reopen at " << checkpoint << std::endl;
+      return true;
+    };
     AccountBase miner; miner.generate();
     Block genesis;
-    if (!expect(core.getBlockByHash(core.getBlockIdByHeight(0), genesis), "canary: genesis")) return false;
+    if (!expect(core->getBlockByHash(core->getBlockIdByHeight(0), genesis), "canary: genesis")) return false;
     std::vector<size_t> genesisSizes;
     gen.addBlock(genesis, 0, 0, genesisSizes, 0);
     uint64_t ts = static_cast<uint64_t>(std::time(nullptr)) - 86400 * 2;
     const uint64_t step = currency.difficultyTarget() * 10;
     auto mineTo = [&](uint32_t height) {
-      while (core.getCurrentBlockchainHeight() < height) {
-        if (!mineBlock(core, currency, gen, miner, ts)) return false;
+      while (core->getCurrentBlockchainHeight() < height) {
+        if (!mineBlock(*core, currency, gen, miner, ts)) return false;
         ts += step;
       }
       return true;
     };
     auto mineWith = [&](const Transaction& tx) {
-      const bool mined = mineBlockWithTxs(core, currency, gen, miner, ts, {tx});
+      const bool mined = mineBlockWithTxs(*core, currency, gen, miner, ts, {tx});
       ts += step;
       return mined;
     };
     auto coinbaseInput = [&](uint32_t height) {
       Block b;
-      core.getBlockByHash(core.getBlockIdByHeight(height), b);
+      core->getBlockByHash(core->getBlockIdByHeight(height), b);
       PqSpendInput in{};
       in.prevTxid = getObjectHash(b.baseTransaction);
       in.amount = b.baseTransaction.outputs.at(0).amount;
@@ -2010,8 +2084,8 @@ bool runCanaryDrill() {
       Transaction tx;
       tx_verification_context tvc{};
       if (!fromBinaryArray(tx, blob)) return tvc;
-      core.handleIncomingTransaction(tx, getObjectHash(tx), blob.size(), tvc, false,
-                                     core.getCurrentBlockchainHeight());
+      core->handleIncomingTransaction(tx, getObjectHash(tx), blob.size(), tvc, false,
+                                     core->getCurrentBlockchainHeight());
       return tvc;
     };
     PqSigningContext normal;
@@ -2080,51 +2154,64 @@ bool runCanaryDrill() {
     const Transaction earlyCanary = canarySpend(canaryOuts[0]);
     if (!expect(submit(earlyCanary).m_added_to_pool, "canary: spend below the arming height admitted")) return false;
     if (!expect(mineWith(earlyCanary), "canary: spend below the arming height mined")) return false;
-    if (!expect(core.getPqCanaryTriggerHeight() == 0xFFFFFFFFu && core.getPqRecoveryOnlyHeight() == 0xFFFFFFFFu,
+    if (!expect(core->getPqCanaryTriggerHeight() == 0xFFFFFFFFu && core->getPqRecoveryOnlyHeight() == 0xFFFFFFFFu,
                 "canary: no trigger below the arming height")) return false;
     const Transaction payUser = normalSpend(coinbaseInput(2), true);
     if (!expect(submit(payUser).m_added_to_pool && mineWith(payUser), "canary: normal path still open")) return false;
 
     // Armed: the first canary spend switches the chain.
     if (!expect(mineTo(kArmed + 1), "canary: reach arming")) return false;
-    const uint32_t T = core.getCurrentBlockchainHeight();
+    const uint32_t T = core->getCurrentBlockchainHeight();
     const Transaction breakTx = canarySpend(canaryOuts[1]);
     if (!expect(submit(breakTx).m_added_to_pool && mineWith(breakTx), "canary: armed canary spend mined")) return false;
-    if (!expect(core.getPqCanaryTriggerHeight() == T && core.getPqRecoveryOnlyHeight() == T + 1,
+    if (!expect(core->getPqCanaryTriggerHeight() == T && core->getPqRecoveryOnlyHeight() == T + 1,
                 "canary: RECOVERY_ONLY from the next height")) return false;
     const Transaction lateNormal = normalSpend(coinbaseInput(3), false);
     if (!expect(!submit(lateNormal).m_added_to_pool, "canary: normal spend refused after the trigger")) return false;
     if (!expect(!mineWith(lateNormal), "canary: block with a normal spend refused after the trigger")) return false;
 
+    if (!expect(reopenCore("active trigger") && core->getPqCanaryTriggerHeight() == T &&
+                    core->getPqRecoveryOnlyHeight() == T + 1,
+                "canary: active trigger survives reopen")) return false;
+    if (!expect(!submit(lateNormal).m_added_to_pool && !mineWith(lateNormal),
+                "canary: normal path stays closed after reopen")) return false;
+
     // A reorg that drops the canary block drops the activation with it: a
     // longer branch from T - 1 without the canary spend.
     {
-      Crypto::Hash parent = core.getBlockIdByHeight(T - 1);
+      Crypto::Hash parent = core->getBlockIdByHeight(T - 1);
       block_verification_context last{};
       for (uint32_t h = T; h <= T + 1; ++h) {
         uint64_t generated = gen.getAlreadyGeneratedCoins(parent);
         std::vector<size_t> sizes;
         gen.getLastNBlockSizes(sizes, parent, currency.rewardBlocksWindow());
-        gen.defaultMajorVersion = core.getBlockMajorVersionForHeight(h);
+        gen.defaultMajorVersion = core->getBlockMajorVersionForHeight(h);
         Block blk;
         if (!expect(gen.constructBlock(blk, h, parent, miner, ts, generated, sizes, {}), "canary: build branch")) return false;
         ts += step;
-        const Difficulty diff = core.get_blockchain_storage().getDifficultyForNextBlock(parent);
-        if (diff > 1) fillNonce(blk, diff, &core.get_blockchain_storage(), miner);
+        const Difficulty diff = core->get_blockchain_storage().getDifficultyForNextBlock(parent);
+        if (diff > 1) fillNonce(blk, diff, &core->get_blockchain_storage(), miner);
         gen.addBlock(blk, 0, 0, sizes, generated);
         last = block_verification_context{};
-        core.handle_incoming_block(blk, last, false, false);
+        core->handle_incoming_block(blk, last, false, false);
         parent = get_block_hash(blk);
       }
       if (!expect(last.m_switched_to_alt_chain && !last.m_verification_failed, "canary: branch without the canary wins")) return false;
     }
-    if (!expect(core.getPqCanaryTriggerHeight() == 0xFFFFFFFFu && core.getPqRecoveryOnlyHeight() == 0xFFFFFFFFu,
+    if (!expect(core->getPqCanaryTriggerHeight() == 0xFFFFFFFFu && core->getPqRecoveryOnlyHeight() == 0xFFFFFFFFu,
                 "canary: reorg removes the trigger")) return false;
-    if (!expect(submit(lateNormal).m_added_to_pool, "canary: normal path reopens after the reorg")) return false;
-    const uint32_t T2 = core.getCurrentBlockchainHeight();
+    if (!expect(reopenCore("removed trigger") && core->getPqCanaryTriggerHeight() == 0xFFFFFFFFu &&
+                    core->getPqRecoveryOnlyHeight() == 0xFFFFFFFFu,
+                "canary: removed trigger stays absent after reopen")) return false;
+    if (!expect(submit(lateNormal).m_added_to_pool, "canary: normal path reopens after the reorg and reopen")) return false;
+    const uint32_t T2 = core->getCurrentBlockchainHeight();
     if (!expect(mineWith(breakTx), "canary: canary spend mined again")) return false;
-    if (!expect(core.getPqCanaryTriggerHeight() == T2, "canary: trigger re-applied")) return false;
+    if (!expect(core->getPqCanaryTriggerHeight() == T2, "canary: trigger re-applied")) return false;
     if (!expect(!mineWith(lateNormal), "canary: normal spend refused again")) return false;
+
+    if (!expect(reopenCore("reapplied trigger") && core->getPqCanaryTriggerHeight() == T2 &&
+                    core->getPqRecoveryOnlyHeight() == T2 + 1 && !submit(lateNormal).m_added_to_pool,
+                "canary: reapplied trigger and spending pause survive reopen")) return false;
 
     // Recovery spends: closed until the activation is K deep.
     std::vector<PqRecoveryAuth> auth(2);
@@ -2151,10 +2238,10 @@ bool runCanaryDrill() {
     PqSendRequest req;
     req.recipients.push_back(PqSendOutput{miner.pqViewPk(), miner.pqSpendPk(), userIn.amount / 2});
     req.genesisId = chainId;
-    req.signingHeight = core.getCurrentBlockchainHeight();
+    req.signingHeight = core->getCurrentBlockchainHeight();
     req.deliveryV2Height = currency.pqDeliveryV2Height();
     req.upgradeHeights = currency.pqUpgradeHeights();
-    req.upgradeHeights.recoveryOnly = core.getPqRecoveryOnlyHeight();
+    req.upgradeHeights.recoveryOnly = core->getPqRecoveryOnlyHeight();
     req.scheme = PqDepositScheme::SingleKeyIndex;
     const PqSendResult transfer = buildPqSend({userIn}, user, req);
     if (!expect(transfer.tx.txType == TX_PQ_RECOVERY && transfer.tx.pqXiProofs.size() == 1 &&
@@ -2165,12 +2252,21 @@ bool runCanaryDrill() {
     if (!expect(sent.m_added_to_pool && !sent.m_verification_failed && mineWith(transfer.tx),
                 "canary: wallet recovery transfer admitted and mined")) return false;
 
+    const auto transferId = getObjectHash(transfer.tx);
+    const uint32_t transferHeight = core->getCurrentBlockchainHeight() - 1;
+    uint32_t persistedHeight = 0;
+    if (!expect(reopenCore("confirmed recovery") && core->getPqCanaryTriggerHeight() == T2 &&
+                    core->getPqRecoveryOnlyHeight() == T2 + 1 &&
+                    core->getTransactionHeight(transferId, persistedHeight) && persistedHeight == transferHeight,
+                "canary: recovery confirmation and trigger survive reopen")) return false;
+
     std::cout << "[PASS] canary drill: no effect below " << kArmed << ", trigger at " << T
               << " reverted by a reorg and re-applied at " << T2 << ", recovery at " << T2 + 1 + K
               << ", wallet transfer as a recovery transaction" << std::endl;
     return true;
   }();
-  core.deinit();
+  core->deinit();
+  core.reset();
   std::filesystem::remove_all(dataDir, ec);
   return ok;
 }
@@ -2404,15 +2500,23 @@ bool runCoinbaseOutputMaturity() {
   return ok;
 }
 
-int main() {
-  if (!runRecoveryDrill()) {
+int main(int argc, char** argv) {
+  const bool recoveryOnly = argc == 2 && std::strcmp(argv[1], "--scheduled-recovery-only") == 0;
+  const bool canaryOnly = argc == 2 && std::string(argv[1]) == "--canary-only";
+  if (argc > 1 && !recoveryOnly && !canaryOnly) {
+    std::cerr << "Usage: pq_chain_tests [--scheduled-recovery-only|--canary-only]" << std::endl;
+    return 2;
+  }
+  if (!canaryOnly && !runRecoveryDrill()) {
     std::cerr << "[FAIL] PQ auth-resilience recovery drill" << std::endl;
     return 1;
   }
+  if (recoveryOnly) return 0;
   if (!runCanaryDrill()) {
     std::cerr << "[FAIL] PQ auth-resilience canary drill" << std::endl;
     return 1;
   }
+  if (canaryOnly) return 0;
   if (!runDeliveryV2HistoricalSpend()) return 1;
   if (!runGroupedAuthGate(0)) {
     std::cerr << "[FAIL] PQ grouped-authorization activation gate test" << std::endl;
