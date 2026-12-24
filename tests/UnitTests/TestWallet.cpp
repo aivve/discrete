@@ -57,6 +57,7 @@
 #include "Wallet/PqSender.h"
 #include "Wallet/WalletLedger.h"
 #include "crypto_pq/PqPolicy.h"
+#include "crypto_pq/PqScan.h"
 #include "CryptoNoteConfig.h"
 #include "crypto_pq/PqAead.h"
 #include "crypto_pq/PqOutputBuilder.h"
@@ -1138,6 +1139,150 @@ TEST(PqWalletIntegration, AggregatedDepositReceivesAndSpends) {
   EXPECT_LT(wallet.getActualBalance(), 800000u - 300000u);  // < change ceiling (fee paid)
 
   wallet.shutdown();
+  boost::filesystem::remove(path);
+}
+
+// Recovery mode, straight through WalletGreen (no WalletService, so no recipient
+// labels are passed in): a spend from a deposit with that deposit as the change
+// address puts no change on a legacy commitment. The change goes to the wallet's
+// own SINGLE, routed back to the same deposit, on the prepare and relay paths; the
+// sent-payment record names the payee by its address v2; the ledger keeps the
+// change on that deposit across a rescan, and a reopened wallet spends it as
+// SINGLE at once (no coinbase-maturity hold on a restored SINGLE output).
+TEST(PqWalletIntegration, RecoveryModeDirectSendKeepsDepositChangeOnSingle) {
+  System::Dispatcher dispatcher;
+  Logging::ConsoleLogger logger(Logging::ERROR);
+  const uint32_t recoveryOnly = 3;
+  CryptoNote::Currency currency = CryptoNote::CurrencyBuilder(logger)
+      .testnet(true)
+      .upgradeHeightV2(1).upgradeHeightV3(1).upgradeHeightV4(1)
+      .upgradeHeightV5(1000000).upgradeHeightV6(1000000)
+      .pqRescueForkHeight(1)
+      .pqRecoveryOnlyHeight(recoveryOnly)
+      .currency();
+  TestBlockchainGenerator generator(currency);
+  INodeTrivialRefreshStub node(generator);
+  CryptoNote::WalletGreen wallet(dispatcher, currency, node, logger);
+
+  const std::string path = "pq_recovery_change.wallet";
+  boost::filesystem::remove(path);
+  wallet.initialize(path, "pass");
+  wallet.createAddress();
+  Crypto::SecretKey spend = wallet.getAddressSpendKey(0).secretKey;
+  CryptoNote::PqWalletKeys mine = pqKeysFromWalletSeed(spend);
+  ASSERT_EQ(wallet.reservePqDepositIndex(), 0u);
+  const std::string primaryAddr = wallet.getAddress(0);
+  const std::string depositAddr = wallet.getAddress(1);
+
+  CryptoNote::PqWalletKeys depositRecipient = mine;
+  depositRecipient.spendPub = CryptoPQ::deriveDepositSpendKeys(mine.seedMaster, 0).first;
+  Crypto::SecretKey otherSecret;
+  for (std::size_t i = 0; i < sizeof(otherSecret.data); ++i)
+    otherSecret.data[i] = static_cast<uint8_t>(i * 13 + 9);
+  CryptoNote::PqWalletKeys them = CryptoNote::derivePqWalletKeys(otherSecret);
+
+  CryptoNote::Transaction funding = makePqPayTo(them, depositRecipient, 100000000, 90000000, 0x4d);
+  generator.setTxFee(CryptoNote::getObjectHash(funding), 100000000 - 90000000);
+  generator.addTxToBlockchain(funding);
+  // Past RECOVERY_ONLY and its activation depth: legacy outputs need a xi-proof now.
+  while (node.getLocalBlockCount() <
+         recoveryOnly + CryptoNote::parameters::PQ_RECOVERY_ACTIVATION_DEPTH + 1) {
+    generator.generateEmptyBlocks(1);
+  }
+  node.updateObservers();
+  pumpUntil(dispatcher, wallet, [&]() { return wallet.getActualBalance(depositAddr) == 90000000u; });
+  ASSERT_EQ(wallet.getActualBalance(depositAddr), 90000000u);
+
+  // A v2 (SINGLE) recipient: recovery mode pays only those.
+  CryptoPQ::SeedMaster payeeSeed{};
+  for (std::size_t i = 0; i < payeeSeed.size(); ++i) payeeSeed[i] = static_cast<uint8_t>(i * 5 + 1);
+  CryptoNote::PqSendOutput payee{CryptoPQ::deriveViewKeys(payeeSeed).first, CryptoPQ::DsaPublicKey{}, 1000000};
+  payee.toPolicy = true;
+  payee.recipientPolicyHash = CryptoPQ::singlePolicyHash(payeeSeed);
+
+  // Count the outputs of `tx` this wallet owns, on SINGLE (`policy`) or legacy keys.
+  CryptoPQ::PqScanKeys scan = CryptoNote::pqScanKeys(mine);
+  scan.hasPolicy = true;
+  scan.policyHash = CryptoPQ::singlePolicyHash(mine.seedMaster);
+  CryptoPQ::PqScanKeys depositScan = scan;
+  depositScan.spendPub = depositRecipient.spendPub;
+  auto owned = [&](const CryptoNote::Transaction& tx, bool policy) {
+    const CryptoPQ::Hash256 ih = CryptoNote::pqTransactionInputsHash(tx);
+    std::size_t n = 0;
+    for (uint32_t i = 0; i < tx.outputs.size(); ++i) {
+      const auto& po = boost::get<CryptoNote::PqOutput>(tx.outputs[i].target);
+      CryptoPQ::PqScanOutput so;
+      so.outputIndex = i;
+      so.amount = tx.outputs[i].amount;
+      std::memcpy(so.kemCt.data(), po.kemCt.data(), so.kemCt.size());
+      so.encPayload = po.encPayload;
+      std::memcpy(so.spendCommit.data(), po.spendCommit.data, 32);
+      for (const auto* k : {&scan, &depositScan}) {
+        const auto o = CryptoPQ::scanPqOutput(*k, ih, so);
+        if (o && o->policy == policy) { ++n; break; }
+      }
+    }
+    return n;
+  };
+
+  // Prepare path: nothing reserved, and the change is on SINGLE.
+  CryptoNote::PqSendResult prepared = wallet.preparePqTransfer(
+      {payee}, 0, 0, {}, /*sourceAddresses*/ {depositAddr}, /*changeAddress*/ depositAddr);
+  EXPECT_EQ(prepared.tx.txType, CryptoNote::TX_PQ_RECOVERY);
+  ASSERT_GT(prepared.change, 0u);
+  EXPECT_EQ(owned(prepared.tx, false), 0u);
+  EXPECT_EQ(owned(prepared.tx, true), 1u);
+  EXPECT_EQ(wallet.getActualBalance(depositAddr), 90000000u);
+
+  // Relay path: the same rule, and the ledger credits the change to the deposit.
+  node.setNextTransactionToPool();
+  CryptoNote::PqSendResult sent = wallet.sendPqTransfer(
+      {payee}, 0, 0, {}, /*sourceAddresses*/ {depositAddr}, /*changeAddress*/ depositAddr);
+  EXPECT_EQ(sent.tx.txType, CryptoNote::TX_PQ_RECOVERY);
+  ASSERT_GT(sent.change, 0u);
+  EXPECT_EQ(owned(sent.tx, false), 0u);
+  EXPECT_EQ(owned(sent.tx, true), 1u);
+  generator.setTxFee(CryptoNote::getObjectHash(sent.tx), sent.fee);
+  generator.putTxPoolToBlockchain();
+  node.updateObservers();
+  pumpUntil(dispatcher, wallet, [&]() { return wallet.getActualBalance(depositAddr) == sent.change; });
+  EXPECT_EQ(wallet.getActualBalance(depositAddr), sent.change);
+  EXPECT_EQ(wallet.getActualBalance(primaryAddr), 0u);
+  EXPECT_EQ(wallet.getActualBalance(), sent.change);
+
+  // The payee was given as keys, not as a string: its label is its address v2.
+  CryptoNote::SentPaymentRecord record;
+  ASSERT_TRUE(wallet.copyPaymentProofs(CryptoNote::getObjectHash(sent.tx), record));
+  ASSERT_EQ(record.recipients.size(), 1u);
+  EXPECT_EQ(record.recipients[0].address,
+            CryptoNote::encodePqPolicyAddress(CryptoNote::makePqPolicyAddress(
+                CryptoNote::parameters::CRYPTONOTE_PUBLIC_ADDRESS_BASE58_PREFIX,
+                payee.recipientViewPub, payee.recipientPolicyHash),
+                CryptoNote::pqBech32Hrp(true)));
+
+  // A rescan finds the change on SINGLE again, on the same deposit, once.
+  wallet.rescan(0);
+  pumpUntil(dispatcher, wallet, [&]() { return wallet.getActualBalance(depositAddr) == sent.change; });
+  EXPECT_EQ(wallet.getActualBalance(depositAddr), sent.change);
+  EXPECT_EQ(wallet.getActualBalance(primaryAddr), 0u);
+  EXPECT_EQ(wallet.getActualBalance(), sent.change);
+
+  // And a reopened wallet spends it as SINGLE: no xi-proof, nothing reserved twice.
+  wallet.save();
+  wallet.shutdown();
+  {
+    CryptoNote::WalletGreen reloaded(dispatcher, currency, node, logger);
+    ASSERT_NO_THROW(reloaded.load(path, "pass"));
+    // Straight from the restored ledger: a SINGLE output is no reward, so it is
+    // not held back to coinbase maturity once the session-only scan flag is gone.
+    EXPECT_EQ(reloaded.getActualBalance(), sent.change);
+    EXPECT_EQ(reloaded.getActualBalance(depositAddr), sent.change);
+    CryptoNote::PqSendResult again = reloaded.preparePqTransfer({payee});
+    EXPECT_TRUE(again.tx.pqXiProofs.empty());
+    EXPECT_EQ(again.tx.pqPolicySignatures.size(), 1u);
+    EXPECT_EQ(reloaded.getActualBalance(), sent.change);
+    reloaded.shutdown();
+  }
   boost::filesystem::remove(path);
 }
 

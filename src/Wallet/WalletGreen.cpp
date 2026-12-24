@@ -2669,6 +2669,10 @@ PqSendResult WalletGreen::sendPqTransfer(const std::vector<PqSendOutput>& recipi
         throw std::runtime_error("payment-proof final verification failed");
       std::string address;
       if (!recipientAddresses.empty()) address = recipientAddresses[i];
+      else if (recipients[i].toPolicy) address = encodePqPolicyAddress(makePqPolicyAddress(
+          parameters::CRYPTONOTE_PUBLIC_ADDRESS_BASE58_PREFIX,
+          recipients[i].recipientViewPub, recipients[i].recipientPolicyHash),
+          pqBech32Hrp(m_currency.isTestnet()));
       else address = encodePqAddress(makePqAddress(
           parameters::CRYPTONOTE_PUBLIC_ADDRESS_BASE58_PREFIX,
           recipients[i].recipientViewPub, recipients[i].recipientSpendPub),
