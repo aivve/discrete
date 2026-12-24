@@ -2103,9 +2103,16 @@ bool RpcServer::on_check_transaction_proof(
 
   ResolvedRecipient recipient;
   PqAddress address;
+  PqPolicyAddress policyAddress;
   if (decodePqAddress(req.destination_address, m_core.currency().isTestnet(), address)) {
     recipient.viewPub = address.viewPub;
     recipient.spendPub = address.spendPub;
+  } else if (decodePqPolicyAddress(req.destination_address, m_core.currency().isTestnet(),
+                                   policyAddress)) {
+    // An address v2: the proof binds its SINGLE policyHash, not a spend key.
+    recipient.viewPub = policyAddress.viewPub;
+    recipient.policy = true;
+    recipient.policyHash = policyAddress.policyHash;
   } else {
     AccountNumber account;
     uint32_t subaddressIndex = 0;

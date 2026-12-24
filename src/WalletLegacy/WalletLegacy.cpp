@@ -1336,6 +1336,9 @@ PqSendResult WalletLegacy::sendPqTransferWithSeed(
     ResolvedRecipient recipient{recipients[i].recipientViewPub,
                                 recipients[i].recipientSpendPub,
                                 recipients[i].subaddrIndexT};
+    // An address v2 recipient: its proof binds the policyHash, not a spend key.
+    recipient.policy = recipients[i].toPolicy;
+    recipient.policyHash = recipients[i].recipientPolicyHash;
     if (i >= result.proofs.size() ||
         verifyPqPaymentProof(result.proofs[i], req.genesisId, proofTx, recipient) != recipients[i].amount) {
       throw std::runtime_error("payment-proof final verification failed");
@@ -1343,6 +1346,11 @@ PqSendResult WalletLegacy::sendPqTransferWithSeed(
     std::string address;
     if (!recipientAddresses.empty()) {
       address = recipientAddresses[i];
+    } else if (recipients[i].toPolicy) {
+      address = encodePqPolicyAddress(makePqPolicyAddress(
+          parameters::CRYPTONOTE_PUBLIC_ADDRESS_BASE58_PREFIX,
+          recipients[i].recipientViewPub, recipients[i].recipientPolicyHash),
+          pqBech32Hrp(m_currency.isTestnet()));
     } else {
       address = encodePqAddress(makePqAddress(
           parameters::CRYPTONOTE_PUBLIC_ADDRESS_BASE58_PREFIX,

@@ -468,6 +468,10 @@ bool WalletLedger::isSpendable(const PqWalletOutput& o) const {
   // row can originate from a v4-v6 cache that defaulted its coinbase flag.
   const auto* row = historyByTxid(o.txid);
   if (row && row->coinbase) return false;
+  // A coinbase commits to spendCommit(miner key, coinbaseRho), never to a SINGLE
+  // policy, so an output paid to the wallet's SINGLE policy is no reward. The
+  // nullifier test below would not recognize it either (it opens nullifier v2).
+  if (o.single) return true;
   // The historical coinbase scanner always credited the primary bucket,
   // including miner rewards addressed to a derived spend key.
   if (o.depositIndex != PQ_PRIMARY_DEPOSIT) return true;
