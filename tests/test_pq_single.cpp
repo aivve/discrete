@@ -552,7 +552,17 @@ struct WalletFixture {
     return f;
   }
   // Every output of `tx` that this wallet recognizes as paid to its SINGLE policy.
-  std::size_t ownSingleOutputs(const Transaction& tx) const {
+  std::size_t ownSingleOutputs(const Transaction& tx) const { return ownOutputs(tx, true); }
+  // Every output of `tx` that this wallet recognizes as paid to one of its legacy keys.
+  std::size_t ownLegacyOutputs(const Transaction& tx) const { return ownOutputs(tx, false); }
+  // One of this wallet's own legacy addresses, as a front-end builds a change
+  // template for a chosen bucket (deposit index `t`).
+  PqSendOutput ownLegacyAddress(uint64_t t) const {
+    PqSendOutput out{me.viewPub, me.spendPub, 0};
+    out.subaddrIndexT = t;
+    return out;
+  }
+  std::size_t ownOutputs(const Transaction& tx, bool policy) const {
     std::vector<CryptoPQ::InputRef> refs;
     for (const auto& i : tx.inputs) {
       const auto& in = boost::get<PqInput>(i);
@@ -575,7 +585,7 @@ struct WalletFixture {
       so.encPayload = po.encPayload;
       std::memcpy(so.spendCommit.data(), po.spendCommit.data, 32);
       const auto owned = CryptoPQ::scanPqOutput(keys, ih, so);
-      if (owned && owned->policy) ++n;
+      if (owned && owned->policy == policy) ++n;
     }
     return n;
   }
@@ -682,6 +692,52 @@ TEST(PqSingleWallet, RecoveryModeRefusesLegacyDestinationsAndKeepsChangeOnSingle
   EXPECT_TRUE(accepted(b, rc, &why)) << why;
 }
 
+TEST(PqSingleWallet, RescueToOwnLegacyAddressLandsOnSingleAndForeignLegacyIsRefused) {
+  WalletFixture w;
+  const std::vector<Funded> funded = {w.legacy(50000, 93), w.legacy(70000, 94)};
+  PqRescueRequest req;
+  req.genesisId = chain();
+  req.upgradeHeights = forkHeights(kFork, kRecoveryOnly);
+  req.signingHeight = kRecoveryOnly + P::PQ_RECOVERY_ACTIVATION_DEPTH;
+  req.scheme = PqDepositScheme::SingleKeyIndex;
+
+  // The wallet's own legacy address (any bucket) means its own SINGLE.
+  req.hasDestination = true;
+  req.destination = w.ownLegacyAddress(2);
+  const PqRescueResult r = buildPqRescue(spendInputs(funded), w.me, req);
+  ASSERT_EQ(r.transaction.tx.outputs.size(), 1u);
+  EXPECT_EQ(w.ownSingleOutputs(r.transaction.tx), 1u);
+  EXPECT_EQ(w.ownLegacyOutputs(r.transaction.tx), 0u);
+
+  // Someone else's legacy address is refused, as a recovery-mode payment is.
+  req.destination = toLegacy(0);
+  try {
+    buildPqRescue(spendInputs(funded), w.me, req);
+    FAIL() << "a rescue to a foreign legacy address must be refused";
+  } catch (const PqSendError& e) {
+    EXPECT_EQ(e.code, PqSendErrorCode::RecoveryMode);
+  }
+
+  // A v2 (SINGLE) destination is still accepted.
+  req.destination = toPolicy(0);
+  const PqRescueResult v2 = buildPqRescue(spendInputs(funded), w.me, req);
+  EXPECT_EQ(v2.transaction.tx.outputs.size(), 1u);
+}
+
+TEST(PqSingleWallet, RescueCountsInputsLeftPastTheInputCap) {
+  WalletFixture w;
+  std::vector<Funded> funded;
+  for (uint32_t i = 0; i < kMaxRescueInputs + 44; ++i) funded.push_back(w.legacy(10000, 1000 + i));
+  PqRescueRequest req;
+  req.genesisId = chain();
+  req.upgradeHeights = forkHeights(kFork, kRecoveryOnly);
+  req.signingHeight = kRecoveryOnly + P::PQ_RECOVERY_ACTIVATION_DEPTH;
+  req.scheme = PqDepositScheme::SingleKeyIndex;
+  const PqRescueResult r = buildPqRescue(spendInputs(funded), w.me, req);
+  EXPECT_EQ(r.selected.size(), kMaxRescueInputs);
+  EXPECT_EQ(r.remainingInputs, 44u);
+}
+
 TEST(PqSingleWallet, SingleFundsStaySpendableThroughThePauseWithoutProofs) {
   // Dado's drill, wallet half: in the window between RECOVERY_ONLY and recovery
   // activation the legacy path is paused, but SINGLE outputs are spent with
@@ -778,6 +834,21 @@ TEST(PqSingleWallet, LedgerTracksAPolicyOutputFromReceiptToSpendAndAcrossSaveLoa
   const std::vector<PqSpendInput> spendable = reloaded.spendableInputs();
   ASSERT_EQ(spendable.size(), 1u);
   EXPECT_TRUE(spendable[0].single);
+
+  // With the maturity policy on, a reloaded SINGLE output is not mistaken for an
+  // unmatured reward: a coinbase never pays a policy.
+  {
+    Logging::ConsoleLogger quiet(Logging::ERROR);
+    const Currency c = CurrencyBuilder(quiet).testnet(true).pqTranscriptV2Height(50)
+                           .minedMoneyUnlockWindow(10).lockedTxAllowedDeltaBlocks(1).currency();
+    std::stringstream again;
+    ledger.save(again);
+    WalletLedger matured(w.me);
+    matured.setMaturityPolicy(c);
+    matured.load(again);
+    matured.setLastScannedHeight(101);
+    EXPECT_EQ(matured.spendableBalance(), 900000u);
+  }
 
   // Spend it with the seed's SLH-DSA key; the ledger sees nullifier v2 go by.
   const CryptoPQ::SingleKeys mine = CryptoPQ::deriveSingleKeys(w.me.seedMaster);

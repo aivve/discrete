@@ -601,11 +601,11 @@ PqRescueResult buildPqRescue(const std::vector<PqSpendInput>& available,
   std::size_t legacyAvailable = 0;
   for (const auto& in : available) {
     if (in.single) continue;
-    ++legacyAvailable;
+    ++legacyAvailable;  // counted past the input cap, for remainingInputs
+    if (r.selected.size() == kMaxRescueInputs) continue;
     const uint64_t g = keyGroupOf(in, req.scheme);
     const bool known = std::find(groups.begin(), groups.end(), g) != groups.end();
     if (!known && groups.size() == P::MAX_XI_PROOFS_PER_TX) continue;
-    if (r.selected.size() == kMaxRescueInputs) break;
     if (!known) groups.push_back(g);
     r.selected.push_back(in);
   }
@@ -640,6 +640,18 @@ PqRescueResult buildPqRescue(const std::vector<PqSpendInput>& available,
                                  ? req.destination
                                  : singleActive ? ownSingleDestination(keys)
                                                 : PqSendOutput{keys.viewPub, keys.spendPub, 0, 0, 0};
+  // Once SINGLE is active a rescue never lands on a legacy commitment (spec 12.3):
+  // one of the wallet's own legacy addresses (the view key is shared by all of
+  // them) means its own SINGLE, and anyone else's legacy address is refused, as an
+  // ordinary payment in recovery mode is.
+  if (singleActive && !destination.toPolicy) {
+    if (destination.recipientViewPub != keys.viewPub) {
+      throw PqSendError(PqSendErrorCode::RecoveryMode,
+                        "the network is in recovery mode: rescue to the recipient's v2 (SINGLE) "
+                        "address; rescues to legacy addresses are refused");
+    }
+    destination = ownSingleDestination(keys);
+  }
   if (destination.toPolicy && !singleActive) {
     throw PqSendError(PqSendErrorCode::RecoveryMode,
                       "v2 (SINGLE) addresses cannot be paid before the rescue fork activates");
