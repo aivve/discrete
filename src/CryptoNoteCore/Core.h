@@ -200,6 +200,7 @@ namespace CryptoNote {
      virtual bool getCanonicalAccountRegistrationsCount(uint64_t& count) override;
      virtual uint32_t getPqCanaryTriggerHeight() override;
      virtual uint32_t getPqRecoveryOnlyHeight() override;
+     virtual uint32_t getPqSingleHeight() override;
 
      // PQ account registry (backed by the blockchain; declared on ICore so an
      // in-process node can reach it through the ICore& it holds).

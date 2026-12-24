@@ -1323,7 +1323,8 @@ std::error_code WalletService::getAddressesCount(size_t& addressesCount) {
   return std::error_code();
 }
 
-std::error_code WalletService::getPqAddress(std::string& pqAddress, bool& pqEnabled) {
+std::error_code WalletService::getPqAddress(std::string& pqAddress, bool& pqEnabled,
+                                            std::string* singleAddress) {
   try {
     System::EventLock lk(readyEvent);
     logger(Logging::DEBUGGING) << "Getting address";
@@ -1337,6 +1338,9 @@ std::error_code WalletService::getPqAddress(std::string& pqAddress, bool& pqEnab
     }
     pqEnabled = greenWallet->pqEnabled();
     pqAddress = greenWallet->getPqAddress();
+    if (singleAddress != nullptr) {
+      *singleAddress = greenWallet->getPqSingleAddress();
+    }
   } catch (std::system_error& x) {
     logger(Logging::WARNING, Logging::BRIGHT_YELLOW) << "Error while getting address: " << x.what();
     return x.code();
@@ -1898,13 +1902,17 @@ std::error_code WalletService::createTransaction(const SendTransaction::Request&
         uint64_t subaddrT = 0;
         const std::string recipient = canonicalizeAddressSelector(wallet, t.address);
         std::string resolveError;
+        CryptoNote::PqPolicyRecipient policy;
         if (!CryptoNote::resolvePqRecipient(node, currency.isTestnet(), recipient, viewPub, spendPub,
-                                            subaddrT, &resolveError)) {
+                                            subaddrT, &resolveError, &policy)) {
           logger(Logging::WARNING) << "Invalid recipient: " << recipient
                                    << (resolveError.empty() ? "" : " - " + resolveError);
           return make_error_code(CryptoNote::error::BAD_ADDRESS);
         }
-        recipients.push_back(CryptoNote::PqSendOutput{viewPub, spendPub, t.amount, subaddrT});
+        CryptoNote::PqSendOutput out{viewPub, spendPub, t.amount, subaddrT};
+        out.toPolicy = policy.toPolicy;
+        out.recipientPolicyHash = policy.policyHash;
+        recipients.push_back(out);
       }
       // Restrict the spend to the requested source addresses (index / address /
       // account-number selectors all resolve to buckets inside the wallet).

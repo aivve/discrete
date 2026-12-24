@@ -1975,7 +1975,10 @@ bool Blockchain::checkTransactionInputs(const Transaction& tx, const Crypto::Has
       const uint32_t height =
           validationHeight == AT_TIP ? getCurrentBlockchainHeight() : validationHeight;
       const uint32_t canaryTrigger = pqCanaryTriggerHeight();
-      if (!m_currency.isPqTransferTypeAllowedAt(tx.txType, height, canaryTrigger)) {
+      // A transfer whose inputs are all SINGLE policy inputs spends no ML-DSA-65
+      // key and stays valid under RECOVERY_ONLY.
+      if (!m_currency.isPqTransferTypeAllowedAt(tx.txType, height, canaryTrigger,
+                                                pqTransactionSpendsLegacyKey(tx))) {
         logger(INFO, BRIGHT_WHITE)
             << "Rejecting tx " << getObjectHash(tx) << ": PQ transfer subtype "
             << static_cast<int>(tx.txType) << " is not accepted at height " << height
@@ -2068,6 +2071,12 @@ bool Blockchain::checkPqInputs(const Transaction& tx, uint32_t* pmax_used_block_
       logger(INFO, BRIGHT_WHITE) << "PQ input check failed (key-reference inputs are not active "
                                     "at this height) for tx " << getObjectHash(tx);
       t_lastPqInputRejection = "key-reference inputs are not active at this height";
+      return false;
+    }
+    if (isPqPolicyInput(boost::get<PqInput>(txin)) && !signing.single) {
+      logger(INFO, BRIGHT_WHITE) << "PQ input check failed (policy inputs are not active "
+                                    "at this height) for tx " << getObjectHash(tx);
+      t_lastPqInputRejection = "policy inputs are not active at this height";
       return false;
     }
   }
@@ -2914,26 +2923,15 @@ void Blockchain::popBlock() {
   m_upgradeDetectorV6.blockPopped();
 }
 
-// Recompute a PQ input's nullifier (= SHA3-256("discrete-pq-nullifier-v1" ||
-// auth_pub || rho_reveal || prev_txid || LE32(prev_out_index))). Binding the
-// outpoint makes the double-spend tag unique per output even if two outputs
-// share (auth_pub, rho). Fields are fixed-size after serialization; a malformed
-// input (wrong sizes) yields a zero hash, which validation rejects.
+// Recompute a PQ input's nullifier. A legacy input uses v1 (SHA3-256 over
+// "discrete-pq-nullifier-v1" || auth_pub || rho_reveal || prev_txid ||
+// LE32(prev_out_index)); a SINGLE policy input uses v2, which binds policyHash
+// instead of a key (spec 7.2). Binding the outpoint makes the double-spend tag
+// unique per output. A malformed input yields a zero hash, which validation rejects.
 static Crypto::Hash pqInputNullifier(const PqInput& in) {
-  Crypto::Hash h{};
-  if (in.authPub.size() != CryptoNote::PQ_AUTH_PUB_SIZE ||
-      in.rhoReveal.size() != CryptoNote::PQ_RHO_SIZE) {
-    return h;
-  }
-  CryptoPQ::DsaPublicKey ap;
-  CryptoPQ::Rho rho;
-  std::memcpy(ap.data(), in.authPub.data(), ap.size());
-  std::memcpy(rho.data(), in.rhoReveal.data(), rho.size());
-  CryptoPQ::Hash256 prevTxid;
-  std::memcpy(prevTxid.data(), in.prevTxid.data, 32);
-  CryptoPQ::Hash256 n = CryptoPQ::nullifier(ap, rho, prevTxid, in.prevOutIndex);
-  std::memcpy(h.data, n.data(), 32);
-  return h;
+  // One definition for consensus, pool and wallet: v1 for a legacy input, v2
+  // for a SINGLE policy input (spec 7.2).
+  return pqNullifier(in);
 }
 
 // Map any spendable input to its 32-byte double-spend tag for the single

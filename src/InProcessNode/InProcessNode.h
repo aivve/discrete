@@ -59,6 +59,7 @@ public:
   virtual uint32_t getKnownBlockCount() const override;
   virtual uint32_t getNodeHeight() const override;
   virtual uint32_t getPqRecoveryOnlyHeight() const override;
+  virtual uint32_t getPqSingleHeight() const override;
   virtual uint64_t getLastLocalBlockTimestamp() const override;
   virtual uint64_t getMinimalFee() const override;
   virtual uint64_t getNextDifficulty() const override;

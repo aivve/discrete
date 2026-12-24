@@ -49,6 +49,10 @@ constexpr size_t PQ_ENC_PAYLOAD_SIZE    = 56;    // ChaCha20-Poly1305(rho||LE64(
 constexpr size_t PQ_AUTH_PUB_SIZE       = 1952;  // ML-DSA-65 public spend key
 constexpr size_t PQ_RHO_SIZE            = 32;
 constexpr size_t PQ_SIGNATURE_SIZE      = 3309;  // ML-DSA-65 signature
+// SINGLE policy inputs (DISCRETE-AUTH-SPEC-001 v0.6, 6.1 and 7.1).
+constexpr size_t PQ_POLICY_SIZE         = 70;    // version|template|LE16 suite|hash|LE16 suite|hash
+constexpr size_t PQ_SLH_PUB_SIZE        = 48;    // SLH-DSA-SHAKE-192s public key
+constexpr size_t PQ_SLH_SIGNATURE_SIZE  = 16224; // SLH-DSA-SHAKE-192s signature
 
 // PqInput::keyRef value meaning "this input carries its own spend key".
 constexpr uint32_t PQ_NO_KEY_REF = 0xFFFFFFFFu;
@@ -75,13 +79,28 @@ constexpr uint32_t PQ_NO_KEY_REF = 0xFFFFFFFFu;
 // Key references are a consensus change that is implemented but not scheduled:
 // see parameters::PQ_GROUPED_AUTH_HEIGHT. Grouping is optional; the signer picks
 // the form, and every signature binds it.
+//
+// SINGLE policy inputs (rescue fork, parameters::PQ_SINGLE_HEIGHT) add a third
+// wire form for outputs that commit to a policy instead of an ML-DSA key:
+//
+//   policy-carrying (tag 0x14)  prevTxid, prevOutIndex, policy, primaryPub, rhoReveal
+//
+// `policy` holds the 70-byte policy (spec 6.1) and `authPub` the 48-byte
+// SLH-DSA-SHAKE-192s primary key. A key-reference input (0x13) may name a
+// policy-carrying input; the deserializer then copies both fields. A legacy
+// input has an empty `policy`. The spec's `form` field is `policy.empty() ?
+// LEGACY : POLICY`; `path` follows from the transfer type (RECOVERY for legacy
+// inputs of TX_PQ_RECOVERY, NORMAL otherwise). Both are bound by transcript v3.
 struct PqInput {
   Crypto::Hash         prevTxid;
   uint32_t             prevOutIndex;
-  std::vector<uint8_t> authPub;     // PQ_AUTH_PUB_SIZE bytes
+  std::vector<uint8_t> authPub;     // PQ_AUTH_PUB_SIZE bytes (legacy) or PQ_SLH_PUB_SIZE (policy)
   std::vector<uint8_t> rhoReveal;   // PQ_RHO_SIZE bytes
   uint32_t             keyRef = PQ_NO_KEY_REF;  // index of the input carrying this key
+  std::vector<uint8_t> policy;      // empty (legacy) or PQ_POLICY_SIZE bytes
 };
+
+inline bool isPqPolicyInput(const PqInput& in) { return !in.policy.empty(); }
 
 // One PQ output target. Amount is plain (in TransactionOutput.amount).
 struct PqOutput {
@@ -144,6 +163,12 @@ struct Transaction : public TransactionPrefix {
   // blob of at most parameters::MAX_XI_PROOF_SIZE bytes; the transaction hash
   // covers them, so a block commits to its proof bytes.
   std::vector<std::vector<uint8_t>> pqXiProofs;
+  // SINGLE policy inputs: one SLH-DSA-SHAKE-192s signature (PQ_SLH_SIGNATURE_SIZE
+  // bytes) per key-carrying POLICY input, in input order, after the ML-DSA
+  // signatures or xi-proofs. pqSignatures and pqXiProofs then count only the
+  // key-carrying LEGACY inputs. Empty in every transaction without a policy
+  // input, so those serialize exactly as before the rescue fork.
+  std::vector<std::vector<uint8_t>> pqPolicySignatures;
 };
 
 constexpr size_t PQ_VIEW_PUB_SIZE = 1184;  // ML-KEM-768 encapsulation key

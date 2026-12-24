@@ -73,6 +73,8 @@ public:
   // The wallet's address (base58). Full wallets derive it from the primary spend
   // secret; tracking wallets use their imported audit key.
   std::string getPqAddress() const;
+  // This wallet's address v2 (SINGLE policy); empty for a tracking wallet.
+  std::string getPqSingleAddress() const;
   bool getPqTrackingKeys(PqTrackingKeys& keys) const;
   // Hex-encode this wallet's identity pubkeys (view, spend) for account-number
   // registration queries. Returns false for tracking wallets because registration
@@ -376,7 +378,7 @@ private:
   // The change-output template (recipient view/spend pubkeys + subaddress T) for one of
   // our buckets, built exactly as a payment to that address would be so the wallet
   // re-scans the change into the same bucket. PQ_PRIMARY_DEPOSIT -> primary identity.
-  PqSendOutput pqChangeTemplate(uint32_t depositIndex) const;
+  PqSendOutput pqChangeTemplate(uint32_t depositIndex, bool single = false) const;
   // The user-facing address string for a ledger bucket (PQ_PRIMARY_DEPOSIT -> the
   // primary address, else the deposit address). Unlike getAddress() this never
   // throws on a bucket outside the issued range — SingleKeyIndex scanning finds

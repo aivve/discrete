@@ -22,6 +22,7 @@
 #include "Common/StringTools.h"
 #include "crypto/crypto-util.h"
 #include "Common/SecureMemory.h"
+#include "crypto_pq/PqPolicy.h"
 
 namespace CryptoNote {
 
@@ -107,6 +108,10 @@ PqAddress pqWalletAddress(const PqWalletKeys& keys, uint64_t networkPrefix) {
 
 PqAddress pqWalletAddress(const PqTrackingKeys& keys, uint64_t networkPrefix) {
   return makePqAddress(networkPrefix, keys.viewPub, keys.spendPub);
+}
+
+PqPolicyAddress pqWalletSingleAddress(const PqWalletKeys& keys, uint64_t networkPrefix) {
+  return makePqPolicyAddress(networkPrefix, keys.viewPub, CryptoPQ::singlePolicyHash(keys.seedMaster));
 }
 
 PqAddress pqWalletAddress(const Crypto::SecretKey& spendSecretKey, uint64_t networkPrefix) {

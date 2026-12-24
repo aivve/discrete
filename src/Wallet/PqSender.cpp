@@ -40,11 +40,75 @@ namespace P = CryptoNote::parameters;
 // the one wallet key; under AggregatedMultikey each deposit bucket has its own
 // derived key, while primary and unattributed outputs share the wallet key. This
 // mirrors the key choice in authForSelection below.
-uint32_t keyGroupOf(const PqSpendInput& in, PqDepositScheme scheme) {
+// The SINGLE policy is one key group of its own, outside the 32-bit deposit range.
+constexpr uint64_t kSingleKeyGroup = 1ull << 32;
+
+uint64_t keyGroupOf(const PqSpendInput& in, PqDepositScheme scheme) {
+  if (in.single) {
+    return kSingleKeyGroup;
+  }
   if (scheme == PqDepositScheme::SingleKeyIndex || in.depositIndex == PQ_UNATTRIBUTED_DEPOSIT) {
     return PQ_PRIMARY_DEPOSIT;
   }
   return in.depositIndex;
+}
+
+// The wallet's own SINGLE destination: its view key and its policy.
+PqSendOutput ownSingleDestination(const PqWalletKeys& keys) {
+  PqSendOutput out{keys.viewPub, keys.spendPub, 0, 0, 0};
+  out.toPolicy = true;
+  out.recipientPolicyHash = CryptoPQ::singlePolicyHash(keys.seedMaster);
+  return out;
+}
+
+// Per-input authority for any mix of forms. Legacy inputs are signed with ML-DSA,
+// or proven with a xi-proof when `recovery`; SINGLE inputs with the SLH-DSA key
+// derived from the seed (spec 6.4), never with a xi-proof.
+std::vector<PqAnyInputAuth> anyAuthFor(const std::vector<PqSpendInput>& sel,
+                                       const PqWalletKeys& keys, PqDepositScheme scheme,
+                                       bool recovery) {
+  std::vector<PqAnyInputAuth> auth(sel.size());
+  bool singleDerived = false;
+  CryptoPQ::SingleKeys single;
+  for (std::size_t i = 0; i < sel.size(); ++i) {
+    PqAnyInputAuth& a = auth[i];
+    if (sel[i].single) {
+      if (!singleDerived) {
+        single = CryptoPQ::deriveSingleKeys(keys.seedMaster);
+        singleDerived = true;
+      }
+      a.kind = PqAnyInputAuth::Kind::Single;
+      a.policy = single.policy;
+      a.slhPub = single.pk;
+      a.slhSk = single.sk;
+      continue;
+    }
+    const bool primary = keyGroupOf(sel[i], scheme) == PQ_PRIMARY_DEPOSIT;
+    if (recovery) {
+      a.kind = PqAnyInputAuth::Kind::XiProof;
+      if (primary) {
+        a.spendPub = keys.spendPub;
+        a.xi = CryptoPQ::deriveSpendSeed(keys.seedMaster);
+      } else {
+        auto derived = CryptoPQ::deriveDepositSpendKeys(keys.seedMaster, sel[i].depositIndex);
+        Tools::SecretLock scrubDerived(derived.second.data(), derived.second.size());
+        a.spendPub = derived.first;
+        a.xi = CryptoPQ::deriveDepositSpendSeed(keys.seedMaster, sel[i].depositIndex);
+      }
+    } else {
+      a.kind = PqAnyInputAuth::Kind::MlDsa;
+      if (primary) {
+        a.spendPub = keys.spendPub;
+        a.spendSk = keys.spendSk;
+      } else {
+        auto derived = CryptoPQ::deriveDepositSpendKeys(keys.seedMaster, sel[i].depositIndex);
+        Tools::SecretLock scrubDerived(derived.second.data(), derived.second.size());
+        a.spendPub = derived.first;
+        a.spendSk = derived.second;
+      }
+    }
+  }
+  return auth;
 }
 
 // Consensus caps a transaction's inputs. The key cap bounds how many DISTINCT
@@ -90,16 +154,27 @@ std::vector<PqRecoveryAuth> recoveryAuthFor(const std::vector<PqSpendInput>& sel
 // A growing input selection that respects both caps.
 struct Selection {
   std::vector<PqSpendInput> inputs;
-  std::set<uint32_t> keys;
+  std::set<uint64_t> keys;
   uint64_t sum = 0;
   PqDepositScheme scheme;
   InputCaps caps;
 
+  std::size_t legacyGroups() const {
+    return keys.size() - keys.count(kSingleKeyGroup);
+  }
+
   bool canTake(const PqSpendInput& in) const {
     if (inputs.size() >= caps.totalInputs) return false;
-    if (keys.count(keyGroupOf(in, scheme)) == 0 && keys.size() >= caps.keyInputs) return false;
+    // The key cap bounds legacy key groups (ML-DSA signatures or xi-proofs); the
+    // wallet's SINGLE policy is one more group, under its own cap.
+    if (!in.single && keys.count(keyGroupOf(in, scheme)) == 0 && legacyGroups() >= caps.keyInputs) {
+      return false;
+    }
     return sum <= std::numeric_limits<uint64_t>::max() - in.amount;
   }
+
+  bool hasLegacy() const { return legacyGroups() != 0; }
+  bool hasSingle() const { return keys.count(kSingleKeyGroup) != 0; }
 
   void take(const PqSpendInput& in) {
     inputs.push_back(in);
@@ -153,7 +228,12 @@ ConsolidationSelection selectConsolidationInputs(
   selection.plan.fee = req.explicitFee != 0 ? req.explicitFee
                                             : P::pqTxFeeFloor(P::MINIMUM_FEE, 0);
 
-  std::vector<PqSpendInput> sorted = filterBuckets(available, req.sourceBuckets);
+  // Consolidation merges legacy outputs only: a SINGLE output is already in its
+  // final form, and merging it would add an SLH-DSA signature to the plan's fee.
+  std::vector<PqSpendInput> sorted;
+  for (const auto& si : filterBuckets(available, req.sourceBuckets)) {
+    if (!si.single) sorted.push_back(si);
+  }
   selection.plan.availableInputs = sorted.size();
   if (sorted.size() < 2) return selection;
   std::sort(sorted.begin(), sorted.end(), smallestFirst);
@@ -205,32 +285,65 @@ PqSendResult buildPqSend(const std::vector<PqSpendInput>& available,
   }
 
   // After RECOVERY_ONLY (auth-resilience) the ML-DSA normal path is closed: a
-  // payment is a TX_PQ_RECOVERY, with one xi-proof per key group instead of
-  // signatures. Between the activation and its depth K neither path is open.
+  // legacy output is spent by a TX_PQ_RECOVERY, with one xi-proof per key group
+  // instead of signatures. Between the activation and its depth K the legacy
+  // path is closed entirely. A SINGLE output is never affected: it is spent with
+  // its SLH-DSA key by an ordinary transfer, before, during and after the pause.
   const uint32_t recoveryOnly = req.upgradeHeights.recoveryOnly;
   const bool recovery = recoveryOnly != 0xFFFFFFFFu && req.signingHeight >= recoveryOnly;
-  if (recovery && static_cast<uint64_t>(req.signingHeight) <
-                      static_cast<uint64_t>(recoveryOnly) + P::PQ_RECOVERY_ACTIVATION_DEPTH) {
+  const bool legacyPaused = recovery && static_cast<uint64_t>(req.signingHeight) <
+                                            static_cast<uint64_t>(recoveryOnly) + P::PQ_RECOVERY_ACTIVATION_DEPTH;
+
+  // One context for the whole transaction, derived once through the shared
+  // consensus helper, so every input of this transaction signs under the same
+  // transcript and under the same rule the verifier will apply. txType is fixed
+  // once the inputs are chosen: a recovery transaction only if a legacy input is.
+  const PqSigningContext baseSigning =
+      pqSigningContextForHeight(req.signingHeight, req.upgradeHeights, req.genesisId);
+  const bool singleActive = baseSigning.single && baseSigning.groupedAuth && baseSigning.useV2;
+  const uint8_t transferType = pqTransferTypeForHeight(req.signingHeight, req.deliveryV2Height);
+
+  // Spec 12.3: in recovery mode every later spend of a legacy output costs a
+  // xi-proof, so the wallet pays only SINGLE (address v2) destinations.
+  if (recovery && singleActive) {
+    for (const auto& r : req.recipients) {
+      if (!r.toPolicy) {
+        throw PqSendError(PqSendErrorCode::RecoveryMode,
+                          "the network is in recovery mode: pay the recipient's v2 (SINGLE) address; "
+                          "payments to legacy addresses are refused");
+      }
+    }
+  }
+  for (const auto& r : req.recipients) {
+    if (r.toPolicy && !singleActive) {
+      throw PqSendError(PqSendErrorCode::RecoveryMode,
+                        "v2 (SINGLE) addresses cannot be paid before the rescue fork activates");
+    }
+  }
+
+  // Optional source filter, then deterministic order: largest first, and in
+  // recovery mode SINGLE outputs before legacy ones (they need no xi-proof).
+  // While the legacy path is paused only SINGLE outputs can be spent.
+  std::vector<PqSpendInput> sorted;
+  for (const auto& si : filterBuckets(available, req.sourceBuckets)) {
+    if (si.single && !singleActive) continue;  // cannot be spent yet
+    if (!si.single && legacyPaused) continue;
+    sorted.push_back(si);
+  }
+  std::sort(sorted.begin(), sorted.end(),
+            [recovery](const PqSpendInput& a, const PqSpendInput& b) {
+              if (recovery && a.single != b.single) return a.single;
+              return a.amount > b.amount;
+            });
+  if (legacyPaused && sorted.empty()) {
     throw PqSendError(PqSendErrorCode::RecoveryMode,
                       "spending is paused: the network entered recovery mode at height " +
                           std::to_string(recoveryOnly) + "; payments resume at height " +
                           std::to_string(static_cast<uint64_t>(recoveryOnly) + P::PQ_RECOVERY_ACTIVATION_DEPTH));
   }
-
-  // One context for the whole transaction, derived once through the shared
-  // consensus helper, so every input of this transaction signs under the same
-  // transcript and under the same rule the verifier will apply.
-  const PqSigningContext signing = [&] {
-    PqSigningContext ctx = pqSigningContextForHeight(req.signingHeight, req.upgradeHeights, req.genesisId);
-    ctx.txType = recovery ? static_cast<uint8_t>(TX_PQ_RECOVERY)
-                          : pqTransferTypeForHeight(req.signingHeight, req.deliveryV2Height);
-    return ctx;
-  }();
-
-  // Optional source filter, then deterministic largest-first order.
-  std::vector<PqSpendInput> sorted = filterBuckets(available, req.sourceBuckets);
-  std::sort(sorted.begin(), sorted.end(),
-            [](const PqSpendInput& a, const PqSpendInput& b) { return a.amount > b.amount; });
+  // Caps follow the strictest form the selection may take.
+  PqSigningContext signing = baseSigning;
+  signing.txType = recovery && !legacyPaused ? static_cast<uint8_t>(TX_PQ_RECOVERY) : transferType;
 
   // Flat fee: MINIMUM_FEE plus the tx_extra surcharge. It is exact up front, so
   // coin selection needs no size-measurement fixed point. A recovery payment also
@@ -238,12 +351,22 @@ PqSendResult buildPqSend(const std::vector<PqSpendInput>& available,
   // most MAX_XI_PROOFS_PER_TX), which is exact for a single-key wallet. An
   // explicit fee below that floor is raised to it: callers written before
   // recovery mode pass the ordinary minimum, which consensus would refuse.
+  // A SINGLE input adds one SLH-DSA signature (the wallet has one policy); it is
+  // priced whenever the wallet holds a spendable SINGLE output, which may make
+  // the fee a little higher than needed if the selection ends up not using one.
   const uint64_t fee = [&] {
-    if (!recovery) return req.explicitFee != 0 ? req.explicitFee : P::pqTxFeeFloor(P::MINIMUM_FEE, req.extra.size());
-    std::set<uint32_t> groups;
-    for (const auto& si : sorted) groups.insert(keyGroupOf(si, req.scheme));
-    const uint64_t proofs = std::min<uint64_t>(std::max<std::size_t>(groups.size(), 1), P::MAX_XI_PROOFS_PER_TX);
-    return std::max(req.explicitFee, P::pqRecoveryFeeFloor(P::MINIMUM_FEE, req.extra.size(), proofs));
+    bool anySingle = false;
+    std::set<uint64_t> legacyGroups;
+    for (const auto& si : sorted) {
+      if (si.single) anySingle = true; else legacyGroups.insert(keyGroupOf(si, req.scheme));
+    }
+    const uint64_t slh = anySingle ? 1 : 0;
+    if (!recovery || legacyPaused) {
+      if (slh == 0) return req.explicitFee != 0 ? req.explicitFee : P::pqTxFeeFloor(P::MINIMUM_FEE, req.extra.size());
+      return std::max(req.explicitFee, P::pqAuthFeeFloor(P::MINIMUM_FEE, req.extra.size(), 0, slh));
+    }
+    const uint64_t proofs = std::min<uint64_t>(legacyGroups.size(), P::MAX_XI_PROOFS_PER_TX);
+    return std::max(req.explicitFee, P::pqAuthFeeFloor(P::MINIMUM_FEE, req.extra.size(), proofs, slh));
   }();
   if (sent > std::numeric_limits<uint64_t>::max() - fee) {
     throw PqSendError(PqSendErrorCode::TooLarge, "payment plus fee overflow");
@@ -347,10 +470,20 @@ PqSendResult buildPqSend(const std::vector<PqSpendInput>& available,
   };
 
   // Change destination: the caller's choice, else the primary identity (single-address
-  // default).
+  // default). In recovery mode change goes to the wallet's own SINGLE policy, so
+  // it never needs a xi-proof to be spent again (spec 12.3).
   PqSendOutput changeTmpl = req.hasChangeDest
                                 ? req.changeDest
-                                : PqSendOutput{keys.viewPub, keys.spendPub, 0, 0, 0};
+                                : (recovery && singleActive)
+                                      ? ownSingleDestination(keys)
+                                      : PqSendOutput{keys.viewPub, keys.spendPub, 0, 0, 0};
+  if (recovery && singleActive && selected.sum > required && req.hasChangeDest) {
+    if (!changeTmpl.toPolicy || changeTmpl.recipientViewPub != keys.viewPub ||
+        changeTmpl.recipientPolicyHash != CryptoPQ::singlePolicyHash(keys.seedMaster)) {
+      throw PqSendError(PqSendErrorCode::RecoveryMode,
+                        "recovery change must use this wallet's own SINGLE policy");
+    }
+  }
 
   // Build, shedding swept inputs if the serialized size is over the cap. The
   // covering inputs are never shed: without them the payment cannot be made.
@@ -367,13 +500,26 @@ PqSendResult buildPqSend(const std::vector<PqSpendInput>& available,
     // Every rebuild signs under the SAME context: the loop varies only the input
     // set, so re-deriving the transcript here would let a resized draft be signed
     // under different rules from the one the caller asked for.
-    if (recovery) {
-      std::vector<PqRecoveryAuth> recoveryAuth = recoveryAuthFor(selected.inputs, keys, req.scheme);
-      draft = buildPqRecoveryTransaction(selected.inputs, outputs, recoveryAuth, req.extra, signing);
+    // A recovery transaction only when a legacy input needs a xi-proof; a
+    // SINGLE-only payment is an ordinary transfer in any mode.
+    const bool useRecovery = recovery && selected.hasLegacy();
+    if (!selected.hasSingle()) {
+      if (useRecovery) {
+        std::vector<PqRecoveryAuth> recoveryAuth = recoveryAuthFor(selected.inputs, keys, req.scheme);
+        draft = buildPqRecoveryTransaction(selected.inputs, outputs, recoveryAuth, req.extra, signing);
+      } else {
+        PqSigningContext transfer = signing;
+        transfer.txType = transferType;
+        std::vector<PqInputAuth> inputAuth = authForSelection(selected.inputs);
+        Tools::SecretLock scrubAuth(inputAuth.data(), inputAuth.size() * sizeof(PqInputAuth));
+        draft = buildPqTransactionWithProof(selected.inputs, outputs, inputAuth, 0, req.extra, transfer);
+      }
     } else {
-      std::vector<PqInputAuth> inputAuth = authForSelection(selected.inputs);
-      Tools::SecretLock scrubAuth(inputAuth.data(), inputAuth.size() * sizeof(PqInputAuth));
-      draft = buildPqTransactionWithProof(selected.inputs, outputs, inputAuth, 0, req.extra, signing);
+      PqSigningContext mixed = signing;
+      mixed.txType = useRecovery ? static_cast<uint8_t>(TX_PQ_RECOVERY) : transferType;
+      std::vector<PqAnyInputAuth> anyAuth = anyAuthFor(selected.inputs, keys, req.scheme, useRecovery);
+      Tools::SecretLock scrubAuth(anyAuth.data(), anyAuth.size() * sizeof(PqAnyInputAuth));
+      draft = buildPqAuthorizedTransaction(selected.inputs, outputs, anyAuth, req.extra, mixed);
     }
     if (toBinaryArray(draft.tx).size() <= P::MAX_PQ_TX_SIZE) {
       break;
@@ -406,6 +552,8 @@ PqSendResult buildPqSend(const std::vector<PqSpendInput>& available,
         requested.recipientViewPub,
         requested.recipientSpendPub,
         requested.subaddrIndexT};
+    recipient.policy = requested.toPolicy;
+    recipient.policyHash = requested.recipientPolicyHash;
     std::vector<PqPaymentProofEntry> entries;
     entries.push_back({static_cast<uint32_t>(i), draft.outputRhos[i]});
     PqPaymentProof proof = makePqPaymentProof(
@@ -446,18 +594,25 @@ PqRescueResult buildPqRescue(const std::vector<PqSpendInput>& available,
   if (available.empty()) {
     throw PqSendError(PqSendErrorCode::InsufficientFunds, "nothing to rescue");
   }
-  // Take outputs in ledger order until a fifth key group or the input cap.
+  // Take outputs in ledger order until a fifth key group or the input cap. Only
+  // legacy outputs need rescuing: a SINGLE output is spent with its own key.
   PqRescueResult r;
-  std::vector<uint32_t> groups;
+  std::vector<uint64_t> groups;
+  std::size_t legacyAvailable = 0;
   for (const auto& in : available) {
-    const uint32_t g = keyGroupOf(in, req.scheme);
+    if (in.single) continue;
+    ++legacyAvailable;  // counted past the input cap, for remainingInputs
+    if (r.selected.size() == kMaxRescueInputs) continue;
+    const uint64_t g = keyGroupOf(in, req.scheme);
     const bool known = std::find(groups.begin(), groups.end(), g) != groups.end();
     if (!known && groups.size() == P::MAX_XI_PROOFS_PER_TX) continue;
-    if (r.selected.size() == kMaxRescueInputs) break;
     if (!known) groups.push_back(g);
     r.selected.push_back(in);
   }
-  r.remainingInputs = available.size() - r.selected.size();
+  if (r.selected.empty()) {
+    throw PqSendError(PqSendErrorCode::InsufficientFunds, "nothing to rescue");
+  }
+  r.remainingInputs = legacyAvailable - r.selected.size();
   uint64_t total = 0;
   for (const auto& in : r.selected) {
     if (total + in.amount < total) throw std::runtime_error("buildPqRescue: amount overflow");
@@ -474,12 +629,34 @@ PqRescueResult buildPqRescue(const std::vector<PqSpendInput>& available,
   // Per-input authority: the spend key of the input's bucket and its keygen seed.
   std::vector<PqRecoveryAuth> auth = recoveryAuthFor(r.selected, keys, req.scheme);
 
-  PqSendOutput destination = req.hasDestination ? req.destination
-                                                : PqSendOutput{keys.viewPub, keys.spendPub, 0, 0, 0};
-  destination.amount = r.amount;
   PqSigningContext signing =
       pqSigningContextForHeight(req.signingHeight, req.upgradeHeights, req.genesisId);
   signing.txType = TX_PQ_RECOVERY;
+  // Rescued funds go to the wallet's own SINGLE policy once SINGLE is active, so
+  // they never need a xi-proof again (the migration destination); before that,
+  // to its primary address.
+  const bool singleActive = signing.single && signing.groupedAuth && signing.useV2;
+  PqSendOutput destination = req.hasDestination
+                                 ? req.destination
+                                 : singleActive ? ownSingleDestination(keys)
+                                                : PqSendOutput{keys.viewPub, keys.spendPub, 0, 0, 0};
+  // Once SINGLE is active a rescue never lands on a legacy commitment (spec 12.3):
+  // one of the wallet's own legacy addresses (the view key is shared by all of
+  // them) means its own SINGLE, and anyone else's legacy address is refused, as an
+  // ordinary payment in recovery mode is.
+  if (singleActive && !destination.toPolicy) {
+    if (destination.recipientViewPub != keys.viewPub) {
+      throw PqSendError(PqSendErrorCode::RecoveryMode,
+                        "the network is in recovery mode: rescue to the recipient's v2 (SINGLE) "
+                        "address; rescues to legacy addresses are refused");
+    }
+    destination = ownSingleDestination(keys);
+  }
+  if (destination.toPolicy && !singleActive) {
+    throw PqSendError(PqSendErrorCode::RecoveryMode,
+                      "v2 (SINGLE) addresses cannot be paid before the rescue fork activates");
+  }
+  destination.amount = r.amount;
   r.transaction = buildPqRecoveryTransaction(r.selected, {destination}, auth, {}, signing);
   if (toBinaryArray(r.transaction.tx).size() > P::MAX_PQ_TX_SIZE) {
     throw PqSendError(PqSendErrorCode::TooLarge, "rescue transaction exceeds MAX_PQ_TX_SIZE");

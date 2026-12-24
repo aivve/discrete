@@ -33,15 +33,12 @@
 #include "crypto_pq/PqDerive.h"
 #include "crypto_pq/PqXiProof.h"
 #include "crypto_pq/PqDsa.h"
+#include "crypto_pq/PqPolicy.h"
+#include "crypto_pq/PqSlhDsa.h"
 
 namespace CryptoNote {
 
 namespace {
-
-bool pqInputFieldsValid(const PqInput& in) {
-  return in.authPub.size() == PQ_AUTH_PUB_SIZE &&
-         in.rhoReveal.size() == PQ_RHO_SIZE;
-}
 
 bool pqOutputFieldsValid(const PqOutput& o) {
   return o.kemCt.size() == PQ_KEM_CIPHERTEXT_SIZE &&
@@ -66,6 +63,44 @@ Crypto::Hash toHash(const CryptoPQ::Hash256& h) {
   return out;
 }
 
+// Exact lengths of the two input forms: LEGACY (no policy, 1952-byte ML-DSA
+// key) and POLICY (70-byte policy, 48-byte SLH-DSA primary key).
+bool pqInputFieldsValid(const PqInput& in) {
+  if (in.rhoReveal.size() != PQ_RHO_SIZE) return false;
+  if (isPqPolicyInput(in)) {
+    return in.policy.size() == PQ_POLICY_SIZE && in.authPub.size() == PQ_SLH_PUB_SIZE;
+  }
+  return in.authPub.size() == PQ_AUTH_PUB_SIZE;
+}
+
+CryptoPQ::Policy toPolicy(const std::vector<uint8_t>& v) {
+  CryptoPQ::Policy p;
+  std::memcpy(p.data(), v.data(), p.size());
+  return p;
+}
+
+CryptoPQ::SlhPublicKey toSlhPub(const std::vector<uint8_t>& v) {
+  CryptoPQ::SlhPublicKey k;
+  std::memcpy(k.data(), v.data(), k.size());
+  return k;
+}
+
+// The spend commitment an input opens: spend_commit(key, rho) for a legacy
+// input, policy_commit(policyHash, rho) for a policy input. Fields must be valid.
+Crypto::Hash pqInputSpendCommit(const PqInput& in) {
+  if (isPqPolicyInput(in)) {
+    return toHash(CryptoPQ::policySpendCommit(CryptoPQ::policyHash(toPolicy(in.policy)),
+                                              toRho(in.rhoReveal)));
+  }
+  return toHash(CryptoPQ::spendCommit(toDsaPub(in.authPub), toRho(in.rhoReveal)));
+}
+
+// A policy-carrying input's SLH-DSA key matches the policy's primary key hash.
+bool policyKeyMatches(const PqInput& in) {
+  const CryptoPQ::PolicyFields f = CryptoPQ::decodePolicy(toPolicy(in.policy));
+  return CryptoPQ::policyKeyHash(in.authPub.data(), in.authPub.size()) == f.primaryKeyHash;
+}
+
 bool fail(std::string* error, const char* msg) {
   if (error) *error = msg;
   return false;
@@ -82,12 +117,22 @@ CryptoPQ::UnsignedTx pqUnsignedTx(const Transaction& tx, uint64_t fee) {
   u.fee = fee;
   for (const auto& in : tx.inputs) {
     const PqInput& pin = boost::get<PqInput>(in);
-    CryptoPQ::DigestInput di;
+    CryptoPQ::DigestInput di{};
     std::memcpy(di.prevTxid.data(), pin.prevTxid.data, 32);
     di.prevOutIndex = pin.prevOutIndex;
-    di.authPub = toDsaPub(pin.authPub);
     di.rhoReveal = toRho(pin.rhoReveal);
     di.keyRef = pin.keyRef;
+    if (isPqPolicyInput(pin)) {
+      // Transcript v3 fields; a policy input reveals no ML-DSA key.
+      di.form = 0x02;
+      di.path = 0x00;
+      std::memcpy(di.policy.data(), pin.policy.data(), di.policy.size());
+      std::memcpy(di.policyPub.data(), pin.authPub.data(), di.policyPub.size());
+    } else {
+      di.authPub = toDsaPub(pin.authPub);
+      di.form = 0x01;
+      di.path = isPqRecovery(tx.txType) ? 0x01 : 0x00;
+    }
     u.inputs.push_back(di);
   }
   for (const auto& out : tx.outputs) {
@@ -114,8 +159,29 @@ Crypto::Hash pqNullifier(const PqInput& in) {
   }
   CryptoPQ::Hash256 prevTxid;
   std::memcpy(prevTxid.data(), in.prevTxid.data, 32);
+  // Every outpoint has exactly one nullifier, fixed by the form of its output
+  // (spec 7.2): v1 for a legacy output, v2 for a policy output.
+  if (isPqPolicyInput(in)) {
+    return toHash(CryptoPQ::nullifierV2(CryptoPQ::policyHash(toPolicy(in.policy)),
+                                        toRho(in.rhoReveal), prevTxid, in.prevOutIndex));
+  }
   return toHash(CryptoPQ::nullifier(toDsaPub(in.authPub), toRho(in.rhoReveal),
                                     prevTxid, in.prevOutIndex));
+}
+
+bool pqTransactionSpendsLegacyKey(const Transaction& tx) {
+  for (const auto& in : tx.inputs) {
+    if (in.type() != typeid(PqInput)) continue;
+    if (!isPqPolicyInput(boost::get<PqInput>(in))) return true;
+  }
+  return false;
+}
+
+bool pqTransactionHasPolicyInput(const Transaction& tx) {
+  for (const auto& in : tx.inputs) {
+    if (in.type() == typeid(PqInput) && isPqPolicyInput(boost::get<PqInput>(in))) return true;
+  }
+  return false;
 }
 
 Crypto::KeyImage pqInputNullifierAsKeyImage(const PqInput& in) {
@@ -141,7 +207,9 @@ bool checkPqTransactionSemantic(const Transaction& tx, std::string* error) {
   if (tx.unlockHeight != 0) {
     return fail(error, "PQ tx must have unlockHeight == 0");
   }
-  size_t keyInputs = 0;
+  size_t keyInputs = 0;     // key-carrying inputs of both forms
+  size_t legacyKeyInputs = 0;
+  size_t policyKeyInputs = 0;
   for (size_t i = 0; i < tx.inputs.size(); ++i) {
     if (tx.inputs[i].type() != typeid(PqInput)) {
       return fail(error, "TX_PQ input is not a PqInput");
@@ -150,8 +218,28 @@ bool checkPqTransactionSemantic(const Transaction& tx, std::string* error) {
     if (!pqInputFieldsValid(in)) {
       return fail(error, "PqInput field has wrong length");
     }
+    if (isPqPolicyInput(in)) {
+      // Unknown version, template or suite values are rejected at spend time
+      // (spec 6.1); the rescue fork accepts exactly the SINGLE template on
+      // SLH-DSA-SHAKE-192s. A policy input is spent with transcript v3, which
+      // only TX_PQ_V2 and TX_PQ_RECOVERY declare.
+      if (tx.txType == TX_PQ) {
+        return fail(error, "policy input on a TX_PQ transaction");
+      }
+      if (!CryptoPQ::isSupportedSinglePolicy(toPolicy(in.policy))) {
+        return fail(error, "unsupported policy");
+      }
+    }
     if (in.keyRef == PQ_NO_KEY_REF) {
       ++keyInputs;
+      if (isPqPolicyInput(in)) {
+        if (!policyKeyMatches(in)) {
+          return fail(error, "policy input key does not match the policy key hash");
+        }
+        ++policyKeyInputs;
+      } else {
+        ++legacyKeyInputs;
+      }
       continue;
     }
     // A key reference must name an EARLIER input that carries the key, and the
@@ -165,7 +253,7 @@ bool checkPqTransactionSemantic(const Transaction& tx, std::string* error) {
     if (target.keyRef != PQ_NO_KEY_REF) {
       return fail(error, "PqInput key reference names another key reference");
     }
-    if (in.authPub != target.authPub) {
+    if (in.authPub != target.authPub || in.policy != target.policy) {
       return fail(error, "PqInput key reference does not match the referenced key");
     }
   }
@@ -174,15 +262,33 @@ bool checkPqTransactionSemantic(const Transaction& tx, std::string* error) {
   if (keyInputs > parameters::MAX_PQ_INPUTS_PER_TX) {
     return fail(error, "too many key-carrying PQ inputs");
   }
+  if (policyKeyInputs > parameters::MAX_SLH_SIGNATURES_PER_TX) {
+    return fail(error, "too many key-carrying policy inputs");
+  }
+  // One SLH-DSA signature per key-carrying policy input, in input order.
+  if (tx.pqPolicySignatures.size() != policyKeyInputs) {
+    return fail(error, "SLH-DSA signature count must equal the key-carrying policy input count");
+  }
+  for (const auto& sig : tx.pqPolicySignatures) {
+    if (sig.size() != PQ_SLH_SIGNATURE_SIZE) {
+      return fail(error, "SLH-DSA signature has wrong size");
+    }
+  }
   if (isPqRecovery(tx.txType)) {
-    // RECOVERY path: a xi-proof per key group instead of an ML-DSA signature.
+    // RECOVERY path: a xi-proof per LEGACY key group instead of an ML-DSA
+    // signature. A policy input never takes a xi-proof (spec 6.5 rule 3); it may
+    // ride along with its own SLH-DSA signature. A recovery transaction without a
+    // legacy key group is just a transfer and must say so.
     if (!tx.pqSignatures.empty()) {
       return fail(error, "TX_PQ_RECOVERY carries ML-DSA signatures");
     }
-    if (keyInputs > parameters::MAX_XI_PROOFS_PER_TX) {
+    if (legacyKeyInputs == 0) {
+      return fail(error, "TX_PQ_RECOVERY without a legacy key group");
+    }
+    if (legacyKeyInputs > parameters::MAX_XI_PROOFS_PER_TX) {
       return fail(error, "too many key groups in a recovery transaction");
     }
-    if (tx.pqXiProofs.size() != keyInputs) {
+    if (tx.pqXiProofs.size() != legacyKeyInputs) {
       return fail(error, "xi-proof count must equal the key-carrying input count");
     }
     for (const auto& proof : tx.pqXiProofs) {
@@ -194,7 +300,7 @@ bool checkPqTransactionSemantic(const Transaction& tx, std::string* error) {
     if (!tx.pqXiProofs.empty()) {
       return fail(error, "xi-proofs on a non-recovery transaction");
     }
-    if (tx.pqSignatures.size() != keyInputs) {
+    if (tx.pqSignatures.size() != legacyKeyInputs) {
       return fail(error, "pqSignatures count must equal the key-carrying input count");
     }
   }
@@ -377,6 +483,7 @@ PqSigningContext pqSigningContextForHeight(uint32_t height, const PqUpgradeHeigh
   // this test to fall out of step.
   ctx.useV2 = height >= heights.transcriptV2;
   ctx.groupedAuth = height >= heights.groupedAuth;
+  ctx.single = height >= heights.single;
   ctx.chainId = genesisId;
   return ctx;
 }
@@ -406,14 +513,38 @@ bool checkPqTransactionInputs(const Transaction& tx,
   // guarantees both for transactions read from the wire, but this function is
   // also handed transactions built in memory.
   const bool keyRefsAllowed = signing.groupedAuth && signing.useV2;
+  // SINGLE policy inputs are signed over transcript v3, which builds on v2 and
+  // keeps key references, so they need the whole upgrade.
+  const bool policyAllowed = signing.single && keyRefsAllowed;
   std::vector<uint32_t> signers;  // indices of the key-carrying inputs, in order
+  std::vector<uint32_t> legacySigners;  // positions in `signers` of legacy inputs
+  std::vector<uint32_t> policySigners;  // positions in `signers` of policy inputs
   signers.reserve(tx.inputs.size());
+  bool anyPolicy = false;
   for (size_t i = 0; i < tx.inputs.size(); ++i) {
     if (tx.inputs[i].type() != typeid(PqInput)) {
       return fail(error, "TX_PQ input is not a PqInput");
     }
     const PqInput& in = boost::get<PqInput>(tx.inputs[i]);
+    if (isPqPolicyInput(in)) {
+      if (!policyAllowed) {
+        return fail(error, "policy inputs are not active at this height");
+      }
+      if (tx.txType == TX_PQ || !pqInputFieldsValid(in) ||
+          !CryptoPQ::isSupportedSinglePolicy(toPolicy(in.policy))) {
+        return fail(error, "unsupported policy");
+      }
+      anyPolicy = true;
+    }
     if (in.keyRef == PQ_NO_KEY_REF) {
+      if (isPqPolicyInput(in)) {
+        if (!policyKeyMatches(in)) {
+          return fail(error, "policy input key does not match the policy key hash");
+        }
+        policySigners.push_back(static_cast<uint32_t>(signers.size()));
+      } else {
+        legacySigners.push_back(static_cast<uint32_t>(signers.size()));
+      }
       signers.push_back(static_cast<uint32_t>(i));
       continue;
     }
@@ -425,21 +556,32 @@ bool checkPqTransactionInputs(const Transaction& tx,
     }
     // Earlier inputs were type-checked by previous iterations.
     const PqInput& target = boost::get<PqInput>(tx.inputs[in.keyRef]);
-    if (target.keyRef != PQ_NO_KEY_REF || target.authPub != in.authPub) {
+    if (target.keyRef != PQ_NO_KEY_REF || target.authPub != in.authPub || target.policy != in.policy) {
       return fail(error, "key reference does not match a key-carrying input");
     }
   }
   const bool recovery = isPqRecovery(tx.txType);
+  if (tx.pqPolicySignatures.size() != policySigners.size()) {
+    return fail(error, "SLH-DSA signature count must equal the key-carrying policy input count");
+  }
+  for (const auto& sig : tx.pqPolicySignatures) {
+    if (sig.size() != PQ_SLH_SIGNATURE_SIZE) {
+      return fail(error, "SLH-DSA signature has wrong size");
+    }
+  }
   if (recovery) {
     // The bound context of a xi-proof is defined on the version-2 digest, and
     // RECOVERY_ONLY never precedes grouped authorization (Currency enforces it).
     if (!(signing.useV2 && signing.groupedAuth)) {
       return fail(error, "recovery transactions require transcript v2 and grouped authorization");
     }
-    if (!tx.pqSignatures.empty() || tx.pqXiProofs.size() != signers.size()) {
+    if (legacySigners.empty()) {
+      return fail(error, "TX_PQ_RECOVERY without a legacy key group");
+    }
+    if (!tx.pqSignatures.empty() || tx.pqXiProofs.size() != legacySigners.size()) {
       return fail(error, "xi-proof count must equal the key-carrying input count");
     }
-  } else if (tx.pqSignatures.size() != signers.size() || !tx.pqXiProofs.empty()) {
+  } else if (tx.pqSignatures.size() != legacySigners.size() || !tx.pqXiProofs.empty()) {
     return fail(error, "pqSignatures count must equal the key-carrying input count");
   }
 
@@ -467,8 +609,11 @@ bool checkPqTransactionInputs(const Transaction& tx,
     // chain-context layer (Blockchain::checkPqInputs via is_tx_spendheight_unlocked),
     // not here in the context-free shape/balance check.
 
-    // Ownership / authorization binding.
-    Crypto::Hash sc = toHash(CryptoPQ::spendCommit(toDsaPub(in.authPub), toRho(in.rhoReveal)));
+    // Ownership / authorization binding: the input opens the commitment of the
+    // output it spends, under its key (legacy) or its policy (SINGLE). A legacy
+    // key cannot open a policy commitment or the reverse: the two preimages carry
+    // different domains.
+    Crypto::Hash sc = pqInputSpendCommit(in);
     if (sc != r.spendCommit) {
       return fail(error, "spend_commit mismatch");
     }
@@ -504,10 +649,10 @@ bool checkPqTransactionInputs(const Transaction& tx,
   // total size are independently consensus-capped; the free-form tx_extra field
   // is the only component with a separate surcharge. A recovery transaction also
   // pays per xi-proof (pqRecoveryFeeFloor).
+  // SLH-DSA signatures are weighted the same way (SLH_DSA_SIG_FEE_UNITS each).
   if (minFee != 0) {
-    uint64_t floor = recovery
-        ? parameters::pqRecoveryFeeFloor(minFee, tx.extra.size(), tx.pqXiProofs.size())
-        : parameters::pqTxFeeFloor(minFee, tx.extra.size());
+    uint64_t floor = parameters::pqAuthFeeFloor(minFee, tx.extra.size(), tx.pqXiProofs.size(),
+                                                tx.pqPolicySignatures.size());
     if (fee < floor) {
       return fail(error, "fee below minimum");
     }
@@ -530,11 +675,29 @@ bool checkPqTransactionInputs(const Transaction& tx,
   // reference (or back) without invalidating every signature, so the encoding
   // need not be canonical for the transaction id to be non-malleable. A wallet
   // that never groups stays valid; it just spends more bytes.
+  //
+  // A transaction with a policy input is signed over transcript v3 by every
+  // signer, legacy ones included; a legacy-only transaction keeps v2 (or v1
+  // before the upgrade), so nothing about it changes with the rescue fork.
   const CryptoPQ::UnsignedTx unsigned_ = pqUnsignedTx(tx, fee);
   const std::vector<CryptoPQ::Hash256> digests =
-      signing.useV2
-          ? CryptoPQ::txSigningDigestsV2(unsigned_, signing.chainId, signers)
-          : std::vector<CryptoPQ::Hash256>(signers.size(), CryptoPQ::txSigningDigest(unsigned_));
+      anyPolicy
+          ? CryptoPQ::txSigningDigestsV3(unsigned_, signing.chainId, signers)
+          : signing.useV2
+              ? CryptoPQ::txSigningDigestsV2(unsigned_, signing.chainId, signers)
+              : std::vector<CryptoPQ::Hash256>(signers.size(), CryptoPQ::txSigningDigest(unsigned_));
+
+  // SINGLE inputs first: an SLH-DSA-SHAKE-192s signature by the policy's
+  // primary key over the signer's digest (spec 7.3, NORMAL path).
+  for (size_t j = 0; j < policySigners.size(); ++j) {
+    const uint32_t k = policySigners[j];
+    const PqInput& in = boost::get<PqInput>(tx.inputs[signers[k]]);
+    const CryptoPQ::SlhPublicKey pub = toSlhPub(in.authPub);
+    const std::vector<uint8_t>& sig = tx.pqPolicySignatures[j];
+    if (!CryptoPQ::slh_verify(pub, digests[k].data(), digests[k].size(), sig.data(), sig.size())) {
+      return fail(error, "SLH-DSA signature verification failed");
+    }
+  }
 
   if (recovery) {
     // RECOVERY path (spec v0.6, 8.2). Every check above — structure, each
@@ -545,12 +708,13 @@ bool checkPqTransactionInputs(const Transaction& tx,
     if (!CryptoPQ::xiProofBackendAvailable()) {
       return fail(error, "xi-proof backend not available");
     }
-    for (size_t k = 0; k < signers.size(); ++k) {
+    for (size_t j = 0; j < legacySigners.size(); ++j) {
+      const uint32_t k = legacySigners[j];
       const PqInput& in = boost::get<PqInput>(tx.inputs[signers[k]]);
       const CryptoPQ::DsaPublicKey pub = toDsaPub(in.authPub);
       const std::vector<uint8_t> context =
           CryptoPQ::xiProofContext(signing.chainId, pub, signers[k], digests[k]);
-      const std::vector<uint8_t>& proof = tx.pqXiProofs[k];
+      const std::vector<uint8_t>& proof = tx.pqXiProofs[j];
       if (!CryptoPQ::xiProofVerify(pub, context, proof.data(), proof.size())) {
         return fail(error, "xi-proof verification failed");
       }
@@ -561,11 +725,12 @@ bool checkPqTransactionInputs(const Transaction& tx,
     return true;
   }
 
-  for (size_t k = 0; k < signers.size(); ++k) {
+  for (size_t j = 0; j < legacySigners.size(); ++j) {
+    const uint32_t k = legacySigners[j];
     const PqInput& in = boost::get<PqInput>(tx.inputs[signers[k]]);
     CryptoPQ::DsaPublicKey pub = toDsaPub(in.authPub);
     CryptoPQ::DsaSignature sig;
-    std::memcpy(sig.data(), tx.pqSignatures[k].data(), sig.size());
+    std::memcpy(sig.data(), tx.pqSignatures[j].data(), sig.size());
     if (!CryptoPQ::dsa_verify(pub, digests[k].data(), digests[k].size(), sig)) {
       return fail(error, "ML-DSA signature verification failed");
     }

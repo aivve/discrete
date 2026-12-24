@@ -54,6 +54,11 @@
 #include "Wallet/WalletIndices.h"
 #include "Wallet/PqWallet.h"
 #include "Wallet/PqTransactionBuilder.h"
+#include "Wallet/PqSender.h"
+#include "Wallet/WalletLedger.h"
+#include "crypto_pq/PqPolicy.h"
+#include "crypto_pq/PqScan.h"
+#include "CryptoNoteConfig.h"
 #include "crypto_pq/PqAead.h"
 #include "crypto_pq/PqOutputBuilder.h"
 #include "crypto_pq/PqDerive.h"
@@ -251,6 +256,200 @@ void pumpUntil(System::Dispatcher& dispatcher, CryptoNote::WalletGreen& wallet,
 }  // namespace
 
 static CryptoNote::PqWalletKeys pqKeysFromWalletSeed(const Crypto::SecretKey& seed);
+
+namespace {
+void recoveryChangeRpcScenario(PqDepositScheme scheme, bool singleFunding, bool explicitChange) {
+  SCOPED_TRACE(static_cast<int>(scheme));
+  SCOPED_TRACE(singleFunding);
+  SCOPED_TRACE(explicitChange);
+  System::Dispatcher dispatcher;
+  Logging::ConsoleLogger logger(Logging::WARNING);
+  const uint32_t recoveryHeight = 10;
+  Currency currency = CurrencyBuilder(logger).testnet(true)
+      .upgradeHeightV2(1).upgradeHeightV3(1).upgradeHeightV4(1)
+      .upgradeHeightV5(1000000).upgradeHeightV6(1000000)
+      .pqRescueForkHeight(1).pqRecoveryOnlyHeight(recoveryHeight).currency();
+  TestBlockchainGenerator generator(currency);
+  INodeTrivialRefreshStub node(generator);
+  WalletGreen wallet(dispatcher, currency, node, logger);
+  const std::string path = "pq_recovery_change_" + std::to_string(static_cast<int>(scheme)) +
+      (singleFunding ? "_single" : "_legacy") + (explicitChange ? "_explicit" : "_auto") + ".wallet";
+  boost::filesystem::remove(path);
+  wallet.initialize(path, "pass");
+  wallet.createAddress();
+  wallet.setPqDepositScheme(scheme);
+  const auto mine = pqKeysFromWalletSeed(wallet.getAddressSpendKey(0).secretKey);
+  CryptoPQ::SeedMaster otherSeed{};
+  for (size_t i = 0; i < otherSeed.size(); ++i) otherSeed[i] = static_cast<uint8_t>(3 + 7 * i);
+  const auto them = derivePqWalletKeys(otherSeed);
+
+  // The in-memory resolver needs registration metadata, not registration PoW.
+  // Neither registration authorization nor real-daemon admission is under test.
+  std::vector<uint8_t> registration;
+  ASSERT_TRUE(addPqAccountRegistrationToExtra(registration, mine.viewPub, mine.spendPub));
+  const auto reg = makePqPayTo(them, them, 1000000, 800000, 0x91, 0, 0, registration);
+  generator.setTxFee(getObjectHash(reg), 200000);
+  generator.addTxToBlockchain(reg);
+  const uint32_t first = wallet.reservePqDepositIndex();
+  const uint32_t second = wallet.reservePqDepositIndex();
+  const auto firstAddress = wallet.getAddress(1);
+  const auto secondAddress = wallet.getAddress(2);
+  const auto primaryAddress = wallet.getAddress(0);
+  EXPECT_EQ(first, scheme == PqDepositScheme::SingleKeyIndex ? 1u : 0u);
+  EXPECT_EQ(second, first + 1);
+
+  std::vector<PqSendOutput> fundingOutputs;
+  for (const auto bucket : {first, second}) {
+    PqSendOutput out{mine.viewPub, mine.spendPub, bucket == first ? 800000u : 900000u};
+    if (singleFunding) {
+      out.toPolicy = true;
+      out.recipientPolicyHash = CryptoPQ::singlePolicyHash(mine.seedMaster);
+      out.subaddrIndexT = scheme == PqDepositScheme::SingleKeyIndex ? bucket : uint64_t(bucket) + 1;
+    } else if (scheme == PqDepositScheme::SingleKeyIndex) {
+      out.subaddrIndexT = bucket;
+    } else {
+      out.recipientSpendPub = CryptoPQ::deriveDepositSpendKeys(mine.seedMaster, bucket).first;
+    }
+    fundingOutputs.push_back(out);
+  }
+  CryptoPQ::Hash256 genesis{};
+  std::memcpy(genesis.data(), currency.genesisBlockHash().data, genesis.size());
+  auto signing = pqSigningContextForHeight(node.getLocalBlockCount(), currency.pqUpgradeHeights(), genesis);
+  signing.txType = TX_PQ_V2;
+  PqSpendInput input;
+  std::fill(std::begin(input.prevTxid.data), std::end(input.prevTxid.data), 0x92);
+  input.amount = 3000000;
+  input.rho.fill(0x93);
+  const auto funding = buildPqTransaction({input}, fundingOutputs, them.spendPub, them.spendSk, 0, {}, signing);
+  const auto fundingId = getObjectHash(funding);
+  generator.setTxFee(fundingId, 1300000);
+  generator.addTxToBlockchain(funding);
+  const uint32_t targetHeight = recoveryHeight + (singleFunding ? 1 : parameters::PQ_RECOVERY_ACTIVATION_DEPTH);
+  generator.generateEmptyBlocks(targetHeight - node.getLocalBlockCount());
+  node.updateObservers();
+  const auto tip = node.getLastLocalBlockHeight();
+  pumpUntil(dispatcher, wallet, [&] { return wallet.pqSyncedHeight() >= tip; });
+  ASSERT_EQ(wallet.getActualBalance(firstAddress), 800000u);
+  ASSERT_EQ(wallet.getActualBalance(secondAddress), 900000u);
+  ASSERT_EQ(wallet.getActualBalance(primaryAddress), 0u);
+
+  PaymentService::WalletConfiguration configuration{path, "pass"};
+  PaymentService::WalletService service(currency, dispatcher, node, wallet, configuration, logger);
+  PaymentService::SendTransaction::Request request;
+  request.sourceAddresses = {firstAddress};
+  request.transfers.push_back({encodePqPolicyAddress(
+      pqWalletSingleAddress(them, parameters::CRYPTONOTE_PUBLIC_ADDRESS_BASE58_PREFIX), pqBech32Hrp(true)), 300000});
+  if (explicitChange) request.changeAddress = firstAddress;
+  std::string preparedHash, preparedHex;
+  std::vector<std::string> proofs;
+  const auto preparedError = service.prepareTransaction(request, preparedHash, preparedHex, proofs);
+  ASSERT_FALSE(preparedError) << preparedError.message();
+  Transaction prepared;
+  ASSERT_TRUE(fromBinaryArray(prepared, Common::fromHex(preparedHex)));
+  ASSERT_EQ(prepared.inputs.size(), 1u);
+  const auto& spent = boost::get<PqInput>(prepared.inputs[0]);
+  ASSERT_EQ(spent.prevTxid, fundingId);
+  ASSERT_EQ(spent.prevOutIndex, 0u);
+  EXPECT_EQ(prepared.txType, singleFunding ? TX_PQ_V2 : TX_PQ_RECOVERY);
+  const uint64_t change = prepared.outputs.at(1).amount;
+  EXPECT_GT(change, 0u);
+  std::vector<PqResolvedInput> resolved(1);
+  resolved[0].exists = true;
+  resolved[0].isPqOutput = true;
+  resolved[0].amount = funding.outputs[0].amount;
+  resolved[0].spendCommit = boost::get<PqOutput>(funding.outputs[0].target).spendCommit;
+  signing = pqSigningContextForHeight(node.getLocalBlockCount(), currency.pqUpgradeHeights(), genesis);
+  signing.txType = prepared.txType;
+  std::string why;
+  ASSERT_TRUE(checkPqTransactionSemantic(prepared, &why)) << why;
+  ASSERT_TRUE(checkPqTransactionInputs(prepared, resolved, parameters::MINIMUM_FEE, nullptr, &why, signing)) << why;
+  WalletLedger observer(mine);
+  observer.setDepositConfig(scheme, 2);
+  ASSERT_TRUE(observer.processTransaction(funding, fundingId, tip));
+  ASSERT_TRUE(observer.processTransaction(prepared, getObjectHash(prepared), WalletLedger::UNCONFIRMED_HEIGHT));
+  size_t ownChange = 0;
+  for (const auto& output : observer.outputs()) {
+    if (output.txid == getObjectHash(prepared)) {
+      ASSERT_TRUE(output.single);
+      EXPECT_EQ(output.depositIndex, first);
+      ++ownChange;
+    }
+  }
+  ASSERT_EQ(ownChange, 1u);
+  EXPECT_EQ(observer.depositBalance(first), change);
+  EXPECT_EQ(observer.depositBalance(second), 900000u);
+  EXPECT_EQ(wallet.getActualBalance(firstAddress), 800000u);  // prepare reserves nothing
+  EXPECT_EQ(node.relayCount(), 0u);
+
+  std::string sentHash;
+  node.setNextTransactionError();
+  EXPECT_TRUE(service.sendTransaction(request, sentHash));
+  EXPECT_EQ(node.relayCount(), 1u);
+  EXPECT_EQ(wallet.getActualBalance(firstAddress), 800000u);
+  EXPECT_EQ(wallet.getActualBalance(secondAddress), 900000u);
+  EXPECT_EQ(wallet.getPendingBalance(), 0u);
+  node.setNextTransactionToPool();
+  const auto sendError = service.sendTransaction(request, sentHash);
+  ASSERT_FALSE(sendError) << sendError.message();
+  EXPECT_EQ(node.relayCount(), 2u);
+  Crypto::Hash sentId;
+  ASSERT_TRUE(Common::podFromHex(sentHash, sentId));
+  Transaction sent;
+  ASSERT_TRUE(generator.getTransactionByHash(sentId, sent, true));
+  EXPECT_EQ(sent.outputs.at(1).amount, change);
+  EXPECT_EQ(wallet.getActualBalance(firstAddress), 0u);
+  EXPECT_EQ(wallet.getActualBalance(secondAddress), 900000u);
+  EXPECT_EQ(wallet.getPendingBalance(firstAddress), change);
+  const auto relays = node.relayCount();
+  EXPECT_TRUE(service.sendTransaction(request, preparedHash));
+  EXPECT_EQ(node.relayCount(), relays);  // no borrowing another deposit's input
+  wallet.save();
+  wallet.shutdown();
+
+  WalletGreen reopened(dispatcher, currency, node, logger);
+  reopened.load(path, "pass");
+  EXPECT_EQ(reopened.getActualBalance(firstAddress), 0u);
+  EXPECT_EQ(reopened.getActualBalance(secondAddress), 900000u);
+  EXPECT_EQ(reopened.getPendingBalance(firstAddress), change);
+  generator.setTxFee(sentId, 800000 - 300000 - change);
+  generator.putTxPoolToBlockchain();
+  node.updateObservers();
+  pumpUntil(dispatcher, reopened, [&] { return reopened.getActualBalance(firstAddress) == change; });
+  ASSERT_EQ(reopened.getActualBalance(firstAddress), change);
+  EXPECT_EQ(reopened.getActualBalance(secondAddress), 900000u);
+  EXPECT_EQ(reopened.getActualBalance(primaryAddress), 0u);
+  reopened.rescan(0);
+  pumpUntil(dispatcher, reopened, [&] { return reopened.getActualBalance(firstAddress) == change; });
+  EXPECT_EQ(reopened.getActualBalance(firstAddress), change);
+  EXPECT_EQ(reopened.getActualBalance(secondAddress), 900000u);
+  PqSendOutput next{them.viewPub, them.spendPub, 10000};
+  next.toPolicy = true;
+  next.recipientPolicyHash = CryptoPQ::singlePolicyHash(them.seedMaster);
+  const auto respent = reopened.preparePqTransfer({next}, 0, 0, {}, {firstAddress}, firstAddress);
+  ASSERT_EQ(respent.selected.size(), 1u);
+  EXPECT_TRUE(respent.selected[0].single);
+  EXPECT_EQ(respent.selected[0].depositIndex, first);
+  EXPECT_EQ(reopened.getActualBalance(secondAddress), 900000u);
+  reopened.shutdown();
+  boost::filesystem::remove(path);
+}
+}  // namespace
+
+TEST(PqWalletIntegration, RecoverySingleKeyIndexChangeKeepsSourceAccounting) {
+  for (const bool singleFunding : {false, true}) {
+    for (const bool explicitChange : {false, true}) {
+      recoveryChangeRpcScenario(PqDepositScheme::SingleKeyIndex, singleFunding, explicitChange);
+    }
+  }
+}
+
+TEST(PqWalletIntegration, RecoveryAggregatedChangeKeepsSourceAccounting) {
+  for (const bool singleFunding : {false, true}) {
+    for (const bool explicitChange : {false, true}) {
+      recoveryChangeRpcScenario(PqDepositScheme::AggregatedMultikey, singleFunding, explicitChange);
+    }
+  }
+}
 
 TEST(PqWalletIntegration, DISABLED_BatchBalanceRpcBenchmark) {
   constexpr size_t addressCount = 128;
@@ -940,6 +1139,150 @@ TEST(PqWalletIntegration, AggregatedDepositReceivesAndSpends) {
   EXPECT_LT(wallet.getActualBalance(), 800000u - 300000u);  // < change ceiling (fee paid)
 
   wallet.shutdown();
+  boost::filesystem::remove(path);
+}
+
+// Recovery mode, straight through WalletGreen (no WalletService, so no recipient
+// labels are passed in): a spend from a deposit with that deposit as the change
+// address puts no change on a legacy commitment. The change goes to the wallet's
+// own SINGLE, routed back to the same deposit, on the prepare and relay paths; the
+// sent-payment record names the payee by its address v2; the ledger keeps the
+// change on that deposit across a rescan, and a reopened wallet spends it as
+// SINGLE at once (no coinbase-maturity hold on a restored SINGLE output).
+TEST(PqWalletIntegration, RecoveryModeDirectSendKeepsDepositChangeOnSingle) {
+  System::Dispatcher dispatcher;
+  Logging::ConsoleLogger logger(Logging::ERROR);
+  const uint32_t recoveryOnly = 3;
+  CryptoNote::Currency currency = CryptoNote::CurrencyBuilder(logger)
+      .testnet(true)
+      .upgradeHeightV2(1).upgradeHeightV3(1).upgradeHeightV4(1)
+      .upgradeHeightV5(1000000).upgradeHeightV6(1000000)
+      .pqRescueForkHeight(1)
+      .pqRecoveryOnlyHeight(recoveryOnly)
+      .currency();
+  TestBlockchainGenerator generator(currency);
+  INodeTrivialRefreshStub node(generator);
+  CryptoNote::WalletGreen wallet(dispatcher, currency, node, logger);
+
+  const std::string path = "pq_recovery_change.wallet";
+  boost::filesystem::remove(path);
+  wallet.initialize(path, "pass");
+  wallet.createAddress();
+  Crypto::SecretKey spend = wallet.getAddressSpendKey(0).secretKey;
+  CryptoNote::PqWalletKeys mine = pqKeysFromWalletSeed(spend);
+  ASSERT_EQ(wallet.reservePqDepositIndex(), 0u);
+  const std::string primaryAddr = wallet.getAddress(0);
+  const std::string depositAddr = wallet.getAddress(1);
+
+  CryptoNote::PqWalletKeys depositRecipient = mine;
+  depositRecipient.spendPub = CryptoPQ::deriveDepositSpendKeys(mine.seedMaster, 0).first;
+  Crypto::SecretKey otherSecret;
+  for (std::size_t i = 0; i < sizeof(otherSecret.data); ++i)
+    otherSecret.data[i] = static_cast<uint8_t>(i * 13 + 9);
+  CryptoNote::PqWalletKeys them = CryptoNote::derivePqWalletKeys(otherSecret);
+
+  CryptoNote::Transaction funding = makePqPayTo(them, depositRecipient, 100000000, 90000000, 0x4d);
+  generator.setTxFee(CryptoNote::getObjectHash(funding), 100000000 - 90000000);
+  generator.addTxToBlockchain(funding);
+  // Past RECOVERY_ONLY and its activation depth: legacy outputs need a xi-proof now.
+  while (node.getLocalBlockCount() <
+         recoveryOnly + CryptoNote::parameters::PQ_RECOVERY_ACTIVATION_DEPTH + 1) {
+    generator.generateEmptyBlocks(1);
+  }
+  node.updateObservers();
+  pumpUntil(dispatcher, wallet, [&]() { return wallet.getActualBalance(depositAddr) == 90000000u; });
+  ASSERT_EQ(wallet.getActualBalance(depositAddr), 90000000u);
+
+  // A v2 (SINGLE) recipient: recovery mode pays only those.
+  CryptoPQ::SeedMaster payeeSeed{};
+  for (std::size_t i = 0; i < payeeSeed.size(); ++i) payeeSeed[i] = static_cast<uint8_t>(i * 5 + 1);
+  CryptoNote::PqSendOutput payee{CryptoPQ::deriveViewKeys(payeeSeed).first, CryptoPQ::DsaPublicKey{}, 1000000};
+  payee.toPolicy = true;
+  payee.recipientPolicyHash = CryptoPQ::singlePolicyHash(payeeSeed);
+
+  // Count the outputs of `tx` this wallet owns, on SINGLE (`policy`) or legacy keys.
+  CryptoPQ::PqScanKeys scan = CryptoNote::pqScanKeys(mine);
+  scan.hasPolicy = true;
+  scan.policyHash = CryptoPQ::singlePolicyHash(mine.seedMaster);
+  CryptoPQ::PqScanKeys depositScan = scan;
+  depositScan.spendPub = depositRecipient.spendPub;
+  auto owned = [&](const CryptoNote::Transaction& tx, bool policy) {
+    const CryptoPQ::Hash256 ih = CryptoNote::pqTransactionInputsHash(tx);
+    std::size_t n = 0;
+    for (uint32_t i = 0; i < tx.outputs.size(); ++i) {
+      const auto& po = boost::get<CryptoNote::PqOutput>(tx.outputs[i].target);
+      CryptoPQ::PqScanOutput so;
+      so.outputIndex = i;
+      so.amount = tx.outputs[i].amount;
+      std::memcpy(so.kemCt.data(), po.kemCt.data(), so.kemCt.size());
+      so.encPayload = po.encPayload;
+      std::memcpy(so.spendCommit.data(), po.spendCommit.data, 32);
+      for (const auto* k : {&scan, &depositScan}) {
+        const auto o = CryptoPQ::scanPqOutput(*k, ih, so);
+        if (o && o->policy == policy) { ++n; break; }
+      }
+    }
+    return n;
+  };
+
+  // Prepare path: nothing reserved, and the change is on SINGLE.
+  CryptoNote::PqSendResult prepared = wallet.preparePqTransfer(
+      {payee}, 0, 0, {}, /*sourceAddresses*/ {depositAddr}, /*changeAddress*/ depositAddr);
+  EXPECT_EQ(prepared.tx.txType, CryptoNote::TX_PQ_RECOVERY);
+  ASSERT_GT(prepared.change, 0u);
+  EXPECT_EQ(owned(prepared.tx, false), 0u);
+  EXPECT_EQ(owned(prepared.tx, true), 1u);
+  EXPECT_EQ(wallet.getActualBalance(depositAddr), 90000000u);
+
+  // Relay path: the same rule, and the ledger credits the change to the deposit.
+  node.setNextTransactionToPool();
+  CryptoNote::PqSendResult sent = wallet.sendPqTransfer(
+      {payee}, 0, 0, {}, /*sourceAddresses*/ {depositAddr}, /*changeAddress*/ depositAddr);
+  EXPECT_EQ(sent.tx.txType, CryptoNote::TX_PQ_RECOVERY);
+  ASSERT_GT(sent.change, 0u);
+  EXPECT_EQ(owned(sent.tx, false), 0u);
+  EXPECT_EQ(owned(sent.tx, true), 1u);
+  generator.setTxFee(CryptoNote::getObjectHash(sent.tx), sent.fee);
+  generator.putTxPoolToBlockchain();
+  node.updateObservers();
+  pumpUntil(dispatcher, wallet, [&]() { return wallet.getActualBalance(depositAddr) == sent.change; });
+  EXPECT_EQ(wallet.getActualBalance(depositAddr), sent.change);
+  EXPECT_EQ(wallet.getActualBalance(primaryAddr), 0u);
+  EXPECT_EQ(wallet.getActualBalance(), sent.change);
+
+  // The payee was given as keys, not as a string: its label is its address v2.
+  CryptoNote::SentPaymentRecord record;
+  ASSERT_TRUE(wallet.copyPaymentProofs(CryptoNote::getObjectHash(sent.tx), record));
+  ASSERT_EQ(record.recipients.size(), 1u);
+  EXPECT_EQ(record.recipients[0].address,
+            CryptoNote::encodePqPolicyAddress(CryptoNote::makePqPolicyAddress(
+                CryptoNote::parameters::CRYPTONOTE_PUBLIC_ADDRESS_BASE58_PREFIX,
+                payee.recipientViewPub, payee.recipientPolicyHash),
+                CryptoNote::pqBech32Hrp(true)));
+
+  // A rescan finds the change on SINGLE again, on the same deposit, once.
+  wallet.rescan(0);
+  pumpUntil(dispatcher, wallet, [&]() { return wallet.getActualBalance(depositAddr) == sent.change; });
+  EXPECT_EQ(wallet.getActualBalance(depositAddr), sent.change);
+  EXPECT_EQ(wallet.getActualBalance(primaryAddr), 0u);
+  EXPECT_EQ(wallet.getActualBalance(), sent.change);
+
+  // And a reopened wallet spends it as SINGLE: no xi-proof, nothing reserved twice.
+  wallet.save();
+  wallet.shutdown();
+  {
+    CryptoNote::WalletGreen reloaded(dispatcher, currency, node, logger);
+    ASSERT_NO_THROW(reloaded.load(path, "pass"));
+    // Straight from the restored ledger: a SINGLE output is no reward, so it is
+    // not held back to coinbase maturity once the session-only scan flag is gone.
+    EXPECT_EQ(reloaded.getActualBalance(), sent.change);
+    EXPECT_EQ(reloaded.getActualBalance(depositAddr), sent.change);
+    CryptoNote::PqSendResult again = reloaded.preparePqTransfer({payee});
+    EXPECT_TRUE(again.tx.pqXiProofs.empty());
+    EXPECT_EQ(again.tx.pqPolicySignatures.size(), 1u);
+    EXPECT_EQ(reloaded.getActualBalance(), sent.change);
+    reloaded.shutdown();
+  }
   boost::filesystem::remove(path);
 }
 

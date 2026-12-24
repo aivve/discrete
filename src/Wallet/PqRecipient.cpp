@@ -35,6 +35,10 @@ const char* const kUntrustedResolverMessage =
     "pass --trusted-daemon if you trust this one. Remote resolvers reached over "
     "plain HTTP, or with certificate verification disabled, are not trusted.";
 
+const char* const kPolicyAddressNotAcceptedMessage =
+    "This is an address v2 (a SINGLE spend policy). It can receive payments, but it "
+    "carries no ML-DSA key, so it cannot be used here.";
+
 namespace {
 // Both sides are hex, but only one of them is ours; the daemon's casing is not
 // ours to assume.
@@ -62,10 +66,13 @@ bool fail(std::string* error, const char* message) {
 bool resolvePqRecipient(INode& node, bool testnet, const std::string& s,
                         CryptoPQ::KemPublicKey& viewPub,
                         CryptoPQ::DsaPublicKey& spendPub, uint64_t& subaddrIndexT,
-                        std::string* error) {
+                        std::string* error, PqPolicyRecipient* policy) {
   subaddrIndexT = 0;
   if (error != nullptr) {
     error->clear();
+  }
+  if (policy != nullptr) {
+    *policy = PqPolicyRecipient{};
   }
 
   // 1. A raw PQ address carries both keys directly (subaddress T = 0). Only this
@@ -75,6 +82,19 @@ bool resolvePqRecipient(INode& node, bool testnet, const std::string& s,
   if (CryptoNote::decodePqAddress(s, testnet, addr)) {
     viewPub = addr.viewPub;
     spendPub = addr.spendPub;
+    return true;
+  }
+
+  // 1b. An address v2 carries the view key and a SINGLE policyHash (spec 6.3).
+  CryptoNote::PqPolicyAddress policyAddr;
+  if (CryptoNote::decodePqPolicyAddress(s, testnet, policyAddr)) {
+    if (policy == nullptr) {
+      return fail(error, kPolicyAddressNotAcceptedMessage);
+    }
+    viewPub = policyAddr.viewPub;
+    spendPub.fill(0);
+    policy->toPolicy = true;
+    policy->policyHash = policyAddr.policyHash;
     return true;
   }
 

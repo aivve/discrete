@@ -29,6 +29,7 @@
 #include "CryptoNoteCore/Currency.h"
 #include "CryptoNoteCore/TransactionExtra.h"
 #include "PqTxType.h"
+#include "crypto_pq/PqPolicy.h"
 #include "crypto_pq/PqScan.h"
 #include "crypto_pq/PqDerive.h"
 #include "crypto_pq/PqSeed.h"
@@ -61,12 +62,23 @@ void readPod(std::istream& is, T& v) {
 // v<=7 blob needs the one-shot remap in setDepositConfig(). Older blobs load with
 // the missing fields defaulted (history empty / depositIndex primary / spentTxid
 // zero / paymentId zero / coinbase false) and repopulate on the next rescan.
-constexpr uint8_t kPqStateFormatVersion = 8;
+// v9 appends a trailer with PqWalletOutput::single per output (outputs paid to the
+// wallet's SINGLE policy); older blobs hold none, so the flag defaults to false.
+constexpr uint8_t kPqStateFormatVersion = 9;
+
+CryptoPQ::PqScanKeys scanKeysWithPolicy(const PqWalletKeys& keys) {
+  CryptoPQ::PqScanKeys scan = pqScanKeys(keys);
+  // The SINGLE policy is derived from the seed (spec 6.4), so every wallet that
+  // holds its seed recognizes outputs paid to its address v2.
+  scan.hasPolicy = true;
+  scan.policyHash = CryptoPQ::singlePolicyHash(keys.seedMaster);
+  return scan;
+}
 
 }  // namespace
 
 WalletLedger::WalletLedger(const PqWalletKeys& keys)
-    : m_scanKeys(pqScanKeys(keys)), m_spendPub(keys.spendPub), m_seedMaster(keys.seedMaster),
+    : m_scanKeys(scanKeysWithPolicy(keys)), m_spendPub(keys.spendPub), m_seedMaster(keys.seedMaster),
       m_hasSeedMaster(true) {}
 
 WalletLedger::WalletLedger(const PqTrackingKeys& keys)
@@ -132,16 +144,12 @@ bool WalletLedger::processTransaction(const TransactionPrefix& tx, const Crypto:
       continue;  // only PqInputs spend PQ outputs (coinbase BaseInput etc. do not)
     }
     const PqInput& in = boost::get<PqInput>(input);
-    if (in.authPub.size() != PQ_AUTH_PUB_SIZE || in.rhoReveal.size() != PQ_RHO_SIZE) {
+    // The consensus nullifier of either form: v1 for a legacy input, v2 for a
+    // SINGLE policy input. A malformed input yields the zero hash, never ours.
+    const Crypto::Hash nf = pqNullifier(in);
+    if (nf == Crypto::Hash{}) {
       continue;
     }
-    CryptoPQ::DsaPublicKey authPub;
-    std::memcpy(authPub.data(), in.authPub.data(), authPub.size());
-    CryptoPQ::Rho rho;
-    std::memcpy(rho.data(), in.rhoReveal.data(), rho.size());
-    CryptoPQ::Hash256 inPrevTxid;
-    std::memcpy(inPrevTxid.data(), in.prevTxid.data, 32);
-    Crypto::Hash nf = toHash(CryptoPQ::nullifier(authPub, rho, inPrevTxid, in.prevOutIndex));
 
     auto it = m_byNullifier.find(nf);
     if (it != m_byNullifier.end()) {
@@ -267,7 +275,22 @@ bool WalletLedger::processTransaction(const TransactionPrefix& tx, const Crypto:
     // the future spending input will produce.
     CryptoPQ::Hash256 ownTxid;
     std::memcpy(ownTxid.data(), txid.data, 32);
-    Crypto::Hash nf = toHash(CryptoPQ::nullifier(ownerSpendPub, owned->rho, ownTxid, i));
+    // An output paid to our SINGLE policy is spent under nullifier v2.
+    Crypto::Hash nf = owned->policy
+        ? toHash(CryptoPQ::nullifierV2(m_scanKeys.policyHash, owned->rho, ownTxid, i))
+        : toHash(CryptoPQ::nullifier(ownerSpendPub, owned->rho, ownTxid, i));
+    if (owned->policy) {
+      // SINGLE shares spending authority, but its encrypted route still names
+      // the accounting bucket. Aggregate deposit i uses T=i+1 (T=0 is primary);
+      // SingleKeyIndex keeps T equal to the deposit index as before.
+      const uint64_t route = owned->subaddrIndexT;
+      if (m_depositScheme == PqDepositScheme::AggregatedMultikey && route != 0) {
+        depositIndex = route - 1 <= PQ_MAX_DEPOSIT_ROUTE
+            ? static_cast<uint32_t>(route - 1) : PQ_UNATTRIBUTED_DEPOSIT;
+      } else {
+        depositIndex = pqDepositIndexForRoute(route);
+      }
+    }
     auto existing = m_byNullifier.find(nf);
     if (existing != m_byNullifier.end()) {
       // Already recorded (idempotent re-scan). If we first saw this output in the
@@ -294,6 +317,7 @@ bool WalletLedger::processTransaction(const TransactionPrefix& tx, const Crypto:
     rec.observedTransfer = tx.txType != TX_COINBASE;
     rec.spent = false;
     rec.depositIndex = depositIndex;
+    rec.single = owned->policy;
     m_byNullifier.emplace(nf, m_outputs.size());
     m_outputs.push_back(rec);
     credited += rec.amount;
@@ -444,6 +468,10 @@ bool WalletLedger::isSpendable(const PqWalletOutput& o) const {
   // row can originate from a v4-v6 cache that defaulted its coinbase flag.
   const auto* row = historyByTxid(o.txid);
   if (row && row->coinbase) return false;
+  // A coinbase commits to spendCommit(miner key, coinbaseRho), never to a SINGLE
+  // policy, so an output paid to the wallet's SINGLE policy is no reward. The
+  // nullifier test below would not recognize it either (it opens nullifier v2).
+  if (o.single) return true;
   // The historical coinbase scanner always credited the primary bucket,
   // including miner rewards addressed to a derived spend key.
   if (o.depositIndex != PQ_PRIMARY_DEPOSIT) return true;
@@ -608,6 +636,7 @@ std::vector<PqSpendInput> WalletLedger::spendableInputs() const {
     si.amount = o.amount;
     si.rho = o.rho;
     si.depositIndex = o.depositIndex;
+    si.single = o.single;
     out.push_back(si);
   }
   return out;
@@ -750,6 +779,12 @@ void WalletLedger::save(std::ostream& os) const {
     uint8_t coinbase = t.coinbase ? 1 : 0;
     writePod(os, coinbase);  // v7
   }
+  // v9: one SINGLE flag per output, in output order, after everything else, so a
+  // v9 blob is a v8 blob plus this trailer.
+  for (const auto& o : m_outputs) {
+    uint8_t single = o.single ? 1 : 0;
+    writePod(os, single);
+  }
 }
 
 void WalletLedger::clearScanCache() {
@@ -771,7 +806,8 @@ void WalletLedger::load(std::istream& is) {
   // empty history, spentTxid / paymentId = zero, coinbase = false) and repopulate on
   // rescan. Anything older/unknown -> start empty.
   if (!is || (version != 2 && version != 3 && version != 4 && version != 5 &&
-              version != 6 && version != 7 && version != kPqStateFormatVersion)) {
+              version != 6 && version != 7 && version != 8 &&
+              version != kPqStateFormatVersion)) {
     m_outputs.clear();
     m_byNullifier.clear();
     m_history.clear();
@@ -838,6 +874,14 @@ void WalletLedger::load(std::istream& is) {
       if (!is) break;
       m_historyByTxid.emplace(t.txid, m_history.size());
       m_history.push_back(t);
+    }
+  }
+  // v9 trailer: SINGLE flags in output order.
+  if (version >= 9 && is) {
+    for (auto& o : m_outputs) {
+      uint8_t single = 0;
+      readPod(is, single);
+      o.single = single != 0;
     }
   }
   if (!is) {

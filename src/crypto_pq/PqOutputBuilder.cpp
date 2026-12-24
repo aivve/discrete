@@ -23,6 +23,7 @@
 
 #include "PqAead.h"
 #include "PqRandom.h"
+#include "PqRescue.h"
 #include "PqScan.h"
 #include "Common/SecureMemory.h"
 
@@ -42,11 +43,10 @@ std::array<uint8_t, 40> makeAad(const Hash256& outContext, uint64_t amount) {
   return aad;
 }
 
-}  // namespace
-
-PqBuiltOutput buildPqOutput(const KemCiphertext& kemCt,
+// The delivery half of an output (KEM ciphertext, AEAD payload, out_context),
+// shared by legacy and policy outputs; the caller sets spendCommit.
+PqBuiltOutput buildDelivery(const KemCiphertext& kemCt,
                             const KemShared& ss,
-                            const DsaPublicKey& recipientSpendPub,
                             const Hash256& inputsHash,
                             uint32_t outputIndex,
                             uint64_t amount,
@@ -75,9 +75,35 @@ PqBuiltOutput buildPqOutput(const KemCiphertext& kemCt,
   out.encPayload = aead_encrypt(aeadKey, nonce,
                                 aad.data(), aad.size(),
                                 plaintext.data(), plaintext.size());
+  return out;
+}
 
+}  // namespace
+
+PqBuiltOutput buildPqOutput(const KemCiphertext& kemCt,
+                            const KemShared& ss,
+                            const DsaPublicKey& recipientSpendPub,
+                            const Hash256& inputsHash,
+                            uint32_t outputIndex,
+                            uint64_t amount,
+                            const Rho& rho,
+                            uint64_t subaddrIndexT) {
+  PqBuiltOutput out = buildDelivery(kemCt, ss, inputsHash, outputIndex, amount, rho, subaddrIndexT);
   // Ownership binding: the recipient's LONG-TERM spend key, not a per-output key.
   out.spendCommit = spendCommit(recipientSpendPub, rho);
+  return out;
+}
+
+PqBuiltOutput buildPqPolicyOutput(const KemCiphertext& kemCt,
+                                  const KemShared& ss,
+                                  const Hash256& recipientPolicyHash,
+                                  const Hash256& inputsHash,
+                                  uint32_t outputIndex,
+                                  uint64_t amount,
+                                  const Rho& rho,
+                                  uint64_t subaddrIndexT) {
+  PqBuiltOutput out = buildDelivery(kemCt, ss, inputsHash, outputIndex, amount, rho, subaddrIndexT);
+  out.spendCommit = policySpendCommit(recipientPolicyHash, rho);
   return out;
 }
 
@@ -110,6 +136,36 @@ PqBuiltOutput buildPqOutput(const KemPublicKey& recipientViewPub,
       encapsulation.second, recipientSpendPub, inputsHash, scan, PqScanMode::StrictV2);
   if (!selfCheck || selfCheck->subaddrIndexT != subaddrIndexT) {
     throw std::runtime_error("buildPqOutput: sender self-check failed");
+  }
+  return output;
+}
+
+PqBuiltOutput buildPqPolicyOutput(const KemPublicKey& recipientViewPub,
+                                  const Hash256& recipientPolicyHash,
+                                  const Hash256& inputsHash,
+                                  uint32_t outputIndex,
+                                  uint64_t amount,
+                                  uint64_t subaddrIndexT) {
+  auto encapsulation = kem_encaps(recipientViewPub);
+  Tools::SecretLock sharedLock(encapsulation.second.data(), encapsulation.second.size());
+
+  Rho rho{};
+  secure_random_bytes(rho.data(), rho.size());
+  PqBuiltOutput output = buildPqPolicyOutput(
+      encapsulation.first, encapsulation.second, recipientPolicyHash,
+      inputsHash, outputIndex, amount, rho, subaddrIndexT);
+
+  // Sender self-check: the receiver's policy scan predicate.
+  PqScanOutput scan;
+  scan.outputIndex = outputIndex;
+  scan.amount = amount;
+  scan.kemCt = output.kemCt;
+  scan.encPayload = output.encPayload;
+  scan.spendCommit = output.spendCommit;
+  auto selfCheck = scanPqPolicyOutputWithSharedSecret(
+      encapsulation.second, recipientPolicyHash, inputsHash, scan);
+  if (!selfCheck || !selfCheck->policy || selfCheck->subaddrIndexT != subaddrIndexT) {
+    throw std::runtime_error("buildPqPolicyOutput: sender self-check failed");
   }
   return output;
 }

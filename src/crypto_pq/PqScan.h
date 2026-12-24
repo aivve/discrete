@@ -53,6 +53,9 @@ struct PqOwnedOutput {
   uint64_t subaddrIndexT = 0;  // deposit routing index; 0 for single-address wallets
   Rho      rho{};
   Hash256  outContext{};
+  // True when the output commits to the scanning wallet's SINGLE policy
+  // (policySpendCommit(policyHash, rho)) instead of its legacy spend key.
+  bool     policy = false;
 };
 
 // The keys required to scan. viewSk decapsulates; spendPub recomputes the
@@ -60,6 +63,10 @@ struct PqOwnedOutput {
 struct PqScanKeys {
   KemSecretKey viewSk;
   DsaPublicKey spendPub;
+  // The wallet's SINGLE policy (DISCRETE-AUTH-SPEC-001, 6.2). When set, an
+  // output whose spendCommit is policySpendCommit(policyHash, rho) is ours too.
+  bool         hasPolicy = false;
+  Hash256      policyHash{};
 };
 
 // One candidate output as seen on chain. `amount` is the plain on-chain amount
@@ -88,6 +95,14 @@ std::optional<PqOwnedOutput> scanPqOutputWithSharedSecret(
 // the pre-v2 derivation at T=0; StrictV2 does not. Returns the owned record or nullopt
 // otherwise (not ours, OR a legacy nonzero-T output, OR tampered —
 // indistinguishable by design).
+// Same, for an output paid to a SINGLE policy (address v2): ownership is
+// policySpendCommit(recipientPolicyHash, rho) == spendCommit.
+std::optional<PqOwnedOutput> scanPqPolicyOutputWithSharedSecret(
+    const KemShared& sharedSecret,
+    const Hash256& recipientPolicyHash,
+    const Hash256& inputsHash,
+    const PqScanOutput& out);
+
 std::optional<PqOwnedOutput> scanPqOutput(const PqScanKeys& keys,
                                           const Hash256& inputsHash,
                                           const PqScanOutput& out,

@@ -248,4 +248,67 @@ bool decodePqAddress(const std::string& str, bool testnet, PqAddress& out) {
   return parsePayload(payload, out);
 }
 
+namespace {
+
+std::string policyChecksumPreimage(const PqPolicyAddress& addr) {
+  std::string m;
+  m.push_back(static_cast<char>(addr.version));
+  writeVarint(m, addr.networkPrefix);
+  m.append(reinterpret_cast<const char*>(addr.viewPub.data()), addr.viewPub.size());
+  m.append(reinterpret_cast<const char*>(addr.policyHash.data()), addr.policyHash.size());
+  return m;
+}
+
+bool parsePolicyPayload(const std::string& p, PqPolicyAddress& out) {
+  std::size_t pos = 0;
+  if (p.empty()) return false;
+  out.version = static_cast<uint8_t>(p[pos++]);
+  if (out.version != kPqAddressVersionPolicy) return false;
+  if (!readVarint(p, pos, out.networkPrefix)) return false;
+  if (p.size() - pos != out.viewPub.size() + out.policyHash.size() + 4) return false;
+  std::memcpy(out.viewPub.data(), p.data() + pos, out.viewPub.size());
+  pos += out.viewPub.size();
+  std::memcpy(out.policyHash.data(), p.data() + pos, out.policyHash.size());
+  pos += out.policyHash.size();
+  std::memcpy(out.checksum.data(), p.data() + pos, 4);
+  return pqPolicyAddressChecksum(out) == out.checksum;
+}
+
+}  // namespace
+
+std::array<uint8_t, 4> pqPolicyAddressChecksum(const PqPolicyAddress& addr) {
+  std::string pre = policyChecksumPreimage(addr);
+  CryptoPQ::Hash256 h = CryptoPQ::sha3_256(pre.data(), pre.size());
+  std::array<uint8_t, 4> chk{};
+  std::memcpy(chk.data(), h.data(), 4);
+  return chk;
+}
+
+PqPolicyAddress makePqPolicyAddress(uint64_t networkPrefix,
+                                    const CryptoPQ::KemPublicKey& viewPub,
+                                    const std::array<uint8_t, 32>& policyHash) {
+  PqPolicyAddress a;
+  a.networkPrefix = networkPrefix;
+  a.viewPub = viewPub;
+  a.policyHash = policyHash;
+  a.checksum = pqPolicyAddressChecksum(a);
+  return a;
+}
+
+std::string encodePqPolicyAddress(const PqPolicyAddress& addr, const std::string& hrp) {
+  if (addr.version != kPqAddressVersionPolicy) return std::string();
+  std::string payload = policyChecksumPreimage(addr);
+  const std::array<uint8_t, 4> chk = pqPolicyAddressChecksum(addr);
+  payload.append(reinterpret_cast<const char*>(chk.data()), chk.size());
+  return extendedBech32mEncode(hrp, payload);
+}
+
+bool decodePqPolicyAddress(const std::string& str, bool testnet, PqPolicyAddress& out) {
+  std::string payload;
+  if (!extendedBech32mDecode(str, pqBech32Hrp(testnet), payload)) {
+    return false;
+  }
+  return parsePolicyPayload(payload, out);
+}
+
 }  // namespace CryptoNote
