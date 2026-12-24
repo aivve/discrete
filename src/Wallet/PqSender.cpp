@@ -477,6 +477,13 @@ PqSendResult buildPqSend(const std::vector<PqSpendInput>& available,
                                 : (recovery && singleActive)
                                       ? ownSingleDestination(keys)
                                       : PqSendOutput{keys.viewPub, keys.spendPub, 0, 0, 0};
+  if (recovery && singleActive && selected.sum > required && req.hasChangeDest) {
+    if (!changeTmpl.toPolicy || changeTmpl.recipientViewPub != keys.viewPub ||
+        changeTmpl.recipientPolicyHash != CryptoPQ::singlePolicyHash(keys.seedMaster)) {
+      throw PqSendError(PqSendErrorCode::RecoveryMode,
+                        "recovery change must use this wallet's own SINGLE policy");
+    }
+  }
 
   // Build, shedding swept inputs if the serialized size is over the cap. The
   // covering inputs are never shed: without them the payment cannot be made.

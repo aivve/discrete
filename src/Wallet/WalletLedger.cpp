@@ -280,7 +280,16 @@ bool WalletLedger::processTransaction(const TransactionPrefix& tx, const Crypto:
         ? toHash(CryptoPQ::nullifierV2(m_scanKeys.policyHash, owned->rho, ownTxid, i))
         : toHash(CryptoPQ::nullifier(ownerSpendPub, owned->rho, ownTxid, i));
     if (owned->policy) {
-      depositIndex = PQ_PRIMARY_DEPOSIT;  // one policy per wallet, no deposit routing
+      // SINGLE shares spending authority, but its encrypted route still names
+      // the accounting bucket. Aggregate deposit i uses T=i+1 (T=0 is primary);
+      // SingleKeyIndex keeps T equal to the deposit index as before.
+      const uint64_t route = owned->subaddrIndexT;
+      if (m_depositScheme == PqDepositScheme::AggregatedMultikey && route != 0) {
+        depositIndex = route - 1 <= PQ_MAX_DEPOSIT_ROUTE
+            ? static_cast<uint32_t>(route - 1) : PQ_UNATTRIBUTED_DEPOSIT;
+      } else {
+        depositIndex = pqDepositIndexForRoute(route);
+      }
     }
     auto existing = m_byNullifier.find(nf);
     if (existing != m_byNullifier.end()) {

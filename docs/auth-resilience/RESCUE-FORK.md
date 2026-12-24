@@ -67,6 +67,11 @@ wallets take the lower of their own schedule and the node's.
   refused (`RECOVERY_MODE`) and change goes to the wallet's own SINGLE. `rescue` pays the
   wallet's own SINGLE by default. Before recovery, change stays on the legacy key, which is
   cheaper to spend.
+- An owned change bucket stays attributed after migration to SINGLE: its existing
+  encrypted routing field is T=0 for primary, T=deposit index for SingleKeyIndex,
+  and T=deposit index+1 for AggregatedMultikey. Prepare and relay use the same rule;
+  the sender rejects a positive recovery change override outside the wallet's own
+  SINGLE policy. The wire and scan-cache layouts are unchanged.
 - Consolidation and `rescue` leave SINGLE outputs alone.
 
 ## Defaults chosen in this branch

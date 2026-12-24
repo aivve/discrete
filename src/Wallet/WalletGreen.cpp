@@ -2610,7 +2610,11 @@ PqSendResult WalletGreen::sendPqTransfer(const std::vector<PqSendOutput>& recipi
                               "change address is not owned by this wallet: " + changeAddress);
     }
     req.hasChangeDest = true;
-    req.changeDest = pqChangeTemplate(changeBucket);
+    const auto signing = pqSigningContextForHeight(req.signingHeight, req.upgradeHeights, req.genesisId);
+    const bool singleChange = req.upgradeHeights.recoveryOnly != 0xFFFFFFFFu &&
+        req.signingHeight >= req.upgradeHeights.recoveryOnly &&
+        signing.single && signing.groupedAuth && signing.useV2;
+    req.changeDest = pqChangeTemplate(changeBucket, singleChange);
   }
 
   // Build + reserve under the wallet lock: reading the spendable set and registering
@@ -2658,6 +2662,8 @@ PqSendResult WalletGreen::sendPqTransfer(const std::vector<PqSendOutput>& recipi
       ResolvedRecipient recipient{recipients[i].recipientViewPub,
                                   recipients[i].recipientSpendPub,
                                   recipients[i].subaddrIndexT};
+      recipient.policy = recipients[i].toPolicy;
+      recipient.policyHash = recipients[i].recipientPolicyHash;
       if (i >= result.proofs.size() ||
           verifyPqPaymentProof(result.proofs[i], req.genesisId, proofTx, recipient) != recipients[i].amount)
         throw std::runtime_error("payment-proof final verification failed");
@@ -2864,7 +2870,11 @@ PqSendResult WalletGreen::preparePqTransfer(const std::vector<PqSendOutput>& rec
                               "change address is not owned by this wallet: " + changeAddress);
     }
     req.hasChangeDest = true;
-    req.changeDest = pqChangeTemplate(changeBucket);
+    const auto signing = pqSigningContextForHeight(req.signingHeight, req.upgradeHeights, req.genesisId);
+    const bool singleChange = req.upgradeHeights.recoveryOnly != 0xFFFFFFFFu &&
+        req.signingHeight >= req.upgradeHeights.recoveryOnly &&
+        signing.single && signing.groupedAuth && signing.useV2;
+    req.changeDest = pqChangeTemplate(changeBucket, singleChange);
   }
 
   PqSendResult result;
@@ -3085,7 +3095,7 @@ uint32_t WalletGreen::pqAccountFingerprint() const {
                                           keys.viewPub.data(), keys.viewPub.size());
 }
 
-PqSendOutput WalletGreen::pqChangeTemplate(uint32_t depositIndex) const {
+PqSendOutput WalletGreen::pqChangeTemplate(uint32_t depositIndex, bool single) const {
   // Built exactly like a payment to that bucket's address, so the wallet re-scans the
   // change output back into the same bucket. The view key is shared across buckets.
   PqWalletKeys keys = derivePqWalletKeys(primarySeedMaster());
@@ -3093,6 +3103,17 @@ PqSendOutput WalletGreen::pqChangeTemplate(uint32_t depositIndex) const {
   o.amount = 0;
   o.unlockHeight = 0;
   o.recipientViewPub = keys.viewPub;
+  if (single) {
+    o.toPolicy = true;
+    o.recipientPolicyHash = CryptoPQ::singlePolicyHash(keys.seedMaster);
+    // Keep the owned bucket in the existing encrypted route. T=0 is primary;
+    // AggregatedMultikey deposit zero therefore starts at T=1. SingleKeyIndex
+    // already reserves T=0 and keeps its existing deposit route unchanged.
+    o.subaddrIndexT = depositIndex == PQ_PRIMARY_DEPOSIT ? 0
+        : m_pqDepositScheme == PqDepositScheme::SingleKeyIndex ? depositIndex
+        : static_cast<uint64_t>(depositIndex) + 1;
+    return o;
+  }
   if (depositIndex == PQ_PRIMARY_DEPOSIT) {
     o.recipientSpendPub = keys.spendPub;
     o.subaddrIndexT = 0;

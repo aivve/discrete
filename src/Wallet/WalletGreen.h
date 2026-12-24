@@ -378,7 +378,7 @@ private:
   // The change-output template (recipient view/spend pubkeys + subaddress T) for one of
   // our buckets, built exactly as a payment to that address would be so the wallet
   // re-scans the change into the same bucket. PQ_PRIMARY_DEPOSIT -> primary identity.
-  PqSendOutput pqChangeTemplate(uint32_t depositIndex) const;
+  PqSendOutput pqChangeTemplate(uint32_t depositIndex, bool single = false) const;
   // The user-facing address string for a ledger bucket (PQ_PRIMARY_DEPOSIT -> the
   // primary address, else the deposit address). Unlike getAddress() this never
   // throws on a bucket outside the issued range — SingleKeyIndex scanning finds

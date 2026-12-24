@@ -787,6 +787,121 @@ TEST(PqSingleWallet, LedgerTracksAPolicyOutputFromReceiptToSpendAndAcrossSaveLoa
   EXPECT_EQ(reloaded.balance(), 0u);
 }
 
+TEST(PqSingleWallet, RecoveryRejectsLegacyAndForeignChangeOverrides) {
+  WalletFixture w;
+  for (const bool singleFunding : {false, true}) {
+    const auto funded = singleFunding ? w.single(900000, 110) : w.legacy(900000, 111);
+    PqSendRequest req;
+    req.genesisId = chain();
+    req.scheme = PqDepositScheme::SingleKeyIndex;
+    req.deliveryV2Height = kFork;
+    req.upgradeHeights = forkHeights(kFork, kRecoveryOnly);
+    req.signingHeight = kRecoveryOnly + (singleFunding ? 1 : P::PQ_RECOVERY_ACTIVATION_DEPTH);
+    req.recipients = {toPolicy(10000)};
+    req.hasChangeDest = true;
+    req.changeDest = PqSendOutput{w.me.viewPub, w.me.spendPub, 0, 1};
+    EXPECT_THROW(buildPqSend({funded.input}, w.me, req), PqSendError);
+    req.changeDest.toPolicy = true;
+    req.changeDest.recipientPolicyHash = policyPayee().policyHash;
+    EXPECT_THROW(buildPqSend({funded.input}, w.me, req), PqSendError);
+    req.changeDest.recipientPolicyHash = w.myPolicy;
+    req.changeDest.recipientViewPub = policyPayee().viewPub;
+    EXPECT_THROW(buildPqSend({funded.input}, w.me, req), PqSendError);
+  }
+}
+
+TEST(PqSingleWallet, PolicyDepositChangeSurvivesReloadRetryAndRollback) {
+  WalletFixture w;
+  const auto them = legacyOwner();
+  for (const auto scheme : {PqDepositScheme::SingleKeyIndex, PqDepositScheme::AggregatedMultikey}) {
+    SCOPED_TRACE(static_cast<int>(scheme));
+    const uint32_t first = scheme == PqDepositScheme::SingleKeyIndex ? 1 : 0;
+    const uint32_t second = first + 1;
+    PqSendOutput mine{w.me.viewPub, w.me.spendPub, 700000};
+    mine.toPolicy = true;
+    mine.recipientPolicyHash = w.myPolicy;
+    auto a = mine;
+    a.amount = 800000;
+    a.subaddrIndexT = 1;
+    auto b = mine;
+    b.amount = 900000;
+    b.subaddrIndexT = 2;
+    const Built received = build({fundedLegacy(them, 3000000, 112)}, {mlDsaAuth(them)},
+                                 {mine, a, b}, singleContext());
+    const auto receivedId = getObjectHash(received.tx);
+    WalletLedger ledger(w.me);
+    ledger.setDepositConfig(scheme, 2);
+    ASSERT_TRUE(ledger.processTransaction(received.tx, receivedId, 100));
+    EXPECT_EQ(ledger.depositBalance(PQ_PRIMARY_DEPOSIT), 700000u);
+    EXPECT_EQ(ledger.depositBalance(first), 800000u);
+    EXPECT_EQ(ledger.depositBalance(second), 900000u);
+    std::stringstream state;
+    ledger.save(state);
+    WalletLedger reloaded(w.me);
+    reloaded.load(state);
+    reloaded.setDepositConfig(scheme, 2);
+    PqSendRequest req;
+    req.genesisId = chain();
+    req.scheme = scheme;
+    req.deliveryV2Height = kFork;
+    req.upgradeHeights = forkHeights(kFork, kRecoveryOnly);
+    req.signingHeight = kRecoveryOnly + 1;
+    req.sourceBuckets = {first};
+    req.recipients = {toPolicy(100000)};
+    req.hasChangeDest = true;
+    req.changeDest = a;
+    const auto sent = buildPqSend(reloaded.spendableInputs(), w.me, req);
+    ASSERT_EQ(sent.selected.size(), 1u);
+    EXPECT_EQ(sent.selected[0].depositIndex, first);
+    EXPECT_TRUE(sent.selected[0].single);
+    const auto sentId = getObjectHash(sent.tx);
+    ASSERT_TRUE(reloaded.processTransaction(sent.tx, sentId, WalletLedger::UNCONFIRMED_HEIGHT));
+    EXPECT_EQ(reloaded.depositBalance(first), sent.change);
+    EXPECT_EQ(reloaded.depositBalance(second), 900000u);
+    EXPECT_EQ(reloaded.depositBalance(PQ_PRIMARY_DEPOSIT), 700000u);
+    reloaded.processTransaction(sent.tx, sentId, WalletLedger::UNCONFIRMED_HEIGHT);
+    EXPECT_EQ(reloaded.depositBalance(first), sent.change);
+    EXPECT_THROW(buildPqSend(reloaded.spendableInputs(), w.me, req), PqSendError);
+    std::stringstream pending;
+    reloaded.save(pending);
+    WalletLedger reopened(w.me);
+    reopened.load(pending);
+    reopened.setDepositConfig(scheme, 2);
+    EXPECT_EQ(reopened.depositBalance(first), sent.change);
+    reopened.removeUnconfirmedTransaction(sentId);
+    EXPECT_EQ(reopened.depositBalance(first), 800000u);
+    EXPECT_EQ(reopened.depositBalance(second), 900000u);
+    ASSERT_TRUE(reopened.processTransaction(sent.tx, sentId, req.signingHeight));
+    reopened.rollbackToHeight(101);  // rollback includes its boundary; keep the height-100 receipts
+    EXPECT_EQ(reopened.depositBalance(first), 800000u);
+    EXPECT_EQ(reopened.depositBalance(second), 900000u);
+    EXPECT_EQ(reopened.depositBalance(PQ_PRIMARY_DEPOSIT), 700000u);
+  }
+}
+
+TEST(PqSingleWallet, PolicyDepositRoutesNeverTruncateIntoAnotherBucket) {
+  WalletFixture w;
+  const auto them = legacyOwner();
+  for (const auto scheme : {PqDepositScheme::SingleKeyIndex, PqDepositScheme::AggregatedMultikey}) {
+    std::vector<PqSendOutput> outputs;
+    for (const uint64_t route : {uint64_t(0), uint64_t(1), uint64_t(1) << 32, UINT64_MAX}) {
+      PqSendOutput output{w.me.viewPub, w.me.spendPub, 10000, route};
+      output.toPolicy = true;
+      output.recipientPolicyHash = w.myPolicy;
+      outputs.push_back(output);
+    }
+    const Built received = build({fundedLegacy(them, 100000, 113)}, {mlDsaAuth(them)},
+                                 outputs, singleContext());
+    WalletLedger ledger(w.me);
+    ledger.setDepositConfig(scheme, 2);
+    ASSERT_TRUE(ledger.processTransaction(received.tx, getObjectHash(received.tx), 100));
+    EXPECT_EQ(ledger.balance(), 40000u);
+    EXPECT_EQ(ledger.depositBalance(PQ_PRIMARY_DEPOSIT), 10000u);
+    EXPECT_EQ(ledger.depositBalance(scheme == PqDepositScheme::SingleKeyIndex ? 1 : 0), 10000u);
+    EXPECT_EQ(ledger.unattributedBalance(), 20000u);
+  }
+}
+
 int main(int argc, char** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
