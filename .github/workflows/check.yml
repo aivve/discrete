@@ -77,6 +77,8 @@ jobs:
           #                         publication both refused on an untrusted daemon
           #   PqPaymentProofTests   what a payment proof does and does not
           #                         establish, including the legacy verdict field
+          #   PqWalletStateTests    distinguish mined rewards from incoming transfers
+          #   PqConsumerTests       preserve the coinbase flag through wallet history
           #   UnitTests             walletd's deposit endpoints under an untrusted
           #                         daemon, wallet load/migration integrity, and
           #                         container backup no-clobber
@@ -98,12 +100,13 @@ jobs:
           cmake --build build/security --config Release \
             --target PqGroupedAuthTests PqValidationTests PqTxBuilderTests PqSenderTests PqDeriveTests \
                      PqChainTests PqDaemonTrustTests PqPaymentProofTests PqMinerKeyTests UnitTests \
+                     PqWalletStateTests PqConsumerTests \
             -- -j"$(nproc)"
 
           # PqWalletSyncE2E is a filtered run of the UnitTests binary, so it needs
           # no target of its own.
           ctest --test-dir build/security -C Release --output-on-failure \
-            -R '^(PqGroupedAuthTests|PqValidationTests|PqTxBuilderTests|PqSenderTests|PqDeriveTests|PqChainTests|PqDaemonTrustTests|PqPaymentProofTests|PqMinerKeyTests|SynchronizationActivityTests|UnitTests|PqWalletSyncE2E)$'
+            -R '^(PqGroupedAuthTests|PqValidationTests|PqTxBuilderTests|PqSenderTests|PqDeriveTests|PqChainTests|PqDaemonTrustTests|PqPaymentProofTests|PqMinerKeyTests|PqWalletStateTests|PqConsumerTests|SynchronizationActivityTests|UnitTests|PqWalletSyncE2E)$'
 
       - name: Verify returned PQ transaction fees across reorg and restart
         run: ctest --test-dir build/security -C Release --output-on-failure -R '^ReturnedPqFeeTests$'
