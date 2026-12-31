@@ -90,7 +90,9 @@ async function serveHttp(cfg: Config, rt: Runtime) {
     }
   });
   http.listen(port, host, () => {
-    process.stderr.write(`discrete-mcp ${VERSION}: HTTP on http://${host}:${port}/mcp (${cfg.network}, wallet tools ${cfg.wallet ? "on" : "off"}, permissions: ${[...cfg.permissions].join(",") || "read"})\n`);
+    const address = http.address();
+    const boundPort = address && typeof address !== "string" ? address.port : port;
+    process.stderr.write(`discrete-mcp ${VERSION}: HTTP on http://${host}:${boundPort}/mcp (${cfg.network}, wallet tools ${cfg.wallet ? "on" : "off"}, permissions: ${[...cfg.permissions].join(",") || "read"})\n`);
   });
 }
 

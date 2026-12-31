@@ -3,6 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
+import { createInterface } from "node:readline";
 import { spawn } from "node:child_process";
 import { mkdtempSync, readdirSync, writeFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -383,10 +384,22 @@ test("configuration mistakes fail at start", async () => {
   assert.throws(() => with_({ XDS_MCP_PERMISSIONS: "broadcast" }, ["--http"]), /XDS_MCP_HTTP_TOKEN/);
 });
 
-test("HTTP on loopback refuses foreign Host names and missing tokens", async () => {
-  const port = 20000 + Math.floor(Math.random() * 20000);
-  const p = spawn(process.execPath, ["dist/index.js", "--http", String(port)], { env: { PATH: process.env.PATH, XDS_MCP_HTTP_TOKEN: "tok" }, stdio: ["ignore", "ignore", "pipe"] });
-  await new Promise((ok) => p.stderr.once("data", ok));
+test("HTTP on loopback refuses foreign Host names and missing tokens", { timeout: 15000 }, async (t) => {
+  const p = spawn(process.execPath, ["dist/index.js", "--http", "0"], { env: { PATH: process.env.PATH, XDS_MCP_HTTP_TOKEN: "tok" }, stdio: ["ignore", "ignore", "pipe"] });
+  t.after(() => p.kill());
+
+  // Wait for the bound port, not an unrelated warning or bind error on stderr.
+  let port;
+  const startup = [];
+  for await (const line of createInterface({ input: p.stderr })) {
+    startup.push(line);
+    const ready = /^discrete-mcp \S+: HTTP on http:\/\/127\.0\.0\.1:(\d+)\/mcp /.exec(line);
+    if (ready) {
+      port = Number(ready[1]);
+      break;
+    }
+  }
+  assert.ok(port > 0, "MCP did not report a listening port:\n" + startup.join("\n"));
   const { request } = await import("node:http");
   const hit = (headers) => new Promise((ok, no) => {
     const r = request({ host: "127.0.0.1", port, path: "/mcp", method: "POST", headers }, (res) => { res.resume(); ok(res.statusCode); });
@@ -396,5 +409,4 @@ test("HTTP on loopback refuses foreign Host names and missing tokens", async () 
   assert.equal(await hit({ Host: "evil.example", Authorization: "Bearer tok" }), 403);
   assert.equal(await hit({ Authorization: "Bearer nope" }), 401);
   assert.notEqual(await hit({ Authorization: "Bearer tok" }), 401);
-  p.kill();
 });
