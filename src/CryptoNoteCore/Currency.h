@@ -141,16 +141,28 @@ public:
   // canary output once the canary was armed (Blockchain::pqCanaryTriggerHeight),
   // or 0xFFFFFFFF. Consensus and the pool must pass it; the two-argument forms
   // know only the schedule.
-  bool isPqTransferTypeAllowedAt(uint8_t txType, uint32_t height, uint32_t canaryTrigger) const {
+  //
+  // `spendsLegacyKey` says whether the transaction has an input authorized by an
+  // ML-DSA-65 key (a legacy output). RECOVERY_ONLY refuses only that: a TX_PQ_V2
+  // whose inputs are all SINGLE policy inputs (SLH-DSA, suite 0x0101) is not a
+  // spend of the broken suite and stays valid (decided 2026-12-23). Callers that
+  // cannot tell pass true, which is the strict answer.
+  bool isPqTransferTypeAllowedAt(uint8_t txType, uint32_t height, uint32_t canaryTrigger,
+                                 bool spendsLegacyKey) const {
     const bool recoveryOnly = height >= pqRecoveryOnlyHeight(canaryTrigger);
     if (txType == TX_PQ)    return height <  m_pqDeliveryV2Height && !recoveryOnly;
-    if (txType == TX_PQ_V2) return height >= m_pqDeliveryV2Height && !recoveryOnly;
+    if (txType == TX_PQ_V2) return height >= m_pqDeliveryV2Height && (!recoveryOnly || !spendsLegacyKey);
     if (txType == TX_PQ_RECOVERY) return isPqRecoveryActiveAt(height, canaryTrigger);
     return false;
   }
-  bool isPqTransferTypeAllowedAt(uint8_t txType, uint32_t height) const {
-    return isPqTransferTypeAllowedAt(txType, height, 0xFFFFFFFFu);
+  bool isPqTransferTypeAllowedAt(uint8_t txType, uint32_t height, uint32_t canaryTrigger) const {
+    return isPqTransferTypeAllowedAt(txType, height, canaryTrigger, true);
   }
+  bool isPqTransferTypeAllowedAt(uint8_t txType, uint32_t height) const {
+    return isPqTransferTypeAllowedAt(txType, height, 0xFFFFFFFFu, true);
+  }
+  // True once SINGLE policy inputs may appear in a block at `height`.
+  bool isPqSingleActiveAt(uint32_t height) const { return height >= m_pqUpgradeHeights.single; }
   // True once a recovery spend may appear in a block at `height`.
   bool isPqRecoveryActiveAt(uint32_t height, uint32_t canaryTrigger) const {
     const uint32_t start = pqRecoveryOnlyHeight(canaryTrigger);
@@ -386,6 +398,18 @@ public:
   CurrencyBuilder& pqRecoveryOnlyHeight(uint32_t val) { m_currency.m_pqUpgradeHeights.recoveryOnly = val; return *this; }
   // NUMS canary arming height. Unscheduled by default.
   CurrencyBuilder& pqCanaryHeight(uint32_t val) { m_currency.m_pqCanaryHeight = val; return *this; }
+  // SINGLE policy outputs. Defaults to the rescue fork height.
+  CurrencyBuilder& pqSingleHeight(uint32_t val) { m_currency.m_pqUpgradeHeights.single = val; return *this; }
+  // The whole rescue fork at one height, as it ships (parameters::PQ_RESCUE_FORK_HEIGHT):
+  // transcript v2, grouped authorization, v2 delivery, the canary and SINGLE.
+  // RECOVERY_ONLY stays where it is.
+  CurrencyBuilder& pqRescueForkHeight(uint32_t val) {
+    pqTranscriptV2Height(val);
+    pqDeliveryV2Height(val);
+    pqCanaryHeight(val);
+    pqSingleHeight(val);
+    return *this;
+  }
   // Testnet only: use the publicly known drill wallet as the canary.
   CurrencyBuilder& pqCanaryDrill(bool val) { m_currency.m_pqCanaryDrill = val; return *this; }
 

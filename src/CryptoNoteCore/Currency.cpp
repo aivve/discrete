@@ -109,6 +109,9 @@ namespace CryptoNote {
       if (m_pqCanaryHeight == parameters::PQ_CANARY_HEIGHT) {
         m_pqCanaryHeight = parameters::PQ_CANARY_HEIGHT_TESTNET;
       }
+      if (m_pqUpgradeHeights.single == parameters::PQ_SINGLE_HEIGHT) {
+        m_pqUpgradeHeights.single = parameters::PQ_SINGLE_HEIGHT_TESTNET;
+      }
     }
 
     if (m_pqCanaryDrill && !isTestnet()) {
@@ -155,6 +158,16 @@ namespace CryptoNote {
     if (m_pqCanaryHeight != 0xFFFFFFFFu &&
         (m_pqCanaryHeight < m_pqUpgradeHeights.groupedAuth || m_pqCanaryHeight < m_pqDeliveryV2Height)) {
       logger(ERROR, BRIGHT_RED) << "Canary height " << m_pqCanaryHeight
+                                << " is below grouped authorization or v2 delivery";
+      return false;
+    }
+
+    // SINGLE spends are signed over transcript v3 (which builds on v2 and keeps
+    // key references) and declare TX_PQ_V2, so they cannot precede either.
+    if (m_pqUpgradeHeights.single != 0xFFFFFFFFu &&
+        (m_pqUpgradeHeights.single < m_pqUpgradeHeights.groupedAuth ||
+         m_pqUpgradeHeights.single < m_pqDeliveryV2Height)) {
+      logger(ERROR, BRIGHT_RED) << "SINGLE height " << m_pqUpgradeHeights.single
                                 << " is below grouped authorization or v2 delivery";
       return false;
     }
@@ -574,6 +587,7 @@ namespace CryptoNote {
     pqTranscriptV2Height(parameters::PQ_TRANSCRIPT_V2_HEIGHT);
     pqRecoveryOnlyHeight(parameters::PQ_RECOVERY_ONLY_HEIGHT);
     pqCanaryHeight(parameters::PQ_CANARY_HEIGHT);
+    pqSingleHeight(parameters::PQ_SINGLE_HEIGHT);
     pqGroupedAuthHeight(parameters::PQ_GROUPED_AUTH_HEIGHT);
     testnet(false);
   }

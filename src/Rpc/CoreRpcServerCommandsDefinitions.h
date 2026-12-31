@@ -384,6 +384,8 @@ struct COMMAND_RPC_GET_INFO {
     uint32_t canary_height = 0;
     uint32_t canary_trigger_height = 0;
     bool canary_drill = false;
+    // Height from which SINGLE policy inputs are valid (rescue fork); 0 = unscheduled.
+    uint32_t single_height = 0;
 
     void serialize(ISerializer &s) {
       KV_MEMBER(status)
@@ -426,6 +428,7 @@ struct COMMAND_RPC_GET_INFO {
       KV_MEMBER(canary_height)
       KV_MEMBER(canary_trigger_height)
       KV_MEMBER(canary_drill)
+      KV_MEMBER(single_height)
     }
   };
 };

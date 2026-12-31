@@ -17,6 +17,7 @@
 
 #include "LMDBBlockchainDB.h"
 
+#include <memory>
 #include <cassert>
 #include <cstring>
 #include <limits>
@@ -412,6 +413,55 @@ uint32_t LMDBBlockchainDB::getChainHeight() const {
 }
 
 // ─── block_meta ───────────────────────────────────────────────────────────
+
+HeaderStatus LMDBBlockchainDB::readHeaders(const HeaderQuery& q, HeaderSnapshot& out) const {
+  if (q.count == 0 || q.count > 128) return HeaderStatus::Invalid;
+  auto txn = readTxn();
+  MDB_cursor* raw = nullptr;
+  if (mdb_cursor_open(txn.txn, m_dbiBlockMeta, &raw)) return HeaderStatus::ReadError;
+  std::unique_ptr<MDB_cursor, decltype(&mdb_cursor_close)> cursor(raw, mdb_cursor_close);
+  uint8_t buf[4]{};
+  MDB_val key{4, buf}, value{};
+  auto read = [&](MDB_cursor_op op, uint32_t height, DbBlockMeta& row) {
+    if (std::chrono::steady_clock::now() >= q.deadline) return HeaderStatus::Busy;
+    if (op == MDB_SET) {
+      encBE32(buf, height);
+      key = MDB_val{4, buf};
+    }
+    const int rc = mdb_cursor_get(cursor.get(), &key, &value, op);
+    if (op == MDB_LAST && rc == MDB_NOTFOUND) return HeaderStatus::Behind;
+    if (rc || key.mv_size != 4 || value.mv_size != sizeof(row)) return HeaderStatus::ReadError;
+    std::memcpy(&row, value.mv_data, sizeof(row));
+    if (row.height != decBE32(static_cast<const uint8_t*>(key.mv_data)) ||
+        (op != MDB_LAST && row.height != height)) return HeaderStatus::ReadError;
+    return HeaderStatus::Ok;
+  };
+  auto status = read(MDB_LAST, 0, out.tip);
+  if (status != HeaderStatus::Ok) return status;
+  const auto end = q.hasEnd ? q.end : out.tip.height;
+  if (end < q.count - 1 || (q.hasAnchor && q.anchor < end)) return HeaderStatus::Invalid;
+  if (end > out.tip.height || (q.hasAnchor && q.anchor > out.tip.height)) return HeaderStatus::Behind;
+  if (q.hasAnchor) {
+    DbBlockMeta anchor = out.tip;
+    if (q.anchor != out.tip.height) {
+      status = read(MDB_SET, q.anchor, anchor);
+      if (status != HeaderStatus::Ok) return status;
+    }
+    if (std::memcmp(anchor.hash, q.anchorHash.data, 32)) return HeaderStatus::Changed;
+  }
+  out.rows.resize(q.count);
+  const auto first = end - (q.count - 1);
+  for (uint32_t i = 0; i < q.count; ++i) {
+    auto& row = out.rows[i];
+    if (first + i == out.tip.height) row = out.tip;
+    else {
+      status = read(i ? MDB_NEXT : MDB_SET, first + i, row);
+      if (status != HeaderStatus::Ok) return status;
+    }
+    if (i && std::memcmp(row.prevHash, out.rows[i - 1].hash, 32)) return HeaderStatus::ReadError;
+  }
+  return HeaderStatus::Ok;
+}
 
 bool LMDBBlockchainDB::getWalletSyncRange(
     uint32_t startHeight, uint32_t endHeight, uint32_t& chainHeight,

@@ -461,6 +461,7 @@ simple_wallet::simple_wallet(System::Dispatcher& dispatcher, const CryptoNote::C
     "delete_payment_proof <txid> [recipient-index] - Irreversibly delete stored payer proofs");
   m_consoleHandler.setHandler("set_log", std::bind(&simple_wallet::set_log, this, std::placeholders::_1), "set_log <level> - Change current log level, <level> is a number 0-4");
   m_consoleHandler.setHandler("address", std::bind(&simple_wallet::pq_address, this, std::placeholders::_1), "Show this wallet's address, derived from the seed.");
+  m_consoleHandler.setHandler("single_address", std::bind(&simple_wallet::pq_single_address, this, std::placeholders::_1), "Show this wallet's address v2 (SINGLE SLH-DSA policy), used after the rescue fork.");
   m_consoleHandler.setHandler("save_address", std::bind(&simple_wallet::save_address_to_file, this, std::placeholders::_1), "Save current wallet public address to file");
   m_consoleHandler.setHandler("save", std::bind(&simple_wallet::save, this, std::placeholders::_1), "Save wallet synchronized data");
   m_consoleHandler.setHandler("rescan", std::bind(&simple_wallet::rescan, this, std::placeholders::_1), "Rescan the blockchain from the start. Keeps recipient addresses and payment proofs");
@@ -2033,6 +2034,27 @@ bool simple_wallet::pq_address(const std::vector<std::string> &args) {
   return true;
 }
 //----------------------------------------------------------------------------------------------------
+bool simple_wallet::pq_single_address(const std::vector<std::string> &args) {
+  auto* wallet = dynamic_cast<CryptoNote::WalletLegacy*>(m_wallet.get());
+  const std::string encoded = wallet ? wallet->getPqSingleAddress() : std::string();
+  if (encoded.empty()) {
+    fail_msg_writer() << "This wallet has no seed, so it has no SINGLE address.";
+    return true;
+  }
+  success_msg_writer() << "Address v2 (" << encoded.size() << " chars):";
+  success_msg_writer(true) << encoded;
+  uint32_t single = m_currency.pqUpgradeHeights().single;
+  if (m_node && m_node->getPqSingleHeight() < single) single = m_node->getPqSingleHeight();
+  if (single == 0xFFFFFFFFu) {
+    logger(INFO) << "Payments to this address are accepted only after the rescue fork, which is not "
+                    "scheduled on this network yet.";
+  } else {
+    logger(INFO) << "Payments to this address are accepted from height " << single
+                 << ". They are spent with this wallet's SLH-DSA key, derived from the same seed.";
+  }
+  return true;
+}
+//----------------------------------------------------------------------------------------------------
 bool simple_wallet::pq_balance(const std::vector<std::string> &args) {
   auto* wl = dynamic_cast<CryptoNote::WalletLegacy*>(m_wallet.get());
   const auto balance = wl ? wl->pqBalanceSnapshot() : std::nullopt;
@@ -2119,11 +2141,15 @@ bool simple_wallet::pq_rescue(const std::vector<std::string> &args) {
   const CryptoNote::PqSendOutput* destPtr = nullptr;
   if (args.size() == 1) {
     uint64_t subaddrT = 0;
-    if (!resolvePqRecipient(args[0], dest.recipientViewPub, dest.recipientSpendPub, subaddrT)) {
+    CryptoNote::PqPolicyRecipient policy;
+    if (!resolvePqRecipient(args[0], dest.recipientViewPub, dest.recipientSpendPub, subaddrT,
+                            &policy)) {
       fail_msg_writer() << "Recipient is not a valid address or account number.";
       return true;
     }
     dest.subaddrIndexT = subaddrT;
+    dest.toPolicy = policy.toPolicy;
+    dest.recipientPolicyHash = policy.policyHash;
     destPtr = &dest;
   }
   try {
@@ -2205,7 +2231,8 @@ bool simple_wallet::pq_transfer(const std::vector<std::string> &args) {
   CryptoPQ::KemPublicKey destView;
   CryptoPQ::DsaPublicKey destSpend;
   uint64_t destSubaddrT = 0;  // non-zero only when paying an H-I-A-T-C deposit subaddress
-  if (!resolvePqRecipient(args[0], destView, destSpend, destSubaddrT)) {
+  CryptoNote::PqPolicyRecipient destPolicy;  // set when paying an address v2
+  if (!resolvePqRecipient(args[0], destView, destSpend, destSubaddrT, &destPolicy)) {
     fail_msg_writer() << "Recipient is not a valid address or account number.";
     return true;
   }
@@ -2235,6 +2262,8 @@ bool simple_wallet::pq_transfer(const std::vector<std::string> &args) {
   // and relay live in the common sender, shared with greenwallet and walletd.
   try {
     CryptoNote::PqSendOutput out{destView, destSpend, amount, destSubaddrT};
+    out.toPolicy = destPolicy.toPolicy;
+    out.recipientPolicyHash = destPolicy.policyHash;
     CryptoNote::PqSendResult r = wl->sendPqTransfer({out}, 0, 0, extra, {args[0]});
     success_msg_writer() << "Sent " << m_currency.formatAmount(r.sent) << " (fee "
                          << m_currency.formatAmount(r.fee) << ", " << r.selected.size()
@@ -2624,11 +2653,12 @@ bool simple_wallet::pq_account(const std::vector<std::string> &args) {
 }
 //----------------------------------------------------------------------------------------------------
 bool simple_wallet::resolvePqRecipient(const std::string& s, CryptoPQ::KemPublicKey& viewPub,
-                                       CryptoPQ::DsaPublicKey& spendPub, uint64_t& subaddrIndexT) {
+                                       CryptoPQ::DsaPublicKey& spendPub, uint64_t& subaddrIndexT,
+                                       CryptoNote::PqPolicyRecipient* policy) {
   // Delegate to the shared resolver so every front-end parses addresses identically.
   std::string error;
   if (CryptoNote::resolvePqRecipient(*m_node, m_currency.isTestnet(), s, viewPub, spendPub,
-                                     subaddrIndexT, &error)) {
+                                     subaddrIndexT, &error, policy)) {
     return true;
   }
   if (!error.empty()) {

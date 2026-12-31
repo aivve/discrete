@@ -67,6 +67,13 @@ namespace PaymentService {
 
 namespace {
 
+// A restored scan can precede the first daemon header. PQ builders select
+// signing rules from the cached local block count.
+bool hasPqSigningHeader(const INode& node, const WalletGreen& wallet) {
+  const auto tip = node.getLastLocalBlockHeaderInfo();
+  return tip.hash != Crypto::Hash{} && tip.index >= wallet.pqSyncedHeight();
+}
+
 bool checkPaymentId(const std::string& paymentId) {
   if (paymentId.size() != 64) {
     return false;
@@ -1323,7 +1330,8 @@ std::error_code WalletService::getAddressesCount(size_t& addressesCount) {
   return std::error_code();
 }
 
-std::error_code WalletService::getPqAddress(std::string& pqAddress, bool& pqEnabled) {
+std::error_code WalletService::getPqAddress(std::string& pqAddress, bool& pqEnabled,
+                                            std::string* singleAddress) {
   try {
     System::EventLock lk(readyEvent);
     logger(Logging::DEBUGGING) << "Getting address";
@@ -1337,6 +1345,9 @@ std::error_code WalletService::getPqAddress(std::string& pqAddress, bool& pqEnab
     }
     pqEnabled = greenWallet->pqEnabled();
     pqAddress = greenWallet->getPqAddress();
+    if (singleAddress != nullptr) {
+      *singleAddress = greenWallet->getPqSingleAddress();
+    }
   } catch (std::system_error& x) {
     logger(Logging::WARNING, Logging::BRIGHT_YELLOW) << "Error while getting address: " << x.what();
     return x.code();
@@ -1506,6 +1517,9 @@ std::error_code WalletService::registerPqAccountPaid(std::string& transactionHas
     std::string viewHex, spendHex;
     if (gw == nullptr || !gw->pqEnabled() || !gw->getPqRegistrationKeysHex(viewHex, spendHex)) {
       return make_error_code(CryptoNote::error::INTERNAL_WALLET_ERROR);
+    }
+    if (!hasPqSigningHeader(node, *gw)) {
+      return make_error_code(CryptoNote::error::WRONG_STATE);
     }
     // A paid registration is a fee-paying TX_PQ carrying the registration tag.
     CryptoNote::PqSendResult r = gw->registerPqAccountPaid();
@@ -1834,6 +1848,9 @@ std::error_code WalletService::consolidateOutputs(const ConsolidateOutputs::Requ
         return make_error_code(CryptoNote::error::CHANGE_ADDRESS_NOT_FOUND);
       }
     }
+    if (!hasPqSigningHeader(node, *gw)) {
+      return make_error_code(CryptoNote::error::WRONG_STATE);
+    }
     CryptoNote::PqConsolidationResult r =
         gw->consolidatePqOutputs(sourceAddresses, destinationAddress, request.fee);
     response.transactionHash = Common::podToHex(CryptoNote::getObjectHash(r.transaction.tx));
@@ -1890,6 +1907,10 @@ std::error_code WalletService::createTransaction(const SendTransaction::Request&
     // build + relay go through the common sender.
     auto* gw = dynamic_cast<CryptoNote::WalletGreen*>(&wallet);
     if (gw != nullptr && gw->pqEnabled()) {
+      if (!hasPqSigningHeader(node, *gw)) {
+        return make_error_code(CryptoNote::error::WRONG_STATE);
+      }
+
       std::vector<CryptoNote::PqSendOutput> recipients;
       recipients.reserve(request.transfers.size());
       for (const auto& t : request.transfers) {
@@ -1898,13 +1919,17 @@ std::error_code WalletService::createTransaction(const SendTransaction::Request&
         uint64_t subaddrT = 0;
         const std::string recipient = canonicalizeAddressSelector(wallet, t.address);
         std::string resolveError;
+        CryptoNote::PqPolicyRecipient policy;
         if (!CryptoNote::resolvePqRecipient(node, currency.isTestnet(), recipient, viewPub, spendPub,
-                                            subaddrT, &resolveError)) {
+                                            subaddrT, &resolveError, &policy)) {
           logger(Logging::WARNING) << "Invalid recipient: " << recipient
                                    << (resolveError.empty() ? "" : " - " + resolveError);
           return make_error_code(CryptoNote::error::BAD_ADDRESS);
         }
-        recipients.push_back(CryptoNote::PqSendOutput{viewPub, spendPub, t.amount, subaddrT});
+        CryptoNote::PqSendOutput out{viewPub, spendPub, t.amount, subaddrT};
+        out.toPolicy = policy.toPolicy;
+        out.recipientPolicyHash = policy.policyHash;
+        recipients.push_back(out);
       }
       // Restrict the spend to the requested source addresses (index / address /
       // account-number selectors all resolve to buckets inside the wallet).

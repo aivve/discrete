@@ -103,7 +103,8 @@ public:
   std::error_code getTransaction(const std::string& transactionHash, TransactionRpcInfo& transaction);
   std::error_code getAddresses(std::vector<std::string>& addresses);
   std::error_code getAddressesCount(size_t& addressesCount);
-  std::error_code getPqAddress(std::string& pqAddress, bool& pqEnabled);
+  std::error_code getPqAddress(std::string& pqAddress, bool& pqEnabled,
+                               std::string* singleAddress = nullptr);
   std::error_code getPqBalance(uint64_t& availableBalance, uint64_t& lockedAmount, uint32_t& scannedHeight, bool& pqEnabled);
   std::error_code getPqBalances(const std::vector<std::string>& addresses,
     std::vector<uint64_t>& availableBalances, std::vector<uint64_t>& lockedAmounts,

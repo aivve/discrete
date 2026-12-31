@@ -27,6 +27,8 @@
 #include "crypto_pq/PqDerive.h"
 #include "crypto_pq/PqHash.h"
 #include "crypto_pq/PqPaymentProof.h"
+#include "crypto_pq/PqPolicy.h"
+#include "crypto_pq/PqSlhDsa.h"
 #include "crypto/crypto-util.h"
 
 // High-level builders for the PQ transaction family (spec §6/§8, ownership fix
@@ -84,6 +86,9 @@ struct PqSpendInput {
   uint64_t      amount = 0;
   CryptoPQ::Rho rho{};
   uint32_t      depositIndex = PQ_PRIMARY_DEPOSIT;
+  // The output commits to the wallet's SINGLE policy (spent with its SLH-DSA key)
+  // rather than to an ML-DSA spend key. depositIndex is PQ_PRIMARY_DEPOSIT then.
+  bool          single = false;
 };
 
 // Per-input spend authority: the ML-DSA (pub, secret) that authorizes one input.
@@ -105,6 +110,10 @@ struct PqSendOutput {
   uint64_t               amount = 0;
   uint64_t               subaddrIndexT = 0;  // deposit routing index; 0 for standard addresses
   uint64_t               unlockHeight = 0;   // per-output spend lock; 0 = none (e.g. change)
+  // Pay a SINGLE policy (address v2) instead of recipientSpendPub: the output
+  // commits to policySpendCommit(recipientPolicyHash, rho).
+  bool                   toPolicy = false;
+  CryptoPQ::Hash256      recipientPolicyHash{};
 };
 
 // A signed transaction and each output's independently generated rho opening.
@@ -223,6 +232,41 @@ PqTransactionBuildResult buildPqRecoveryTransaction(
 // Translate a final signed wire transaction into the pure payment-proof view,
 // including its canonical txid and inputs hash. Throws if any output is not a
 // well-sized PqOutput.
+// The authority of one input, whatever it spends (DISCRETE-AUTH-SPEC-001, 7):
+//   MlDsa   - a legacy output, ML-DSA-65 signature (TX_PQ / TX_PQ_V2);
+//   XiProof - a legacy output, xi-proof (TX_PQ_RECOVERY only);
+//   Single  - a SINGLE policy output, SLH-DSA-SHAKE-192s signature (any transfer
+//             type once SINGLE is active; never a xi-proof).
+// Under grouped authorization inputs with the same key (or the same policy) are
+// grouped behind the first one, which alone carries the key and is authorized.
+struct PqAnyInputAuth {
+  enum class Kind : uint8_t { MlDsa, XiProof, Single };
+  Kind                     kind = Kind::MlDsa;
+  CryptoPQ::DsaPublicKey   spendPub{};  // MlDsa, XiProof
+  CryptoPQ::DsaSecretKey   spendSk{};   // MlDsa
+  CryptoPQ::DsaKeypairSeed xi{};        // XiProof
+  CryptoPQ::Policy         policy{};    // Single
+  CryptoPQ::SlhPublicKey   slhPub{};    // Single
+  CryptoPQ::SlhSecretKey   slhSk{};     // Single
+
+  ~PqAnyInputAuth() {
+    sodium_memzero(spendSk.data(), spendSk.size());
+    sodium_memzero(xi.data(), xi.size());
+    sodium_memzero(slhSk.data(), slhSk.size());
+  }
+};
+
+// Build and authorize a transfer whose inputs may mix legacy and SINGLE forms.
+// signing.txType decides the legacy path (TX_PQ_RECOVERY: xi-proofs, else
+// ML-DSA). Any SINGLE input needs signing.single (with grouped authorization and
+// transcript v2) and makes every signer sign transcript v3.
+PqTransactionBuildResult buildPqAuthorizedTransaction(
+    const std::vector<PqSpendInput>& inputs,
+    const std::vector<PqSendOutput>& outputs,
+    const std::vector<PqAnyInputAuth>& inputAuth,
+    const std::vector<uint8_t>& extra,
+    const PqSigningContext& signing);
+
 PqPaymentProofTransaction makePqPaymentProofTransaction(const Transaction& tx);
 
 // Assemble a TX_FREE_REG (zero-fee account-number registration) given a PoW

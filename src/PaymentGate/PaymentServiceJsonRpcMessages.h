@@ -269,6 +269,7 @@ struct GetPqAddress {
 
   struct Response {
     std::string pqAddress;  // empty only if the wallet has no PQ identity
+    std::string singleAddress;  // address v2 (SINGLE policy); empty for a tracking wallet
     bool pqEnabled;
 
     void serialize(CryptoNote::ISerializer& serializer);

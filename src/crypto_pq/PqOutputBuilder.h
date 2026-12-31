@@ -71,4 +71,24 @@ PqBuiltOutput buildPqOutput(const KemPublicKey& recipientViewPub,
                             uint64_t amount,
                             uint64_t subaddrIndexT = 0);
 
+// An output paid to a SINGLE policy (address v2, DISCRETE-AUTH-SPEC-001 6.3):
+// the same KEM/AEAD delivery, but spendCommit = policySpendCommit(policyHash, rho),
+// so it is spent with the policy's SLH-DSA key, never with an ML-DSA key or a
+// xi-proof. Only valid on chain once SINGLE is active (outContext-v2 only).
+PqBuiltOutput buildPqPolicyOutput(const KemCiphertext& kemCt,
+                                  const KemShared& ss,
+                                  const Hash256& recipientPolicyHash,
+                                  const Hash256& inputsHash,
+                                  uint32_t outputIndex,
+                                  uint64_t amount,
+                                  const Rho& rho,
+                                  uint64_t subaddrIndexT = 0);
+
+PqBuiltOutput buildPqPolicyOutput(const KemPublicKey& recipientViewPub,
+                                  const Hash256& recipientPolicyHash,
+                                  const Hash256& inputsHash,
+                                  uint32_t outputIndex,
+                                  uint64_t amount,
+                                  uint64_t subaddrIndexT = 0);
+
 }  // namespace CryptoPQ

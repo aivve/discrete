@@ -299,7 +299,7 @@ std::error_code PaymentServiceJsonRpcServer::handleGetAddressesCount(const GetAd
 }
 
 std::error_code PaymentServiceJsonRpcServer::handleGetPqAddress(const GetPqAddress::Request& request, GetPqAddress::Response& response) {
-  return service.getPqAddress(response.pqAddress, response.pqEnabled);
+  return service.getPqAddress(response.pqAddress, response.pqEnabled, &response.singleAddress);
 }
 
 std::error_code PaymentServiceJsonRpcServer::handleGetPqBalance(const GetPqBalance::Request& request, GetPqBalance::Response& response) {

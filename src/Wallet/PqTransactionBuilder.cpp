@@ -92,9 +92,29 @@ struct UnsignedPqBuild {
   std::vector<CryptoPQ::Hash256> digests;
 };
 
+// The key an input reveals: a legacy ML-DSA-65 key, or a SINGLE policy and its
+// SLH-DSA primary key.
+struct InputKey {
+  bool policyForm = false;
+  CryptoPQ::DsaPublicKey dsa{};
+  CryptoPQ::Policy policy{};
+  CryptoPQ::SlhPublicKey slh{};
+
+  bool operator==(const InputKey& o) const {
+    return policyForm == o.policyForm &&
+           (policyForm ? (policy == o.policy && slh == o.slh) : dsa == o.dsa);
+  }
+};
+
+std::vector<InputKey> legacyKeys(const std::vector<CryptoPQ::DsaPublicKey>& keys) {
+  std::vector<InputKey> out(keys.size());
+  for (std::size_t i = 0; i < keys.size(); ++i) out[i].dsa = keys[i];
+  return out;
+}
+
 UnsignedPqBuild assembleUnsignedPqTransaction(const std::vector<PqSpendInput>& inputs,
                                               const std::vector<PqSendOutput>& outputs,
-                                              const std::vector<CryptoPQ::DsaPublicKey>& keys,
+                                              const std::vector<InputKey>& keys,
                                               uint64_t unlockHeight,
                                               const std::vector<uint8_t>& extra,
                                               const PqSigningContext& signing,
@@ -113,6 +133,16 @@ UnsignedPqBuild assembleUnsignedPqTransaction(const std::vector<PqSpendInput>& i
   }
   if (signing.groupedAuth && !signing.useV2) {
     throw std::runtime_error("buildPqTransaction: grouped authorization requires transcript v2");
+  }
+  bool anyPolicy = false;
+  for (const auto& k : keys) anyPolicy = anyPolicy || k.policyForm;
+  if (anyPolicy && !(signing.single && signing.groupedAuth && signing.useV2)) {
+    throw std::runtime_error("buildPqTransaction: SINGLE policy inputs are not active at this height");
+  }
+  for (const auto& o : outputs) {
+    if (o.toPolicy && !signing.single) {
+      throw std::runtime_error("buildPqTransaction: outputs to a SINGLE policy are not active at this height");
+    }
   }
   const uint64_t maxInputs = signing.groupedAuth ? parameters::MAX_PQ_GROUPED_INPUTS_PER_TX
                                                  : parameters::MAX_PQ_INPUTS_PER_TX;
@@ -143,10 +173,18 @@ UnsignedPqBuild assembleUnsignedPqTransaction(const std::vector<PqSpendInput>& i
   std::size_t keyInputs = 0;
   for (size_t i = 0; i < inputs.size(); ++i) {
     const PqSpendInput& si = inputs[i];
+    if (si.single != keys[i].policyForm) {
+      throw std::runtime_error("buildPqTransaction: input form does not match its authority");
+    }
     PqInput in;
     in.prevTxid = si.prevTxid;
     in.prevOutIndex = si.prevOutIndex;
-    in.authPub.assign(keys[i].begin(), keys[i].end());
+    if (keys[i].policyForm) {
+      in.policy.assign(keys[i].policy.begin(), keys[i].policy.end());
+      in.authPub.assign(keys[i].slh.begin(), keys[i].slh.end());
+    } else {
+      in.authPub.assign(keys[i].dsa.begin(), keys[i].dsa.end());
+    }
     in.rhoReveal.assign(si.rho.begin(), si.rho.end());
     if (signing.groupedAuth) {
       for (size_t j = 0; j < i; ++j) {
@@ -180,9 +218,11 @@ UnsignedPqBuild assembleUnsignedPqTransaction(const std::vector<PqSpendInput>& i
   uint64_t sumOut = 0;
   for (size_t i = 0; i < outputs.size(); ++i) {
     const PqSendOutput& so = outputs[i];
-    CryptoPQ::PqBuiltOutput built = CryptoPQ::buildPqOutput(
-        so.recipientViewPub, so.recipientSpendPub, ih,
-        static_cast<uint32_t>(i), so.amount, so.subaddrIndexT);
+    CryptoPQ::PqBuiltOutput built = so.toPolicy
+        ? CryptoPQ::buildPqPolicyOutput(so.recipientViewPub, so.recipientPolicyHash, ih,
+                                        static_cast<uint32_t>(i), so.amount, so.subaddrIndexT)
+        : CryptoPQ::buildPqOutput(so.recipientViewPub, so.recipientSpendPub, ih,
+                                  static_cast<uint32_t>(i), so.amount, so.subaddrIndexT);
 
     PqOutput po;
     po.kemCt.assign(built.kemCt.begin(), built.kemCt.end());
@@ -219,9 +259,13 @@ UnsignedPqBuild assembleUnsignedPqTransaction(const std::vector<PqSpendInput>& i
       u.signers.push_back(static_cast<uint32_t>(i));
     }
   }
-  u.digests = signing.useV2
-      ? CryptoPQ::txSigningDigestsV2(unsigned_, signing.chainId, u.signers)
-      : std::vector<CryptoPQ::Hash256>(u.signers.size(), CryptoPQ::txSigningDigest(unsigned_));
+  // A policy input anywhere moves every signer to transcript v3 (spec 7.2),
+  // exactly as the verifier decides.
+  u.digests = anyPolicy
+      ? CryptoPQ::txSigningDigestsV3(unsigned_, signing.chainId, u.signers)
+      : signing.useV2
+          ? CryptoPQ::txSigningDigestsV2(unsigned_, signing.chainId, u.signers)
+          : std::vector<CryptoPQ::Hash256>(u.signers.size(), CryptoPQ::txSigningDigest(unsigned_));
   return u;
 }
 
@@ -246,7 +290,7 @@ PqTransactionBuildResult buildPqTransactionWithProof(
 
   PqTransactionBuildResult result;
   const UnsignedPqBuild u =
-      assembleUnsignedPqTransaction(inputs, outputs, keys, unlockHeight, extra, signing, result);
+      assembleUnsignedPqTransaction(inputs, outputs, legacyKeys(keys), unlockHeight, extra, signing, result);
 
   // Sign every KEY-CARRYING input with its authorizing secret key; sigs go to
   // Transaction.pqSignatures in input order, and consensus verifies each against
@@ -285,7 +329,7 @@ PqTransactionBuildResult buildPqRecoveryTransaction(
 
   PqTransactionBuildResult result;
   const UnsignedPqBuild u =
-      assembleUnsignedPqTransaction(inputs, outputs, keys, 0, extra, signing, result);
+      assembleUnsignedPqTransaction(inputs, outputs, legacyKeys(keys), 0, extra, signing, result);
   if (u.signers.size() > parameters::MAX_XI_PROOFS_PER_TX) {
     throw std::runtime_error("buildPqRecoveryTransaction: too many distinct spend keys for one recovery transaction");
   }
@@ -298,6 +342,103 @@ PqTransactionBuildResult buildPqRecoveryTransaction(
     const std::vector<uint8_t> context =
         CryptoPQ::xiProofContext(signing.chainId, a.spendPub, u.signers[k], u.digests[k]);
     result.tx.pqXiProofs.push_back(CryptoPQ::xiProofProve(a.xi, a.spendPub, context));
+  }
+  return result;
+}
+
+PqTransactionBuildResult buildPqAuthorizedTransaction(
+    const std::vector<PqSpendInput>& inputs,
+    const std::vector<PqSendOutput>& outputs,
+    const std::vector<PqAnyInputAuth>& inputAuth,
+    const std::vector<uint8_t>& extra,
+    const PqSigningContext& signing) {
+  if (inputAuth.size() != inputs.size()) {
+    throw std::runtime_error("buildPqAuthorizedTransaction: input auth count mismatch");
+  }
+  const bool recovery = isPqRecovery(signing.txType);
+  if (recovery && !(signing.useV2 && signing.groupedAuth)) {
+    throw std::runtime_error(
+        "buildPqAuthorizedTransaction: a recovery transaction needs transcript v2 and grouped authorization");
+  }
+  std::vector<InputKey> keys(inputAuth.size());
+  bool anyLegacy = false;
+  for (std::size_t i = 0; i < inputAuth.size(); ++i) {
+    const PqAnyInputAuth& a = inputAuth[i];
+    if (inputs[i].single != (a.kind == PqAnyInputAuth::Kind::Single)) {
+      throw std::runtime_error("buildPqAuthorizedTransaction: input form does not match its authority");
+    }
+    switch (a.kind) {
+      case PqAnyInputAuth::Kind::MlDsa:
+        if (recovery) {
+          throw std::runtime_error("buildPqAuthorizedTransaction: a recovery transaction spends legacy keys with xi-proofs");
+        }
+        keys[i].dsa = a.spendPub;
+        anyLegacy = true;
+        break;
+      case PqAnyInputAuth::Kind::XiProof:
+        if (!recovery) {
+          throw std::runtime_error("buildPqAuthorizedTransaction: a xi-proof needs a recovery transaction");
+        }
+        if (!CryptoPQ::xiMatchesKey(a.xi, a.spendPub)) {
+          throw std::runtime_error("buildPqAuthorizedTransaction: xi does not match its spend key");
+        }
+        keys[i].dsa = a.spendPub;
+        anyLegacy = true;
+        break;
+      case PqAnyInputAuth::Kind::Single:
+        if (!CryptoPQ::isSupportedSinglePolicy(a.policy) ||
+            CryptoPQ::singlePolicy(a.slhPub) != a.policy) {
+          throw std::runtime_error("buildPqAuthorizedTransaction: unsupported policy or key");
+        }
+        keys[i].policyForm = true;
+        keys[i].policy = a.policy;
+        keys[i].slh = a.slhPub;
+        break;
+    }
+  }
+  if (recovery && !anyLegacy) {
+    // A recovery transaction exists to spend legacy keys; a SINGLE-only spend is
+    // an ordinary transfer, valid in RECOVERY_ONLY as it is.
+    throw std::runtime_error("buildPqAuthorizedTransaction: a recovery transaction needs a legacy input");
+  }
+
+  PqTransactionBuildResult result;
+  const UnsignedPqBuild u =
+      assembleUnsignedPqTransaction(inputs, outputs, keys, 0, extra, signing, result);
+
+  std::size_t legacySigners = 0;
+  std::size_t policySigners = 0;
+  for (uint32_t s : u.signers) {
+    if (keys[s].policyForm) ++policySigners; else ++legacySigners;
+  }
+  if (recovery && legacySigners > parameters::MAX_XI_PROOFS_PER_TX) {
+    throw std::runtime_error("buildPqAuthorizedTransaction: too many distinct spend keys for one recovery transaction");
+  }
+  if (policySigners > parameters::MAX_SLH_SIGNATURES_PER_TX) {
+    throw std::runtime_error("buildPqAuthorizedTransaction: too many distinct policies");
+  }
+
+  // Authorizations go to three lists, each in input order: ML-DSA signatures or
+  // xi-proofs for legacy signers, SLH-DSA signatures for policy signers.
+  for (std::size_t k = 0; k < u.signers.size(); ++k) {
+    const PqAnyInputAuth& a = inputAuth[u.signers[k]];
+    const CryptoPQ::Hash256& d = u.digests[k];
+    switch (a.kind) {
+      case PqAnyInputAuth::Kind::MlDsa:
+        result.tx.pqSignatures.push_back(CryptoPQ::dsa_sign(a.spendSk, d.data(), d.size()));
+        break;
+      case PqAnyInputAuth::Kind::XiProof: {
+        const std::vector<uint8_t> context =
+            CryptoPQ::xiProofContext(signing.chainId, a.spendPub, u.signers[k], d);
+        result.tx.pqXiProofs.push_back(CryptoPQ::xiProofProve(a.xi, a.spendPub, context));
+        break;
+      }
+      case PqAnyInputAuth::Kind::Single: {
+        const CryptoPQ::SlhSignature sig = CryptoPQ::slh_sign(a.slhSk, d.data(), d.size());
+        result.tx.pqPolicySignatures.emplace_back(sig.begin(), sig.end());
+        break;
+      }
+    }
   }
   return result;
 }

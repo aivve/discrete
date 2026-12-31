@@ -43,6 +43,7 @@ public:
   void stop();
   size_t getConnectionsCount() const;
   
+  void enableDaemonRpcTransport() { m_daemonRpc = true; }
   void setRequestHandler(RequestHandler handler);
 
 protected:
@@ -89,6 +90,8 @@ private:
   System::TcpListener m_listener;
   std::unordered_set<System::TcpConnection*> m_connections;
   
+  bool m_daemonRpc{false};
+
   // SSL support
   bool m_useSsl{false};
   std::unique_ptr<boost::asio::ssl::context> m_sslContext;

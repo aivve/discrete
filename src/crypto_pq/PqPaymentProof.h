@@ -24,6 +24,11 @@ struct ResolvedRecipient {
   CryptoPQ::KemPublicKey viewPub{};
   CryptoPQ::DsaPublicKey spendPub{};
   uint64_t subaddrIndexT = 0;
+  // A recipient reached through an address v2 (a SINGLE policy). Its proof binds
+  // spendAuthorityHash = policyHash, and each entry opens
+  // policySpendCommit(policyHash, rho). spendPub is unused then.
+  bool policy = false;
+  CryptoPQ::Hash256 policyHash{};
 };
 
 struct PqPaymentProofEntry {

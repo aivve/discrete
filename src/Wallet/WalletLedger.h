@@ -82,6 +82,9 @@ struct PqWalletOutput {
   // the primary's). For SingleKeyIndex it is the subaddress index T, which
   // starts at 1 — T=0 is the primary address itself and maps to the sentinel.
   uint32_t      depositIndex = PQ_PRIMARY_DEPOSIT;
+  // Paid to the wallet's SINGLE policy (address v2): spent with its SLH-DSA key,
+  // watched under nullifier v2.
+  bool          single = false;
 };
 
 // One transaction that touched this wallet, derived as the scanner processes it.
@@ -224,7 +227,7 @@ private:
   bool isSpendable(const PqWalletOutput& output) const;
   const Currency* m_currency = nullptr;
 
-  CryptoPQ::PqScanKeys   m_scanKeys;
+  CryptoPQ::PqScanKeys   m_scanKeys;   // carries the SINGLE policyHash when the seed is known
   CryptoPQ::DsaPublicKey m_spendPub;
   CryptoPQ::SeedMaster   m_seedMaster;  // to derive deposit spend keys on demand
   bool                   m_hasSeedMaster = false;

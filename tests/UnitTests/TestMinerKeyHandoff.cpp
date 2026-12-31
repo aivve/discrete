@@ -9,6 +9,7 @@
 #include "CryptoNoteCore/Miner.h"
 #include "CryptoNoteProtocol/CryptoNoteProtocolHandler.h"
 #include "HTTP/HttpClient.h"
+#include "ICoreStub.h"
 #include "ICryptoNoteProtocolQueryStub.h"
 #include "P2p/NetNode.h"
 #include "Rpc/JsonRpc.h"
@@ -32,6 +33,54 @@ bool noKeys(const COMMAND_RPC_START_MINING::request& req) {
   return req.miner_pq_view_pub.empty() && req.miner_pq_spend_pub.empty() && req.miner_pq_spend_sk.empty();
 }
 }  // namespace
+
+TEST(MinerKeyHandoff, StorageMustBeReadyBeforeMinerNotification) {
+  struct TestCore : ICoreStub {
+    bool ready = false;
+    unsigned attempts = 0;
+    unsigned starts = 0;
+    void get_blockchain_top(uint32_t& height, Crypto::Hash& tip) override {
+      height = 8;
+      tip = Crypto::Hash{};
+      tip.data[0] = 1;
+    }
+    bool finishInitialSync() override {
+      ++attempts;
+      return ready;
+    }
+    void on_synchronized() override { ++starts; }
+  } core;
+  struct Endpoint : p2p_endpoint_stub {
+    CryptoNoteConnectionContext peer{};
+    void for_each_connection(const std::function<void(CryptoNoteConnectionContext&, PeerIdType)>& f) override {
+      f(peer, 1);
+    }
+  } endpoint;
+  Logging::LoggerGroup log;
+  System::Dispatcher dispatcher;
+  const Currency currency = CurrencyBuilder(log).testnet(true).currency();
+  CryptoNoteProtocolHandler protocol(currency, dispatcher, core, &endpoint, log);
+
+  endpoint.peer.m_peer_counted = true;
+  endpoint.peer.m_state = CryptoNoteConnectionContext::state_normal;
+  endpoint.peer.m_remote_blockchain_height = 9;
+  endpoint.peer.m_remote_tip = Crypto::Hash{};
+  protocol.on_idle();
+  EXPECT_EQ(0u, core.attempts);
+
+  endpoint.peer.m_remote_tip->data[0] = 1;
+  protocol.on_idle();
+  EXPECT_EQ(1u, core.attempts);
+  EXPECT_FALSE(protocol.isSynchronized());
+  EXPECT_EQ(0u, core.starts);
+
+  core.ready = true;
+  protocol.on_idle();
+  protocol.on_idle();
+  EXPECT_TRUE(protocol.isSynchronized());
+  EXPECT_EQ(2u, core.attempts);
+  EXPECT_EQ(1u, core.starts);
+}
 
 TEST(MinerKeyHandoff, derivedKeysMatch) {
   CryptoPQ::KemPublicKey view;

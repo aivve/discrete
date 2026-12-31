@@ -85,6 +85,9 @@ namespace
   const command_line::arg_descriptor<uint32_t>    arg_testnet_canary_height     = { "testnet-canary-height",
     "Testnet drills only: arm the ML-DSA-65 canary at <height> (auth-resilience spec 9.1): a later spend of a canary "
     "output switches the network to RECOVERY_ONLY. Use it only on an isolated drill network.", 0 };
+  const command_line::arg_descriptor<uint32_t>    arg_testnet_rescue_fork       = { "testnet-rescue-fork-height",
+    "Testnet drills only: activate the rescue fork's SINGLE policy outputs and arm the canary at <height>, as a release "
+    "does with PQ_RESCUE_FORK_HEIGHT_TESTNET. Nodes that do not set the same height fork off.", 0 };
   const command_line::arg_descriptor<bool>        arg_testnet_canary_drill      = { "testnet-canary-drill",
     "Testnet drills only: make the canary a wallet whose mnemonic is printed at startup, so the drill can spend it. "
     "Every node of the drill network must set it.", false };
@@ -169,6 +172,7 @@ int main(int argc, char* argv[])
     command_line::add_arg(desc_cmd_sett, arg_no_console);
     command_line::add_arg(desc_cmd_sett, arg_testnet_on);
     command_line::add_arg(desc_cmd_sett, arg_testnet_recovery_only);
+    command_line::add_arg(desc_cmd_sett, arg_testnet_rescue_fork);
     command_line::add_arg(desc_cmd_sett, arg_testnet_canary_height);
     command_line::add_arg(desc_cmd_sett, arg_testnet_canary_drill);
     command_line::add_arg(desc_cmd_sett, arg_print_genesis_tx);
@@ -299,6 +303,19 @@ int main(int argc, char* argv[])
                                      << "; recovery spends from height "
                                      << recoveryOnlyHeight + CryptoNote::parameters::PQ_RECOVERY_ACTIVATION_DEPTH
                                      << ". This node forks off any network that does not use the same height.";
+    }
+    const uint32_t rescueForkHeight = command_line::get_arg(vm, arg_testnet_rescue_fork);
+    if (rescueForkHeight != 0) {
+      if (!testnet_mode) {
+        logger(ERROR, BRIGHT_RED) << "--" << arg_testnet_rescue_fork.name << " requires --testnet";
+        return 1;
+      }
+      // Testnet's transcript v2 / v2 delivery are already active from block 100;
+      // the rescue fork's own rules are SINGLE and the canary.
+      currencyBuilder.pqSingleHeight(rescueForkHeight);
+      currencyBuilder.pqCanaryHeight(rescueForkHeight);
+      logger(WARNING, BRIGHT_YELLOW) << "RESCUE FORK DRILL: SINGLE outputs and the canary activate at height "
+                                     << rescueForkHeight << ". This node forks off any network that does not use the same height.";
     }
     const uint32_t canaryHeight = command_line::get_arg(vm, arg_testnet_canary_height);
     const bool canaryDrill = command_line::get_arg(vm, arg_testnet_canary_drill);

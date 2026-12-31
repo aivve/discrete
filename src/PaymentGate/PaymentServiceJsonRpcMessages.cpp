@@ -184,6 +184,7 @@ void GetPqAddress::Request::serialize(CryptoNote::ISerializer& serializer) {
 
 void GetPqAddress::Response::serialize(CryptoNote::ISerializer& serializer) {
   serializer(pqAddress, "address");
+  serializer(singleAddress, "single_address");
   serializer(pqEnabled, "enabled");
 }
 

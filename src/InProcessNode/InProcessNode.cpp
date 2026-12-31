@@ -388,6 +388,11 @@ uint32_t InProcessNode::getPqRecoveryOnlyHeight() const {
   return core.getPqRecoveryOnlyHeight();
 }
 
+uint32_t InProcessNode::getPqSingleHeight() const {
+  std::unique_lock<std::mutex> lock(mutex);
+  return core.getPqSingleHeight();
+}
+
 uint64_t InProcessNode::getNextDifficulty() const {
   std::unique_lock<std::mutex> lock(mutex);
   if (state != INITIALIZED) {

@@ -1151,6 +1151,7 @@ void CryptoNoteProtocolHandler::refreshSynchronization(bool requireCurrentTip) {
   }
   if (wasReady || !m_syncEvent.get()) return;
   System::EventLock syncLock(m_syncEvent);
+  if (!m_core.finishInitialSync()) return;
   if (m_synchronized.exchange(true)) return;
   releasePowValidationPool();
   logger(INFO, BRIGHT_GREEN) << "Synchronized at height " << height;

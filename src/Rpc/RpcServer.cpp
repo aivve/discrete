@@ -255,12 +255,14 @@ RpcServer::RpcServer(
 
   // Create HTTP server
   m_httpServer = std::make_unique<CryptoNote::HttpServer>(m_dispatcher, log);
+  m_httpServer->enableDaemonRpcTransport();
   m_httpServer->setRequestHandler(
     std::bind(&RpcServer::processRequest, this, std::placeholders::_1, std::placeholders::_2));
 
   // Create HTTPS server if SSL is enabled
   if (m_config.isEnabledSSL()) {
     m_httpsServer = std::make_unique<CryptoNote::HttpServer>(m_dispatcher, log);
+    m_httpsServer->enableDaemonRpcTransport();
     m_httpsServer->setRequestHandler(
       std::bind(&RpcServer::processRequest, this, std::placeholders::_1, std::placeholders::_2));
   }
@@ -675,6 +677,84 @@ void RpcServer::processRequest(const CryptoNote::HttpRequest& request, CryptoNot
   }
 }
 
+namespace {
+struct CompactHeader {
+  uint32_t height;
+  std::string hash, prev_hash;
+  uint64_t timestamp;
+  uint8_t major_version;
+  void serialize(ISerializer& s) {
+    KV_MEMBER(height) KV_MEMBER(hash) KV_MEMBER(prev_hash) KV_MEMBER(timestamp) KV_MEMBER(major_version)
+  }
+};
+struct SnapshotTip {
+  uint32_t height;
+  std::string hash, cumulative_difficulty;
+  void serialize(ISerializer& s) {
+    KV_MEMBER(height) KV_MEMBER(hash) KV_MEMBER(cumulative_difficulty)
+  }
+};
+struct HeaderResult {
+  std::string status = "OK";
+  SnapshotTip tip;
+  std::vector<CompactHeader> headers;
+  void serialize(ISerializer& s) {
+    KV_MEMBER(status) KV_MEMBER(tip) KV_MEMBER(headers)
+  }
+};
+
+bool serveHeaders(Blockchain& chain, const JsonRpc::JsonRpcRequest& req, JsonRpc::JsonRpcResponse& res) {
+  using namespace JsonRpc;
+  HeaderQuery q;
+  q.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+  const auto* p = req.paramsValue();
+  if (!p || !p->isObject() || !p->contains("count")) throw JsonRpcError(errInvalidParams);
+  auto number = [](const Common::JsonValue& v) {
+    if (!v.isInteger() || v.getInteger() < 0 || v.getInteger() > UINT32_MAX)
+      throw JsonRpcError(errInvalidParams);
+    return static_cast<uint32_t>(v.getInteger());
+  };
+  q.count = number((*p)("count"));
+  q.hasEnd = p->contains("end_height");
+  q.hasAnchor = p->contains("anchor");
+  if (p->getObject().size() != 1u + q.hasEnd + q.hasAnchor || !q.count || q.count > 128)
+    throw JsonRpcError(errInvalidParams);
+  if (q.hasEnd) q.end = number((*p)("end_height"));
+  if (q.hasAnchor) {
+    const auto& a = (*p)("anchor");
+    if (!q.hasEnd || !a.isObject() || a.getObject().size() != 2 ||
+        !a.contains("height") || !a.contains("hash") || !a("hash").isString() ||
+        a("hash").getString().size() != 64 || !parse_hash256(a("hash").getString(), q.anchorHash))
+      throw JsonRpcError(errInvalidParams);
+    q.anchor = number(a("height"));
+  }
+  HeaderSnapshot snapshot;
+  switch (chain.readHeaders(q, snapshot)) {
+    case HeaderStatus::Ok: break;
+    case HeaderStatus::Changed: throw JsonRpcError(-32041, "CHAIN_CHANGED");
+    case HeaderStatus::Behind: throw JsonRpcError(-32042, "NODE_BEHIND");
+    case HeaderStatus::Busy: throw JsonRpcError(-32043, "BUSY");
+    case HeaderStatus::Invalid: throw JsonRpcError(errInvalidParams);
+    default: throw JsonRpcError(errInternalError);
+  }
+  HeaderResult result;
+  result.tip = {snapshot.tip.height, Common::toHex(snapshot.tip.hash, 32),
+                std::to_string(snapshot.tip.cumulativeDifficulty)};
+  result.headers.reserve(snapshot.rows.size());
+  for (const auto& m : snapshot.rows) {
+    result.headers.push_back({m.height, Common::toHex(m.hash, 32), Common::toHex(m.prevHash, 32),
+                              m.timestamp, m.majorVersion});
+  }
+  JsonRpcResponse ready;
+  ready.setId(req.getId());
+  ready.setResult(result);
+  if (ready.getBody().size() > 32768) throw JsonRpcError(errInvalidParams);
+  if (std::chrono::steady_clock::now() >= q.deadline) throw JsonRpcError(-32043, "BUSY");
+  res = std::move(ready);
+  return true;
+}
+}
+
 bool RpcServer::processJsonRpcRequest(const CryptoNote::HttpRequest& request, CryptoNote::HttpResponse& response) {
 
   using namespace JsonRpc;
@@ -699,6 +779,9 @@ bool RpcServer::processJsonRpcRequest(const CryptoNote::HttpRequest& request, Cr
       { "getblockcount", { makeMemberMethod(&RpcServer::on_getblockcount), true } },
       { "getblockhash", { makeMemberMethod(&RpcServer::on_getblockhash), true } },
       { "getblockheaderbyhash", { makeMemberMethod(&RpcServer::on_get_block_header_by_hash), true } },
+      { "getblockheadersinrange", { [](void* self, const JsonRpcRequest& req, JsonRpcResponse& res) {
+          return serveHeaders(static_cast<RpcServer*>(self)->m_core.get_blockchain_storage(), req, res);
+        }, true } },
       { "getblockheaderbyheight", { makeMemberMethod(&RpcServer::on_get_block_header_by_height), true } },
       { "getblocktimestamp", { makeMemberMethod(&RpcServer::on_get_block_timestamp_by_height), true } },
       { "getblockbyheight", { makeMemberMethod(&RpcServer::on_get_block_details_by_height), true } },
@@ -1408,6 +1491,8 @@ bool RpcServer::on_get_info(const COMMAND_RPC_GET_INFO::request& req, COMMAND_RP
     res.canary_height = armed == 0xFFFFFFFFu ? 0 : armed;
     res.canary_trigger_height = trigger == 0xFFFFFFFFu ? 0 : trigger;
     res.canary_drill = m_core.currency().pqCanaryDrill();
+    const uint32_t single = m_core.currency().pqUpgradeHeights().single;
+    res.single_height = single == 0xFFFFFFFFu ? 0 : single;
   }
 
   const CryptoNote::RejectedChainState rejected = m_protocolQuery.getRejectedChainState();
@@ -2101,9 +2186,16 @@ bool RpcServer::on_check_transaction_proof(
 
   ResolvedRecipient recipient;
   PqAddress address;
+  PqPolicyAddress policyAddress;
   if (decodePqAddress(req.destination_address, m_core.currency().isTestnet(), address)) {
     recipient.viewPub = address.viewPub;
     recipient.spendPub = address.spendPub;
+  } else if (decodePqPolicyAddress(req.destination_address, m_core.currency().isTestnet(),
+                                   policyAddress)) {
+    // An address v2: the proof binds its SINGLE policyHash, not a spend key.
+    recipient.viewPub = policyAddress.viewPub;
+    recipient.policy = true;
+    recipient.policyHash = policyAddress.policyHash;
   } else {
     AccountNumber account;
     uint32_t subaddressIndex = 0;

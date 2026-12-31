@@ -50,9 +50,11 @@ struct BinaryVariantTagGetter: boost::static_visitor<uint8_t> {
   uint8_t operator()(const CryptoNote::BaseInput&) { return  0xff; }
   // KeyInput stub — should never be serialised on Discrete.
   uint8_t operator()(const CryptoNote::KeyInput&) { throw std::runtime_error("KeyInput not allowed in Discrete"); }
-  // 0x10 = key-carrying input, 0x13 = key-reference input (see PqInput).
+  // 0x10 = key-carrying input, 0x13 = key-reference input, 0x14 = policy-carrying
+  // input (see PqInput).
   uint8_t operator()(const CryptoNote::PqInput& in) {
-    return in.keyRef == CryptoNote::PQ_NO_KEY_REF ? 0x10 : 0x13;
+    if (in.keyRef != CryptoNote::PQ_NO_KEY_REF) return 0x13;
+    return CryptoNote::isPqPolicyInput(in) ? 0x14 : 0x10;
   }
   // KeyOutput stub — should never be serialised on Discrete.
   uint8_t operator()(const CryptoNote::KeyOutput&) { throw std::runtime_error("KeyOutput not allowed in Discrete"); }
@@ -101,6 +103,15 @@ void getVariantValue(CryptoNote::ISerializer& serializer, uint8_t tag, CryptoNot
     if (v.keyRef == CryptoNote::PQ_NO_KEY_REF) {
       throw std::runtime_error("PqInput key reference out of range");
     }
+    in = v;
+    break;
+  }
+  case 0x14: {
+    // SINGLE policy-carrying input. Presetting the policy selects its layout in
+    // serialize(PqInput&).
+    CryptoNote::PqInput v;
+    v.policy.resize(CryptoNote::PQ_POLICY_SIZE);
+    serializer(v, "value");
     in = v;
     break;
   }
@@ -198,6 +209,8 @@ bool serialize(EllipticCurvePoint& ecPoint, Common::StringView name, CryptoNote:
 
 namespace CryptoNote {
 
+static void serializeAuthorizations(Transaction& tx, ISerializer& serializer, size_t pqCount);
+
 void serialize(TransactionPrefix& txP, ISerializer& serializer) {
   serializer(txP.version, "version");
 
@@ -220,15 +233,44 @@ void serialize(TransactionPrefix& txP, ISerializer& serializer) {
 
 void serialize(Transaction& tx, ISerializer& serializer) {
   serialize(static_cast<TransactionPrefix&>(tx), serializer);
-  // Count the key-carrying inputs: each gets one ML-DSA-65 signature blob after
-  // the prefix (analogous to CN's per-input ring-sig vectors). A key-reference
-  // input is covered by the signature of the input it references and has none.
+  // Count the key-carrying inputs: each legacy one gets one ML-DSA-65 signature
+  // blob (or xi-proof) after the prefix, analogous to CN's per-input ring-sig
+  // vectors; each policy one gets an SLH-DSA signature after those. A
+  // key-reference input is covered by the signature of the input it references
+  // and has none.
   size_t pqCount = 0;
+  size_t policyCount = 0;
   for (const auto& in : tx.inputs) {
     if (in.type() == typeid(PqInput) && boost::get<PqInput>(in).keyRef == PQ_NO_KEY_REF) {
-      ++pqCount;
+      if (isPqPolicyInput(boost::get<PqInput>(in))) {
+        ++policyCount;
+      } else {
+        ++pqCount;
+      }
     }
   }
+  serializeAuthorizations(tx, serializer, pqCount);
+  // SINGLE signatures, fixed size, after the legacy authorizations. Absent (and
+  // the encoding unchanged) when the transaction has no policy input.
+  if (serializer.type() == ISerializer::OUTPUT) {
+    for (auto& sig : tx.pqPolicySignatures) {
+      if (sig.size() != PQ_SLH_SIGNATURE_SIZE) {
+        throw std::runtime_error("SLH-DSA signature has wrong size");
+      }
+      serializer.binary(sig.data(), PQ_SLH_SIGNATURE_SIZE, "pq_slh_sig");
+    }
+  } else {
+    tx.pqPolicySignatures.resize(policyCount);
+    for (auto& sig : tx.pqPolicySignatures) {
+      sig.resize(PQ_SLH_SIGNATURE_SIZE);
+      serializer.binary(sig.data(), PQ_SLH_SIGNATURE_SIZE, "pq_slh_sig");
+    }
+  }
+}
+
+// The legacy authorizations of a transfer: one ML-DSA-65 signature, or on
+// TX_PQ_RECOVERY one xi-proof, per key-carrying legacy input.
+static void serializeAuthorizations(Transaction& tx, ISerializer& serializer, size_t pqCount) {
   if (isPqRecovery(tx.txType)) {
     // TX_PQ_RECOVERY: one length-prefixed xi-proof per key-carrying input in
     // place of the fixed-size ML-DSA signatures. The length is bounded before
@@ -306,7 +348,11 @@ static void serializePqBlob(std::vector<uint8_t>& v, size_t expected, Common::St
 void serialize(PqInput& key, ISerializer& serializer) {
   serializer(key.prevTxid, "prev_txid");
   serializer(key.prevOutIndex, "prev_out_index");
-  if (key.keyRef == PQ_NO_KEY_REF) {
+  if (key.keyRef == PQ_NO_KEY_REF && isPqPolicyInput(key)) {
+    // Policy-carrying form: the policy and its SLH-DSA primary key.
+    serializePqBlob(key.policy, PQ_POLICY_SIZE, "policy", serializer);
+    serializePqBlob(key.authPub, PQ_SLH_PUB_SIZE, "primary_pub", serializer);
+  } else if (key.keyRef == PQ_NO_KEY_REF) {
     serializePqBlob(key.authPub, PQ_AUTH_PUB_SIZE, "auth_pub", serializer);
   } else {
     // Key-reference form: the index of the earlier input carrying this key
@@ -339,6 +385,7 @@ void resolvePqKeyReferences(TransactionInputs& inputs) {
       throw std::runtime_error("PqInput key reference does not name an earlier key-carrying input");
     }
     in.authPub = target.authPub;
+    in.policy = target.policy;
   }
 }
 

@@ -161,6 +161,11 @@ public:
   // set off by a canary spend), or 0xFFFFFFFF if none. A wallet takes the lower
   // of this and its own schedule; a node that lies can only make its spends fail.
   virtual uint32_t getPqRecoveryOnlyHeight() const { return 0xFFFFFFFFu; }
+  // Height from which the node accepts SINGLE policy inputs (rescue fork), or
+  // 0xFFFFFFFF if unscheduled. Wallets take the lower of this and their own
+  // schedule, so a testnet drill node can schedule it without wallet flags; a
+  // node that lies can only make the wallet's spends fail.
+  virtual uint32_t getPqSingleHeight() const { return 0xFFFFFFFFu; }
   // True when the node runs a testnet canary drill (the canary is a wallet
   // whose mnemonic is public). Wallets honour it on testnet only.
   virtual bool isPqCanaryDrill() const { return false; }

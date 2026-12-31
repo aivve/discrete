@@ -132,6 +132,9 @@ struct PqSigningContext {
   // key, and there is one signature per key-carrying input. When clear,
   // key-reference inputs are rejected outright. Only meaningful with useV2.
   bool groupedAuth = false;
+  // SINGLE policy inputs (parameters::PQ_SINGLE_HEIGHT). When clear, an input
+  // carrying a policy is rejected outright. Needs useV2 and groupedAuth.
+  bool single = false;
   // Declared transfer subtype. It belongs here rather than as a separate builder
   // argument because txType is INSIDE the §8.1 signing digest: the declaration is
   // part of what the inputs authorize, so it cannot be altered after signing.
@@ -187,7 +190,16 @@ bool checkPqTransactionInputs(const Transaction& tx,
                              std::string* error,
                              const PqSigningContext& signing = PqSigningContext());
 
-// Helper: recompute one PQ input's nullifier. Returns a zero hash if the input
+// True if any input of `tx` is authorized by an ML-DSA-65 key (a legacy
+// input), i.e. the transaction is refused under RECOVERY_ONLY unless it takes
+// the RECOVERY path. A transfer whose inputs are all SINGLE policy inputs is not.
+bool pqTransactionSpendsLegacyKey(const Transaction& tx);
+// True if any input of `tx` carries a policy (the transaction is signed over
+// transcript v3).
+bool pqTransactionHasPolicyInput(const Transaction& tx);
+
+// Helper: recompute one PQ input's nullifier (v1 for a legacy input, v2 for a
+// policy input). Returns a zero hash if the input
 // fields are malformed (wrong sizes).
 Crypto::Hash pqNullifier(const PqInput& in);
 

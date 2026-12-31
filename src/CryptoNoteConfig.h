@@ -203,7 +203,29 @@ const uint64_t FREE_REG_POOL_LIMIT                          = FREE_REG_PER_BLOCK
 //     output's lock, which consensus did not check before, so a modified miner
 //     could make a reward spendable at once. Reward outputs created earlier are
 //     held to the same maturity when spent.
-const uint32_t PQ_TRANSCRIPT_V2_HEIGHT                      = UINT32_MAX;
+// ===========================================================================
+// RESCUE FORK ACTIVATION HEIGHT: the one value to set before release.
+//
+// The dormant auth-resilience hard fork activates every one of its rules at
+// this single height on each network:
+//
+//   * signing transcript v2 and grouped input authorization (below)
+//   * the mandatory v2 delivery declaration, TX_PQ_V2 (PQ_DELIVERY_V2_HEIGHT)
+//   * the LEGACY RECOVERY path with xi-proofs, dormant until RECOVERY_ONLY
+//   * the NUMS canary, armed from here (PQ_CANARY_HEIGHT)
+//   * SINGLE policy outputs on SLH-DSA-SHAKE-192s (PQ_SINGLE_HEIGHT)
+//
+// RECOVERY_ONLY itself is NOT scheduled by this height: it starts only with a
+// canary spend or a separate emergency release (PQ_RECOVERY_ONLY_HEIGHT).
+//
+// UINT32_MAX means "not scheduled". Replace it with the chosen block height;
+// every derived constant follows. Testnet keeps its own value below, and its
+// transcript-v2 rehearsal height (100) predates this fork.
+// ===========================================================================
+const uint32_t PQ_RESCUE_FORK_HEIGHT                        = UINT32_MAX;  // TODO(release): set mainnet height
+const uint32_t PQ_RESCUE_FORK_HEIGHT_TESTNET                = UINT32_MAX;  // TODO(release): set testnet height
+
+const uint32_t PQ_TRANSCRIPT_V2_HEIGHT                      = PQ_RESCUE_FORK_HEIGHT;
 
 // Height at which grouped input authorization becomes available. Part of the
 // same unscheduled upgrade as PQ_TRANSCRIPT_V2_HEIGHT.
@@ -270,8 +292,22 @@ const uint32_t PQ_RECOVERY_ONLY_HEIGHT_TESTNET              = UINT32_MAX;
 // from the next height, with no further release. Ships with the dormant
 // recovery fork; unscheduled until that release picks its height, which may
 // not precede grouped authorization or v2 delivery.
-const uint32_t PQ_CANARY_HEIGHT                             = UINT32_MAX;
-const uint32_t PQ_CANARY_HEIGHT_TESTNET                     = UINT32_MAX;
+const uint32_t PQ_CANARY_HEIGHT                             = PQ_RESCUE_FORK_HEIGHT;
+const uint32_t PQ_CANARY_HEIGHT_TESTNET                     = PQ_RESCUE_FORK_HEIGHT_TESTNET;
+// SINGLE policy outputs (spec 6.1, template 0x04 on suite 0x0101,
+// SLH-DSA-SHAKE-192s). From this height a transfer may spend an output that
+// commits to a SINGLE policy (input wire tag 0x14) with an SLH-DSA signature
+// over transcript v3, and wallets send rescued coins, change and every payment
+// made in recovery mode to their own SINGLE address. A SINGLE spend is not a
+// spend of an ML-DSA-65 key: it stays valid under RECOVERY_ONLY, carries no
+// xi-proof and does not count toward MAX_XI_PROOFS_PER_BLOCK. It has its own
+// height (separate from RECOVERY_ONLY) and ships with the rescue fork.
+const uint32_t PQ_SINGLE_HEIGHT                             = PQ_RESCUE_FORK_HEIGHT;
+const uint32_t PQ_SINGLE_HEIGHT_TESTNET                     = PQ_RESCUE_FORK_HEIGHT_TESTNET;
+static_assert(PQ_SINGLE_HEIGHT >= PQ_TRANSCRIPT_V2_HEIGHT,
+              "SINGLE spends are signed over transcript v3, which needs grouped authorization");
+static_assert(PQ_SINGLE_HEIGHT_TESTNET >= PQ_TRANSCRIPT_V2_HEIGHT_TESTNET,
+              "SINGLE spends are signed over transcript v3, which needs grouped authorization");
 // K = 2 x finality depth: the activation cannot be reorganized away under the
 // first-seen finality rule before any recovery spend relies on it.
 const uint32_t PQ_RECOVERY_ACTIVATION_DEPTH                 = 2 * CRYPTONOTE_FINALITY_DEPTH;
@@ -292,6 +328,21 @@ const uint64_t MAX_XI_PROOFS_PER_BLOCK                      = 20;
 const uint64_t XI_PROOF_FEE_UNITS                           = 5;
 inline uint64_t pqRecoveryFeeFloor(uint64_t minFee, uint64_t extraSize, uint64_t proofs) {
   return pqTxFeeFloor(minFee, extraSize) + minFee * XI_PROOF_FEE_UNITS * proofs;
+}
+// Fee weight of one SLH-DSA-SHAKE-192s signature (a SINGLE spend). A signature
+// is 16,224 bytes, about a third of a xi-proof, and verifies in ~1-2 ms in
+// portable C (an ML-DSA-65 input: ~5 KB, ~0.1 ms). Weighted like a xi-proof by
+// size, so a block of SINGLE spends cannot be bought at the flat ML-DSA price.
+const uint64_t SLH_DSA_SIG_FEE_UNITS                        = 2;
+// SLH-DSA signatures per transaction. A wallet has one SINGLE policy, so its
+// spends carry one signature whatever the input count (grouped authorization);
+// the cap bounds the verification work one transaction can ask for
+// (4 x ~2 ms, 65 KB) without limiting any real wallet.
+const uint64_t MAX_SLH_SIGNATURES_PER_TX                    = 4;
+// The one fee floor for every transfer: flat minimum, tx_extra surcharge, and
+// the weights of the expensive authorizations it carries.
+inline uint64_t pqAuthFeeFloor(uint64_t minFee, uint64_t extraSize, uint64_t xiProofs, uint64_t slhSignatures) {
+  return pqRecoveryFeeFloor(minFee, extraSize, xiProofs) + minFee * SLH_DSA_SIG_FEE_UNITS * slhSignatures;
 }
 
 // Node-local anti-DoS, not consensus. Verifying a registration proof costs a

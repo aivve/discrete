@@ -1448,6 +1448,10 @@ uint32_t Core::getPqRecoveryOnlyHeight() {
   return m_blockchain.pqRecoveryOnlyHeight();
 }
 
+uint32_t Core::getPqSingleHeight() {
+  return m_currency.pqUpgradeHeights().single;
+}
+
 bool Core::getCanonicalAccountRegistrationsCount(uint64_t& count) {
   return m_blockchain.getCanonicalAccountRegistrationsCount(count);
 }

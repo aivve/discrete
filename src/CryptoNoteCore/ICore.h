@@ -103,6 +103,8 @@ public:
     return handle_incoming_block(b, bvc, control_miner, relay_block);
   }
   virtual bool handle_get_objects(NOTIFY_REQUEST_GET_OBJECTS_request& arg, NOTIFY_RESPONSE_GET_OBJECTS_request& rsp) = 0; //Deprecated. Should be removed with CryptoNoteProtocolHandler.
+  // Finish any dispatcher-owned writes before the tip is exposed to miners.
+  virtual bool finishInitialSync() { return true; }
   virtual void on_synchronized() = 0;
   virtual size_t addChain(const std::vector<const IBlock*>& chain) = 0;
 
@@ -193,6 +195,7 @@ public:
   virtual uint32_t getPqCanaryTriggerHeight() { return 0xFFFFFFFFu; }
   // Effective RECOVERY_ONLY height: scheduled, or the height after the canary trigger.
   virtual uint32_t getPqRecoveryOnlyHeight() { return 0xFFFFFFFFu; }
+  virtual uint32_t getPqSingleHeight() { return 0xFFFFFFFFu; }
 
   // PQ account registry. Concrete on Core (backed by the blockchain), but surfaced
   // on the interface so an in-process node — which holds only an ICore& — can

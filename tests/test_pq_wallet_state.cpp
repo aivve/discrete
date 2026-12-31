@@ -579,7 +579,8 @@ TEST(WalletLedger, HistoricalRewardMaturityAcrossActivationAndReload) {
         std::stringstream saved;
         single.save(saved);
         std::string v6 = saved.str();
-        ASSERT_EQ(v6.front(), 8);
+        ASSERT_EQ(v6.front(), 9);
+        v6.pop_back(); // v9 trailer: one output in this fixture
         v6.front() = 6;
         v6.pop_back(); // one history row in this fixture
         WalletLedger migrated(owner);
@@ -1032,6 +1033,7 @@ TEST(WalletLedger, LegacyBucketZeroMigratesToPrimaryOnlyForSingleKeyIndex) {
     legacy.save(saved);
     std::string blob = saved.str();
     ASSERT_FALSE(blob.empty());
+    blob.pop_back();  // drop the v9 trailer (one output); v7 to v8 are the same bytes
     blob[0] = 7;  // pretend it was written by v0.9.6
 
     {

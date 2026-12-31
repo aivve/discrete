@@ -94,6 +94,10 @@ public:
     return true;
   }
 
+  const Common::JsonValue* paramsValue() const {
+    return psReq.contains("params") ? &psReq("params") : nullptr;
+  }
+
   const std::string& getMethod() const {
     return method;
   }

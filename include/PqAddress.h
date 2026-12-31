@@ -109,4 +109,36 @@ uint32_t pqAccountFingerprint(bool testnet,
                               const uint8_t* spendPub, std::size_t spendLen,
                               const uint8_t* viewPub, std::size_t viewLen);
 
+// --- Address v2: view pub || SINGLE policyHash -------------------------------
+// DISCRETE-AUTH-SPEC-001, 6.3. A sender needs only the recipient's policyHash,
+// not a 1952-byte ML-DSA key, so a v2 address is ~1.9 KB shorter. Outputs paid
+// to it commit to policySpendCommit(policyHash, rho) and are spent with the
+// policy's SLH-DSA-SHAKE-192s key; they stay spendable after RECOVERY_ONLY.
+//
+//   version (0x02) || varint(networkPrefix) || viewPub (1184) || policyHash (32) || checksum (4)
+//   checksum = first 4 bytes of SHA3-256(version || varint(networkPrefix) || viewPub || policyHash)
+//
+// Same HRPs and encoding as v1. decodePqAddress() never accepts a v2 string (its
+// payload length differs), so every v1-only caller (message signatures, DNS
+// checkpoint signers, account registration) is unaffected; a send path accepts
+// v2 explicitly through decodePqPolicyAddress().
+constexpr uint8_t kPqAddressVersionPolicy = 0x02;
+
+struct PqPolicyAddress {
+  uint8_t                                           version = kPqAddressVersionPolicy;
+  uint64_t                                          networkPrefix = 0;
+  std::array<uint8_t, CryptoPQ::kKemPublicKeyBytes> viewPub{};  // 1184
+  std::array<uint8_t, 32>                           policyHash{};
+  std::array<uint8_t, 4>                            checksum{};
+};
+
+PqPolicyAddress makePqPolicyAddress(uint64_t networkPrefix,
+                                    const CryptoPQ::KemPublicKey& viewPub,
+                                    const std::array<uint8_t, 32>& policyHash);
+std::array<uint8_t, 4> pqPolicyAddressChecksum(const PqPolicyAddress& addr);
+std::string encodePqPolicyAddress(const PqPolicyAddress& addr,
+                                  const std::string& hrp = kPqBech32HrpMainnet);
+// Network-restricted, like the send-path overload of decodePqAddress.
+bool decodePqPolicyAddress(const std::string& str, bool testnet, PqPolicyAddress& out);
+
 }  // namespace CryptoNote

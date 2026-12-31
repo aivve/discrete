@@ -364,6 +364,8 @@ void NodeRpcProxy::updateBlockchainStatus() {
     m_nodeHeight.store(getInfoResp.height, std::memory_order_relaxed);
     m_pqRecoveryOnlyHeight.store(getInfoResp.recovery_only_height == 0 ? 0xFFFFFFFFu : getInfoResp.recovery_only_height,
                                  std::memory_order_relaxed);
+    m_pqSingleHeight.store(getInfoResp.single_height == 0 ? 0xFFFFFFFFu : getInfoResp.single_height,
+                           std::memory_order_relaxed);
     m_pqCanaryDrill.store(getInfoResp.canary_drill, std::memory_order_relaxed);
     m_nextDifficulty.store(getInfoResp.difficulty, std::memory_order_relaxed);
     m_nextReward.store(getInfoResp.next_reward, std::memory_order_relaxed);
@@ -483,6 +485,10 @@ BlockHeaderInfo NodeRpcProxy::getLastLocalBlockHeaderInfo() const {
 
 uint32_t NodeRpcProxy::getPqRecoveryOnlyHeight() const {
   return m_pqRecoveryOnlyHeight.load(std::memory_order_relaxed);
+}
+
+uint32_t NodeRpcProxy::getPqSingleHeight() const {
+  return m_pqSingleHeight.load(std::memory_order_relaxed);
 }
 
 bool NodeRpcProxy::isPqCanaryDrill() const {

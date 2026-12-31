@@ -120,6 +120,7 @@ namespace CryptoNote {
      bool haveTransaction(const Crypto::Hash& id) override;
      std::vector<Crypto::Hash> buildSparseChain() override;
      std::vector<Crypto::Hash> buildSparseChain(const Crypto::Hash& startBlockId) override;
+     bool finishInitialSync() override { return m_blockchain.finishInitialSync(); }
      void on_synchronized() override;
 
      virtual void get_blockchain_top(uint32_t& height, Crypto::Hash& top_id) override;
@@ -200,6 +201,7 @@ namespace CryptoNote {
      virtual bool getCanonicalAccountRegistrationsCount(uint64_t& count) override;
      virtual uint32_t getPqCanaryTriggerHeight() override;
      virtual uint32_t getPqRecoveryOnlyHeight() override;
+     virtual uint32_t getPqSingleHeight() override;
 
      // PQ account registry (backed by the blockchain; declared on ICore so an
      // in-process node can reach it through the ICore& it holds).

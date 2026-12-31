@@ -845,6 +845,15 @@ void pqAddress(std::shared_ptr<WalletInfo> walletInfo)
               << SuccessMsg(b58) << std::endl
               << InformationMsg("Anyone can pay this; a tracking wallet can audit it but cannot spend.")
               << std::endl;
+
+    const std::string single = walletInfo->wallet.getPqSingleAddress();
+    if (!single.empty())
+    {
+        std::cout << InformationMsg("Your address v2, for the SINGLE SLH-DSA policy (accepted "
+                                    "after the rescue fork):")
+                  << std::endl
+                  << SuccessMsg(single) << std::endl;
+    }
 }
 
 void pqBalance(std::shared_ptr<WalletInfo> walletInfo)
@@ -879,10 +888,12 @@ void pqBalance(std::shared_ptr<WalletInfo> walletInfo)
 // its view + spend public keys, querying the node for an account number.
 static bool resolvePqRecipientGreen(CryptoNote::INode &node, bool testnet, const std::string &s,
                                     CryptoPQ::KemPublicKey &viewPub, CryptoPQ::DsaPublicKey &spendPub,
-                                    uint64_t &subaddrIndexT, std::string &error)
+                                    uint64_t &subaddrIndexT, std::string &error,
+                                    CryptoNote::PqPolicyRecipient *policy = nullptr)
 {
     // Delegate to the shared resolver so every front-end parses addresses identically.
-    return CryptoNote::resolvePqRecipient(node, testnet, s, viewPub, spendPub, subaddrIndexT, &error);
+    return CryptoNote::resolvePqRecipient(node, testnet, s, viewPub, spendPub, subaddrIndexT, &error,
+                                          policy);
 }
 
 void pqTransfer(std::shared_ptr<WalletInfo> walletInfo, CryptoNote::INode &node)
@@ -901,8 +912,9 @@ void pqTransfer(std::shared_ptr<WalletInfo> walletInfo, CryptoNote::INode &node)
     CryptoPQ::DsaPublicKey destSpend;
     uint64_t destSubaddrT = 0;  // non-zero only for an H-I-A-T-C deposit subaddress
     std::string resolveError;
+    CryptoNote::PqPolicyRecipient destPolicy;  // set when paying an address v2
     if (!resolvePqRecipientGreen(node, wallet.isTestnet(), addrStr, destView, destSpend,
-                                 destSubaddrT, resolveError))
+                                 destSubaddrT, resolveError, &destPolicy))
     {
         std::cout << WarningMsg(resolveError.empty()
                                     ? std::string("Not a valid address or account number.")
@@ -926,6 +938,8 @@ void pqTransfer(std::shared_ptr<WalletInfo> walletInfo, CryptoNote::INode &node)
     try
     {
         CryptoNote::PqSendOutput out{destView, destSpend, amount, destSubaddrT};
+        out.toPolicy = destPolicy.toPolicy;
+        out.recipientPolicyHash = destPolicy.policyHash;
         CryptoNote::PqSendResult r = wallet.sendPqTransfer({out});
         std::cout << InformationMsg("Sent " + formatAmount(r.sent) + " (fee "
                                     + formatAmount(r.fee) + ")...")

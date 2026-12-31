@@ -21,6 +21,7 @@
 #include <cstring>
 
 #include "PqAead.h"
+#include "PqRescue.h"
 #include "Common/SecureMemory.h"
 
 namespace CryptoPQ {
@@ -61,14 +62,28 @@ std::optional<DecryptedPayload> tryDecrypt(const KemShared& ss, const Hash256& o
   return dp;
 }
 
+// Who an output may belong to: a legacy spend key, and optionally a SINGLE
+// policy. A policy output only ever uses outContext-v2 (it exists only after the
+// v2 delivery declaration), so the legacy fallbacks never match it.
+struct Owner {
+  const DsaPublicKey* spendPub = nullptr;
+  const Hash256* policyHash = nullptr;
+};
+
 // Final ownership gate shared by every recognition path: recompute
-// spend_commit with OUR long-term spend public key. A garbage output that
-// decrypts under our key but binds a different spend key is discarded here.
-std::optional<PqOwnedOutput> finishOwned(const DsaPublicKey& spendPub,
+// spend_commit with OUR long-term spend public key (or our policy). A garbage
+// output that decrypts under our key but binds a different key is discarded.
+std::optional<PqOwnedOutput> finishOwned(const Owner& owner,
                                          const PqScanOutput& out,
                                          const DecryptedPayload& dp,
                                          const Hash256& oc) {
-  if (spendCommit(spendPub, dp.rho) != out.spendCommit) {
+  bool policy = false;
+  if (owner.spendPub != nullptr && spendCommit(*owner.spendPub, dp.rho) == out.spendCommit) {
+    policy = false;
+  } else if (owner.policyHash != nullptr &&
+             policySpendCommit(*owner.policyHash, dp.rho) == out.spendCommit) {
+    policy = true;
+  } else {
     return std::nullopt;
   }
   PqOwnedOutput owned;
@@ -77,19 +92,31 @@ std::optional<PqOwnedOutput> finishOwned(const DsaPublicKey& spendPub,
   owned.subaddrIndexT = dp.subaddrIndexT;
   owned.rho = dp.rho;
   owned.outContext = oc;
+  owned.policy = policy;
   return owned;
+}
+
+std::optional<PqOwnedOutput> finishOwned(const DsaPublicKey& spendPub,
+                                         const PqScanOutput& out,
+                                         const DecryptedPayload& dp,
+                                         const Hash256& oc) {
+  return finishOwned(Owner{&spendPub, nullptr}, out, dp, oc);
+}
+
+Owner ownerOf(const PqScanKeys& keys) {
+  return Owner{&keys.spendPub, keys.hasPolicy ? &keys.policyHash : nullptr};
 }
 
 // Fast recognition path: try outContext-v2 (T-independent; T is read back
 // from the decrypted payload), then fall back once to the legacy pre-v2
 // derivation at T=0. Callers that own issued SingleKeyIndex T values use
 // scanPqOutputLegacyTWindow after this O(1) path misses.
-std::optional<PqOwnedOutput> tryOwned(const KemShared& ss, const DsaPublicKey& spendPub,
+std::optional<PqOwnedOutput> tryOwned(const KemShared& ss, const Owner& owner,
                                       const Hash256& inputsHash, const PqScanOutput& out,
                                       PqScanMode mode) {
   Hash256 ocV2 = outContext(inputsHash, out.kemCt, out.outputIndex);
   if (auto dp = tryDecrypt(ss, ocV2, out)) {
-    if (auto owned = finishOwned(spendPub, out, *dp, ocV2)) {
+    if (auto owned = finishOwned(owner, out, *dp, ocV2)) {
       return owned;
     }
   }
@@ -101,7 +128,8 @@ std::optional<PqOwnedOutput> tryOwned(const KemShared& ss, const DsaPublicKey& s
     // Belt-and-braces: the legacy key was derived at T=0, so the payload's T
     // must also read back as 0 (a mismatch means a tampered/malformed payload).
     if (dp->subaddrIndexT == 0) {
-      if (auto owned = finishOwned(spendPub, out, *dp, ocLegacy)) {
+      if (owner.spendPub == nullptr) return std::nullopt;
+      if (auto owned = finishOwned(*owner.spendPub, out, *dp, ocLegacy)) {
         return owned;
       }
     }
@@ -133,7 +161,16 @@ std::optional<PqOwnedOutput> scanPqOutputWithSharedSecret(
     const DsaPublicKey& recipientSpendPub,
     const Hash256& inputsHash,
     const PqScanOutput& out, PqScanMode mode) {
-  return tryOwned(sharedSecret, recipientSpendPub, inputsHash, out, mode);
+  return tryOwned(sharedSecret, Owner{&recipientSpendPub, nullptr}, inputsHash, out, mode);
+}
+
+std::optional<PqOwnedOutput> scanPqPolicyOutputWithSharedSecret(
+    const KemShared& sharedSecret,
+    const Hash256& recipientPolicyHash,
+    const Hash256& inputsHash,
+    const PqScanOutput& out) {
+  return tryOwned(sharedSecret, Owner{nullptr, &recipientPolicyHash}, inputsHash, out,
+                  PqScanMode::StrictV2);
 }
 
 std::optional<PqOwnedOutput> scanPqOutput(const PqScanKeys& keys,
@@ -145,7 +182,7 @@ std::optional<PqOwnedOutput> scanPqOutput(const PqScanKeys& keys,
   // tag inside tryOwned is the real ownership filter.
   KemShared ss = kem_decaps(keys.viewSk, out.kemCt);
   Tools::SecretLock sharedSecretLock(ss.data(), ss.size());
-  return scanPqOutputWithSharedSecret(ss, keys.spendPub, inputsHash, out, mode);
+  return tryOwned(ss, ownerOf(keys), inputsHash, out, mode);
 }
 
 std::optional<PqOwnedOutput> scanPqOutputWithLegacyTWindow(
@@ -155,7 +192,7 @@ std::optional<PqOwnedOutput> scanPqOutputWithLegacyTWindow(
   // enumeration; tryOwned also covers the legacy T=0 compatibility case.
   KemShared ss = kem_decaps(keys.viewSk, out.kemCt);
   Tools::SecretLock sharedSecretLock(ss.data(), ss.size());
-  if (auto owned = tryOwned(ss, keys.spendPub, inputsHash, out, mode)) {
+  if (auto owned = tryOwned(ss, ownerOf(keys), inputsHash, out, mode)) {
     return owned;
   }
 

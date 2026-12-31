@@ -45,8 +45,9 @@ still open. The code was written ahead of those two items at the lead developer'
 - The wallet scans recovery outputs as v2 delivery.
 
 Rescued value can go back to the wallet's own legacy address. ξ never leaves the wallet,
-so the key is not burned and later spends use another ξ-proof. SINGLE policy addresses
-on SLH-DSA are not needed for recovery to work.
+so the key is not burned and later spends use another ξ-proof. On the rescue-fork branch
+the default destination is the wallet's own SINGLE policy address instead
+(`RESCUE-FORK.md`).
 
 ## Deviations from spec v0.6
 
@@ -57,7 +58,8 @@ on SLH-DSA are not needed for recovery to work.
 2. **Digest.** Digest v3 (spec 7.2) is not defined yet. The bound context uses the
    transcript-v2 per-input digest, which already binds txType, inputs, outputs, fee,
    chain and index.
-3. **Not built yet:** policy outputs and SINGLE on `0x0101`, the suite registry entry for
+3. **Not built yet:** (SINGLE policy outputs on `0x0101` and digest v3 now exist on the
+   rescue-fork branch, see `RESCUE-FORK.md`.) The suite registry entry for
    `0x0102` (activation is by height or by the canary), and a separate H_wire gate (the
    wire form ships with the software). The canary's own deviations are listed under spec
    9.1.
