@@ -236,6 +236,7 @@ bool spendsPqCanary(const CryptoNote::Transaction& tx, const CryptoPQ::DsaPublic
 
 bool Blockchain::init(const std::string& config_folder, bool load_existing) {
   std::lock_guard<decltype(m_blockchain_lock)> lk(m_blockchain_lock);
+  m_initialSyncFinished = false;
 
   if (!config_folder.empty() && !Tools::create_directories_if_necessary(config_folder)) {
     logger(ERROR, BRIGHT_RED) << "Failed to create data directory: " << config_folder;
@@ -570,7 +571,19 @@ bool Blockchain::flushBatch() {
   return true;
 }
 
+bool Blockchain::finishInitialSync() {
+  std::lock_guard<decltype(m_blockchain_lock)> lk(m_blockchain_lock);
+  if (m_initialSyncFinished) return true;
+  // An old tip can be fully synchronized. Commit on the importing thread
+  // before a mining worker can inherit the LMDB writer.
+  if (!flushBatch()) return false;
+  m_initialSyncFinished = true;
+  return true;
+}
+
 bool Blockchain::isSyncing() const {
+  // Once miners can write, even a stale tip must use per-block commits.
+  if (m_initialSyncFinished) return false;
   uint32_t h = m_db.getChainHeight();
   if (h == 0) return false;
   DbBlockMeta meta{};

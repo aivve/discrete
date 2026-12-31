@@ -48,6 +48,7 @@ bool BlockchainExplorerDataBuilder::getPaymentId(const Transaction& transaction,
 }
 
 bool BlockchainExplorerDataBuilder::fillTxExtra(const std::vector<uint8_t>& rawExtra, TransactionExtraDetails2& extraDetails) {
+  extraDetails.publicKey = Crypto::PublicKey{};
   extraDetails.raw = rawExtra;
   std::vector<TransactionExtraField> txExtraFields;
   parseTransactionExtra(rawExtra, txExtraFields);

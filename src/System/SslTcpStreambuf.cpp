@@ -167,7 +167,21 @@ namespace System {
       handshake();
     }
 
-    size_t bytesToWrite = pptr() - pbase();
+    writeAll(writeBuf, pptr() - pbase());
+    setp(writeBuf, writeBuf + sizeof(writeBuf));
+    return 0;
+  }
+
+  std::streamsize SslTcpStreambuf::xsputn(const char* data, std::streamsize size) {
+    if (!directWrites || !handshakeDone || size <= epptr() - pptr()) {
+      return std::streambuf::xsputn(data, size);
+    }
+    sync();
+    writeAll(data, static_cast<size_t>(size));
+    return size;
+  }
+
+  void SslTcpStreambuf::writeAll(const char* data, size_t bytesToWrite) {
     bool done = false;
     boost::system::error_code ec;
     size_t bytesWritten = 0;
@@ -175,7 +189,7 @@ namespace System {
     NativeContext* waiting = dispatcher.getCurrentContext();
 
     // Async write
-    boost::asio::async_write(*sslStream, boost::asio::buffer(writeBuf, bytesToWrite),
+    boost::asio::async_write(*sslStream, boost::asio::buffer(data, bytesToWrite),
       [&, waiting](const boost::system::error_code& error, size_t bytes_transferred) {
         ec = error;
         bytesWritten = bytes_transferred;
@@ -195,9 +209,6 @@ namespace System {
     if (bytesWritten != bytesToWrite) {
       throw std::runtime_error("SSL partial write");
     }
-
-    setp(writeBuf, writeBuf + sizeof(writeBuf));
-    return 0;
   }
 
 } // namespace System

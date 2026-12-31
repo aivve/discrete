@@ -27,11 +27,15 @@ namespace System {
     ~SslTcpStreambuf() override;
 
     void handshake();
+    void enableDirectWrites() { directWrites = true; }
 
   private:
     int_type overflow(int_type ch) override;
     int_type underflow() override;
     int sync() override;
+    std::streamsize xsputn(const char* data, std::streamsize size) override;
+    void writeAll(const char* data, size_t bytesToWrite);
+    bool directWrites{false};
 
     void performHandshake();
 

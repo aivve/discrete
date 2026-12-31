@@ -79,6 +79,39 @@ protected:
 };
 
 
+TEST_F(PaymentGateTest, TransferBuildersWaitForFirstDaemonHeader) {
+  struct StartingNode final : INodeTrivialRefreshStub {
+    using INodeTrivialRefreshStub::INodeTrivialRefreshStub;
+    bool ready = false;
+    BlockHeaderInfo getLastLocalBlockHeaderInfo() const override {
+      return ready ? INodeTrivialRefreshStub::getLastLocalBlockHeaderInfo() : BlockHeaderInfo{};
+    }
+  } node(generator);
+
+  auto cfg = createWalletConfiguration();
+  generateWallet(cfg);
+  WalletGreen restored(dispatcher, currency, node, logger);
+  WalletService service(currency, dispatcher, node, restored, cfg, logger);
+  service.init();
+
+  SendTransaction::Request request{};
+  request.transfers.push_back(WalletRpcOrder{ "invalid", 100 });
+  std::string hash, hex;
+  std::vector<std::string> proofs;
+  const auto check = [&](std::error_code expected) {
+    EXPECT_EQ(expected, service.prepareTransaction(request, hash, hex, proofs));
+    EXPECT_EQ(expected, service.sendTransaction(request, hash, proofs));
+    EXPECT_TRUE(hash.empty() && hex.empty() && proofs.empty());
+  };
+  check(make_error_code(CryptoNote::error::WRONG_STATE));
+  EXPECT_EQ(make_error_code(CryptoNote::error::WRONG_STATE), service.registerPqAccountPaid(hash));
+  ConsolidateOutputs::Response consolidation{};
+  EXPECT_EQ(make_error_code(CryptoNote::error::WRONG_STATE), service.consolidateOutputs({}, consolidation));
+  EXPECT_TRUE(hash.empty() && consolidation.transactionHash.empty());
+  node.ready = true;
+  check(make_error_code(CryptoNote::error::BAD_ADDRESS));
+}
+
 TEST_F(PaymentGateTest, createWallet) {
   auto cfg = createWalletConfiguration();
   generateWallet(cfg);

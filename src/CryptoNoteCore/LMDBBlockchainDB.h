@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <chrono>
 #include <vector>
 #include <stdexcept>
 
@@ -54,6 +55,20 @@ struct DbBlockMeta {
 };
 #pragma pack(pop)
 static_assert(sizeof(DbBlockMeta) == 100, "DbBlockMeta must be 100 bytes");
+
+struct HeaderQuery {
+  uint32_t count = 0, end = 0, anchor = 0;
+  bool hasEnd = false, hasAnchor = false;
+  Crypto::Hash anchorHash{};
+  std::chrono::steady_clock::time_point deadline;
+};
+
+struct HeaderSnapshot {
+  DbBlockMeta tip{};
+  std::vector<DbBlockMeta> rows;
+};
+
+enum class HeaderStatus { Ok, Invalid, Behind, Changed, Busy, ReadError };
 
 struct DbWalletSyncBlock {
   DbBlockMeta meta{};
@@ -90,6 +105,7 @@ public:
   void abortTxn();
 
   // Chain height  (= number of blocks stored = last_height + 1)
+  HeaderStatus readHeaders(const HeaderQuery& query, HeaderSnapshot& result) const;
   uint32_t getChainHeight() const;
 
   // Reads a contiguous wallet synchronization snapshot using one LMDB read

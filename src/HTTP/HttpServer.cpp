@@ -19,6 +19,27 @@
 using namespace Logging;
 
 namespace {
+  // Preserve the existing read buffer and HTTP framing. Send a long body
+  // directly instead of issuing one async write per KiB with Nagle disabled.
+  class RpcStreambuf final : public System::TcpStreambuf {
+  public:
+    explicit RpcStreambuf(System::TcpConnection& conn) : System::TcpStreambuf(conn), socket(conn) {}
+
+  private:
+    std::streamsize xsputn(const char* data, std::streamsize size) override {
+      if (size <= epptr() - pptr()) {
+        return std::streambuf::xsputn(data, size);
+      }
+      if (pubsync() != 0) {
+        return 0;
+      }
+      return static_cast<std::streamsize>(socket.write(
+          reinterpret_cast<const uint8_t*>(data), static_cast<size_t>(size)));
+    }
+
+    System::TcpConnection& socket;
+  };
+
   void fillUnauthorizedResponse(CryptoNote::HttpResponse& response) {
     response.setStatus(CryptoNote::HttpResponse::STATUS_401);
     response.addHeader("WWW-Authenticate", "Basic realm=\"RPC\"");
@@ -274,6 +295,12 @@ void HttpServer::connectionWorker(System::TcpConnection& connection) {
                     << ":" << addr.second;
 
   try {
+    if (m_daemonRpc) {
+      // Flush short RPC response fragments without waiting for a delayed ACK.
+      boost::system::error_code ec;
+      connection.getSocket().set_option(boost::asio::ip::tcp::no_delay(true), ec);
+      if (ec) logger(WARNING) << "Could not set TCP_NODELAY on RPC connection: " << ec.message();
+    }
     std::unique_ptr<std::streambuf> streambuf;
 
     if (m_useSsl) {
@@ -302,7 +329,13 @@ void HttpServer::connectionWorker(System::TcpConnection& connection) {
       }
       logger(DEBUGGING) << "SSL handshake completed for " << addr.first.toDottedDecimal() << ":" << addr.second;
 
+      if (m_daemonRpc) {
+        sslBuf->enableDirectWrites();
+      }
       streambuf = std::move(sslBuf);
+    }
+    else if (m_daemonRpc) {
+      streambuf = std::make_unique<RpcStreambuf>(connection);
     }
     else {
       // Plain TCP
