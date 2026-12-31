@@ -26,7 +26,7 @@ async function mock(opts = {}) {
     const err = (message) => res.end(JSON.stringify({ jsonrpc: "2.0", id: j.id, error: { code: -32000, message } }));
     switch (m) {
       case "getStatus": return r({ blockCount: opts.syncing ? 50 : 200, knownBlockCount: 200, minimalFee: 1 });
-      case "getDepositScheme": return r({ scheme: opts.scheme ?? "single-key-index", depositCount: opts.depositCount ?? 0, tracking: !!opts.tracking });
+      case "getDepositScheme": return r({ scheme: opts.scheme ?? "single-key-index", depositCount: opts.depositCount ?? 0, tracking: !!opts.tracking, depositPageId: opts.pageId });
       case "listDepositAddresses": return r(opts.list);
       case "listDepositAddressesPage": return opts.page ? r(opts.page) : err("Deposit registry changed");
       case "getAddress": return r({ address: opts.mainnet ? "disc1own" : "tdisc1own" });
@@ -76,7 +76,47 @@ async function connect(m, env = {}, answer = true) {
 }
 const pay = (amount_xds, address = ADDR, extra = {}) => ({ recipients: [{ address, amount_xds }], ...extra });
 
-test("aggregated deposits page full addresses with or without registration", async (t) => {
+test("aggregated pages request only the issued range, including before registration", async (t) => {
+  const opts = { scheme: "aggregated-multikey", depositCount: 50000, pageId: HASH };
+  const m = await mock(opts);
+  const { c, call } = await connect(m, { XDS_MCP_PERMISSIONS: "read" });
+  t.after(async () => { await c.close(); m.srv.close(); });
+  const args = { offset: 49999, limit: 20 };
+  opts.page = { scheme: opts.scheme, tracking: false, offset: args.offset, depositCount: opts.depositCount,
+    addresses: [ADDR], indices: [49999] };
+  const last = await call("xds_wallet_deposits", args);
+  assert.equal(last.err, false);
+  assert.equal(last.data.account_number, null);
+  assert.deepEqual(last.data.deposits, [{ index: 49999, address: ADDR }]);
+  assert.deepEqual(m.calls.at(-1).params, { ...args, expectedDepositPageId: HASH, expectedDepositCount: 50000 });
+  opts.account = "101-1-GOOD-C";
+  opts.page = { ...opts.page, offset: 0, indices: [0] };
+  const first = await call("xds_wallet_deposits", { limit: 1 });
+  assert.equal(first.data.account_number, opts.account);
+  assert.deepEqual(first.data.deposits, [{ index: 0, address: ADDR }]);
+  assert.deepEqual((await call("xds_wallet_deposits", { offset: 50000 })).data.deposits, []);
+  assert.equal(m.count("listDepositAddressesPage"), 2);
+  assert.equal(m.count("listDepositAddresses"), 0);
+});
+
+test("a failed or inconsistent aggregated page never triggers a full list and can be retried", async (t) => {
+  const opts = { scheme: "aggregated-multikey", depositCount: 1, pageId: HASH };
+  const m = await mock(opts);
+  const { c, call } = await connect(m);
+  t.after(async () => { await c.close(); m.srv.close(); });
+  const page = { scheme: opts.scheme, tracking: false, offset: 0, depositCount: 1, addresses: [ADDR], indices: [0] };
+  assert.equal((await call("xds_wallet_deposits")).err, true);
+  for (const bad of [{ depositCount: 2 }, { offset: 1 }, { scheme: "single-key-index" },
+    { tracking: true }, { addresses: [] }, { indices: [1] }, { indices: [] }]) {
+    opts.page = { ...page, ...bad };
+    assert.equal((await call("xds_wallet_deposits")).err, true);
+  }
+  opts.page = page;
+  assert.deepEqual((await call("xds_wallet_deposits")).data.deposits, [{ index: 0, address: ADDR }]);
+  assert.equal(m.count("listDepositAddresses"), 0);
+});
+
+test("legacy walletd pages full aggregated addresses with or without registration", async (t) => {
   const list = { addresses: ["tdisc1" + "a".repeat(5038), "tdisc1" + "b".repeat(5038)], indices: [0, 1] };
   const opts = { scheme: "aggregated-multikey", depositCount: 2, list };
   const m = await mock(opts);

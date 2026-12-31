@@ -229,6 +229,7 @@ void GetPqDepositScheme::Response::serialize(CryptoNote::ISerializer& serializer
   serializer(scheme, "scheme");
   serializer(depositCount, "depositCount");
   serializer(tracking, "tracking");
+  if (!depositPageId.empty()) serializer(depositPageId, "depositPageId");
 }
 
 void CreatePqDepositAddress::Request::serialize(CryptoNote::ISerializer& serializer) {
@@ -250,9 +251,12 @@ void ListPqDepositAddresses::Response::serialize(CryptoNote::ISerializer& serial
 void ListPqDepositAddressesPage::Request::serialize(CryptoNote::ISerializer& serializer) {
   bool valid = serializer(offset, "offset");
   valid &= serializer(limit, "limit");
-  valid &= serializer(expectedAccountNumber, "expectedAccountNumber");
+  serializer(expectedAccountNumber, "expectedAccountNumber");
+  serializer(expectedDepositPageId, "expectedDepositPageId");
   valid &= serializer(expectedDepositCount, "expectedDepositCount");
-  if (!valid || limit == 0 || limit > 256 || expectedAccountNumber.empty() || expectedAccountNumber.size() > 64) {
+  if (!valid || limit == 0 || limit > 256 || expectedAccountNumber.size() > 64 ||
+      expectedAccountNumber.empty() == expectedDepositPageId.empty() ||
+      (!expectedDepositPageId.empty() && expectedDepositPageId.size() != 64)) {
     throw RequestSerializationError();
   }
 }

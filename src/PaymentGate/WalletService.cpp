@@ -37,6 +37,7 @@
 #include "crypto/crypto.h"
 #include "CryptoNote.h"
 #include "CryptoNoteCore/CryptoNoteFormatUtils.h"
+#include "crypto/hash.h"
 #include "CryptoNoteCore/CryptoNoteBasicImpl.h"
 #include "CryptoNoteCore/TransactionExtra.h"
 #include "CryptoNoteCore/Account.h"
@@ -1540,6 +1541,14 @@ const char* depositSchemeName(CryptoNote::PqDepositScheme s) {
   return s == CryptoNote::PqDepositScheme::SingleKeyIndex ? "single-key-index" : "aggregated-multikey";
 }
 
+// Aggregated addresses do not need registration. Bind a page to the primary
+// public address so switching wallets with the same issued count is detectable.
+std::string aggregatedPageId(const CryptoNote::WalletGreen& wallet) {
+  const auto address = wallet.getPqAddress();
+  if (address.empty()) return {};
+  return Common::podToHex(Crypto::cn_fast_hash(address.data(), address.size()));
+}
+
 // Resolve this wallet's OWN PQ account registration coords (H, I) via the node.
 // `registered` is false (with H=I=0) when the wallet has no PQ identity or is
 // unregistered.
@@ -1587,7 +1596,7 @@ std::error_code resolveOwnPqRegistration(CryptoNote::INode& node, CryptoNote::Wa
 
 }  // namespace
 
-std::error_code WalletService::getPqDepositScheme(std::string& scheme, uint32_t& depositCount, bool& tracking) {
+std::error_code WalletService::getPqDepositScheme(std::string& scheme, uint32_t& depositCount, bool& tracking, std::string& depositPageId) {
   try {
     System::EventLock lk(readyEvent);
     auto* gw = dynamic_cast<CryptoNote::WalletGreen*>(&wallet);
@@ -1597,6 +1606,11 @@ std::error_code WalletService::getPqDepositScheme(std::string& scheme, uint32_t&
     scheme = depositSchemeName(gw->getPqDepositScheme());
     depositCount = gw->getPqDepositCount();
     tracking = gw->isTracking();
+    depositPageId.clear();
+    if (gw->getPqDepositScheme() == CryptoNote::PqDepositScheme::AggregatedMultikey && !tracking && gw->pqEnabled()) {
+      depositPageId = aggregatedPageId(*gw);
+      if (depositPageId.empty()) return make_error_code(CryptoNote::error::INTERNAL_WALLET_ERROR);
+    }
   } catch (std::system_error& x) {
     logger(Logging::WARNING, Logging::BRIGHT_YELLOW) << "Error while getting deposit scheme: " << x.what();
     return x.code();
@@ -1722,33 +1736,36 @@ std::error_code WalletService::listPqDepositAddressesPage(const ListPqDepositAdd
                                                         ListPqDepositAddressesPage::Response& response) {
   try {
     System::EventLock lk(readyEvent);
-    if (request.limit == 0 || request.limit > 256 || request.expectedAccountNumber.empty() || request.expectedAccountNumber.size() > 64) {
+    if (request.limit == 0 || request.limit > 256 || request.expectedAccountNumber.size() > 64) {
       return make_error_code(CryptoNote::error::WRONG_PARAMETERS);
     }
     auto* gw = dynamic_cast<CryptoNote::WalletGreen*>(&wallet);
     if (gw == nullptr || !gw->pqEnabled()) {
       return make_error_code(CryptoNote::error::INTERNAL_WALLET_ERROR);
     }
-    // Only SingleKeyIndex has an issued registry to page through.
-    if (gw->getPqDepositScheme() != CryptoNote::PqDepositScheme::SingleKeyIndex) {
+    uint32_t regH = 0, regI = 0;
+    std::string account;
+    if (gw->getPqDepositScheme() == CryptoNote::PqDepositScheme::SingleKeyIndex) {
+      if (request.expectedAccountNumber.empty() || !request.expectedDepositPageId.empty()) {
+        return make_error_code(CryptoNote::error::WRONG_PARAMETERS);
+      }
+      bool registered = false;
+      const auto rc = resolveOwnPqRegistration(node, *gw, registered, regH, regI);
+      if (rc) {
+        logger(Logging::WARNING, Logging::BRIGHT_YELLOW)
+            << "Refusing to list deposit address page: " << rc.message();
+        return rc;
+      }
+      if (!registered) return make_error_code(CryptoNote::error::ACCOUNT_NOT_REGISTERED);
+      account = CryptoNote::AccountNumber{regH, regI}.toString(gw->pqAccountFingerprint());
+      if (account != request.expectedAccountNumber) return make_error_code(CryptoNote::error::WRONG_PARAMETERS);
+    } else if (gw->getPqDepositScheme() != CryptoNote::PqDepositScheme::AggregatedMultikey ||
+               gw->isTracking() || !request.expectedAccountNumber.empty() ||
+               request.expectedDepositPageId.size() != 64 || request.expectedDepositPageId != aggregatedPageId(*gw)) {
       return make_error_code(CryptoNote::error::WRONG_PARAMETERS);
     }
-    bool registered = false;
-    uint32_t regH = 0, regI = 0;
-    const auto rc = resolveOwnPqRegistration(node, *gw, registered, regH, regI);
-    if (rc) {
-      logger(Logging::WARNING, Logging::BRIGHT_YELLOW)
-          << "Refusing to list deposit address page: " << rc.message();
-      return rc;
-    }
-    // Unlike the legacy full-list RPC's successful empty result, a conditional
-    // page must fail closed until its account identity can be confirmed. This is
-    // the same answer createDepositAddress gives before registration, so a
-    // paging client cannot mistake it for an empty registry.
-    if (!registered) return make_error_code(CryptoNote::error::ACCOUNT_NOT_REGISTERED);
-    const std::string account = CryptoNote::AccountNumber{regH, regI}.toString(gw->pqAccountFingerprint());
     const uint32_t count = gw->getPqDepositCount();
-    if (account != request.expectedAccountNumber || count != request.expectedDepositCount || request.offset > count) {
+    if (count != request.expectedDepositCount || request.offset > count) {
       return make_error_code(CryptoNote::error::WRONG_PARAMETERS);
     }
     response.scheme = depositSchemeName(gw->getPqDepositScheme());

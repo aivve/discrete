@@ -47,12 +47,19 @@ modes and the recommended H-I-A-T-C workflow, see the
 
 ### Conditional deposit registry pages
 
-`listDepositAddressesPage` lists issued SingleKeyIndex deposits in pages of 1..256
-entries. Supply `offset`, `limit`, `expectedAccountNumber`, and
-`expectedDepositCount`; keep the expected identity and count fixed across pages
-and restart traversal if either changes.
+`listDepositAddressesPage` lists issued deposits in pages of 1..256 entries.
+Supply a zero-based `offset`, `limit`, `expectedDepositCount` from
+`getDepositScheme`, and exactly one identity field. Keep the identity and count
+fixed across pages and restart traversal if either changes.
 
-For an otherwise valid request through a trusted resolver, an unregistered account
+- AggregatedMultikey uses `expectedDepositPageId` from the opaque
+  `getDepositScheme.depositPageId`. No registration is required. The first
+  deposit has index 0. Older servers omit this ID and only offer the full list
+  for this scheme.
+- SingleKeyIndex uses `expectedAccountNumber` from `getAccountStatus`.
+  The first issued deposit has index 1.
+
+For a valid SingleKeyIndex request through a trusted resolver, an unregistered account
 has deliberately different results in the two listing RPCs. The legacy
 `listDepositAddresses` returns success with an empty list for compatibility.
 `listDepositAddressesPage` returns `ACCOUNT_NOT_REGISTERED`, the same error

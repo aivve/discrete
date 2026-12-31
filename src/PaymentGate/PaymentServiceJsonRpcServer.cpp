@@ -321,7 +321,7 @@ std::error_code PaymentServiceJsonRpcServer::handleGetPqAccountStatus(const GetP
 }
 
 std::error_code PaymentServiceJsonRpcServer::handleGetPqDepositScheme(const GetPqDepositScheme::Request& request, GetPqDepositScheme::Response& response) {
-  return service.getPqDepositScheme(response.scheme, response.depositCount, response.tracking);
+  return service.getPqDepositScheme(response.scheme, response.depositCount, response.tracking, response.depositPageId);
 }
 
 std::error_code PaymentServiceJsonRpcServer::handleCreatePqDepositAddress(const CreatePqDepositAddress::Request& request, CreatePqDepositAddress::Response& response) {

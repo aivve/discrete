@@ -352,6 +352,7 @@ struct GetPqDepositScheme {
     std::string scheme;
     uint32_t depositCount;  // how many deposit addresses have been issued
     bool tracking = false; // true only for an effective tracking container
+    std::string depositPageId; // opaque wallet identity for aggregated pages
 
     void serialize(CryptoNote::ISerializer& serializer);
   };
@@ -389,13 +390,14 @@ struct ListPqDepositAddresses {
   };
 };
 
-// Bounded SingleKeyIndex registry traversal. Each page is conditional on the
-// same registered account and issued count; no container state is modified.
+// Each page requires the issued count and exactly one wallet identity:
+// a registered account for SingleKeyIndex or a page ID for AggregatedMultikey.
 struct ListPqDepositAddressesPage {
   struct Request {
     uint32_t offset = 0;
     uint32_t limit = 0;
     std::string expectedAccountNumber;
+    std::string expectedDepositPageId;
     uint32_t expectedDepositCount = 0;
     void serialize(CryptoNote::ISerializer& serializer);
   };

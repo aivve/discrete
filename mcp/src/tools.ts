@@ -612,21 +612,35 @@ export function registerWalletTools(server: McpServer, wallet: WalletClient, cfg
       const [scheme, acct] = await Promise.all([wallet.call("getDepositScheme"), wallet.call("getAccountStatus")]);
       const base = { scheme: scheme.scheme, view_only: !!scheme.tracking, deposit_count: scheme.depositCount };
       // Aggregated deposits are full PQ addresses, independent of registration.
-      // walletd only offers a full list for this scheme. Slice by issuance order.
       if (scheme.scheme === "aggregated-multikey") {
         const page = { ...base, account_number: acct.registered ? acct.accountNumber : null, offset };
         if (offset >= scheme.depositCount) {
           return ok({ ...page, deposits: [] }, "No deposit addresses on this page.");
         }
         if (scheme.tracking) throw new Error("A view-only wallet cannot derive aggregated deposit addresses.");
-        const { addresses, indices } = await wallet.call("listDepositAddresses");
-        if (!Array.isArray(addresses) || !Array.isArray(indices) ||
-            addresses.length !== scheme.depositCount || indices.length !== scheme.depositCount) {
+        // Only older servers omit the page ID. Never retry a rejected page as a full list.
+        const paged = scheme.depositPageId !== undefined;
+        const result = paged
+          ? await wallet.call("listDepositAddressesPage", {
+              offset, limit, expectedDepositPageId: scheme.depositPageId, expectedDepositCount: scheme.depositCount,
+            })
+          : await wallet.call("listDepositAddresses");
+        const { addresses, indices } = result;
+        const length = paged ? Math.min(limit, scheme.depositCount - offset) : scheme.depositCount;
+        if ((paged && (result.scheme !== scheme.scheme || result.tracking !== false ||
+            result.offset !== offset || result.depositCount !== scheme.depositCount)) ||
+            !Array.isArray(addresses) || !Array.isArray(indices) ||
+            addresses.length !== length || indices.length !== length) {
           throw new Error("Incomplete or changed deposit list. Request the page again.");
         }
-        const deposits = addresses.slice(offset, offset + limit).map((address, i) => ({
-          index: indices[offset + i], address,
-        }));
+        const start = paged ? 0 : offset;
+        const deposits = addresses.slice(start, start + limit).map((address, i) => {
+          const index = indices[start + i];
+          if (paged && (index !== offset + i || typeof address !== "string" || !address)) {
+            throw new Error("Invalid deposit page. Request the page again.");
+          }
+          return { index, address };
+        });
         return ok({ ...page, deposits }, `${page.deposit_count} deposit addresses (${page.scheme}).`);
       }
       // Single-key numbers need registration. Keep walletd's account and count checks.

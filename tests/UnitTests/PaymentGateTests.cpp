@@ -756,6 +756,66 @@ TEST_F(PaymentGateTest, DISABLED_sendTransaction) {
   }
 } */
 
+TEST_F(PaymentGateTest, PagedDepositsBindAggregatedWalletAndIssuedRange) {
+  auto cfg = createWalletConfiguration("pg_paged_aggregated.bin");
+  cfg.restoreAddressCount = 4; // primary and three deposits
+  generateWallet(cfg);
+  auto service = createWalletService(cfg);
+  nodeStub.setTrustedResolver(false); // full addresses need no registration lookup
+  GetPqDepositScheme::Response registry;
+  ASSERT_FALSE(service->getPqDepositScheme(registry.scheme, registry.depositCount, registry.tracking, registry.depositPageId));
+  EXPECT_EQ("aggregated-multikey", registry.scheme);
+  ASSERT_EQ(3u, registry.depositCount);
+  ASSERT_EQ(64u, registry.depositPageId.size());
+
+  std::vector<std::string> addresses;
+  std::vector<uint32_t> indices;
+  ASSERT_FALSE(service->listPqDepositAddresses(addresses, indices));
+  ASSERT_EQ(3u, addresses.size());
+  ListPqDepositAddressesPage::Request request;
+  request.limit = 1;
+  request.expectedDepositCount = registry.depositCount;
+  request.expectedDepositPageId = registry.depositPageId;
+  ListPqDepositAddressesPage::Response response;
+  auto page = [&] { return service->listPqDepositAddressesPage(request, response); };
+  ASSERT_FALSE(page());
+  EXPECT_EQ(std::vector<uint32_t>{0}, response.indices);
+  EXPECT_EQ(std::vector<std::string>{addresses[0]}, response.addresses);
+  EXPECT_TRUE(response.accountNumber.empty());
+  request.offset = 2;
+  request.limit = 256;
+  ASSERT_FALSE(page());
+  EXPECT_EQ(std::vector<uint32_t>{2}, response.indices);
+  EXPECT_EQ(std::vector<std::string>{addresses[2]}, response.addresses);
+  request.offset = 3;
+  ASSERT_FALSE(page());
+  EXPECT_TRUE(response.addresses.empty());
+  EXPECT_TRUE(response.indices.empty());
+
+  const auto invalid = make_error_code(CryptoNote::error::WRONG_PARAMETERS);
+  request.offset = 4;
+  EXPECT_EQ(invalid, page());
+  request.offset = 0;
+  request.limit = 257;
+  EXPECT_EQ(invalid, page());
+  request.limit = 1;
+  request.expectedAccountNumber = "unexpected";
+  EXPECT_EQ(invalid, page());
+  request.expectedAccountNumber.clear();
+  request.expectedDepositPageId[0] ^= 1;
+  EXPECT_EQ(invalid, page());
+  request.expectedDepositPageId = registry.depositPageId;
+  std::string address;
+  uint32_t index = 0;
+  ASSERT_FALSE(service->createPqDepositAddress(address, index));
+  EXPECT_EQ(invalid, page());
+  request.expectedDepositCount = 4;
+  request.offset = 3;
+  ASSERT_FALSE(page());
+  EXPECT_EQ(std::vector<uint32_t>{index}, response.indices);
+  EXPECT_EQ(std::vector<std::string>{address}, response.addresses);
+}
+
 // The conditional page must distinguish an unregistered account from a valid
 // empty tail. The legacy full-list result remains compatible with existing clients.
 TEST_F(PaymentGateTest, PagedDepositListingDistinguishesUnregisteredFromEmptyTail) {
@@ -767,8 +827,12 @@ TEST_F(PaymentGateTest, PagedDepositListingDistinguishesUnregisteredFromEmptyTai
 
   ListPqDepositAddressesPage::Request request;
   request.limit = 1;
-  request.expectedAccountNumber = "not-yet-registered";
+  request.expectedDepositPageId = std::string(64, 'a');
   ListPqDepositAddressesPage::Response response;
+  EXPECT_EQ(make_error_code(CryptoNote::error::WRONG_PARAMETERS),
+            service->listPqDepositAddressesPage(request, response));
+  request.expectedDepositPageId.clear();
+  request.expectedAccountNumber = "not-yet-registered";
   EXPECT_EQ(make_error_code(CryptoNote::error::ACCOUNT_NOT_REGISTERED),
             service->listPqDepositAddressesPage(request, response));
   std::vector<std::string> addresses;
