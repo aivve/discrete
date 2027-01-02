@@ -223,7 +223,7 @@ void NodeRpcProxy::workerThread(const INode::Callback& initialized_callback) {
     // exit path (normal and exception). Declared after `dispatcher` but before
     // `contextGroup`, so on scope exit it runs after the spawned contexts are joined
     // (contextGroup destroyed) but before `dispatcher` is destroyed.
-    Tools::ScopeExit httpClientGuard([this]() { m_httpClient.reset(); });
+    Tools::ScopeExit httpClientGuard([this]() { m_historyClient.reset(); m_httpClient.reset(); });
 
     ContextGroup contextGroup(dispatcher);
     m_context_group = &contextGroup;
@@ -697,6 +697,57 @@ std::error_code NodeRpcProxy::doGetConnections(std::vector<p2pConnection>& conne
   }
 
   return ec;
+}
+
+void NodeRpcProxy::getHistoryTransactions(std::vector<Crypto::Hash> ids, HistoryCallback done) {
+  std::unique_lock<std::mutex> lock(m_mutex);
+  if (m_state != STATE_INITIALIZED || ids.empty() || ids.size() > HISTORY_BATCH_SIZE) {
+    lock.unlock();
+    done(std::make_error_code(std::errc::invalid_argument), {});
+    return;
+  }
+  auto result = std::make_shared<std::vector<Transaction>>();
+  scheduleRequest([this, ids = std::move(ids), result]() -> std::error_code {
+    // A slow history lookup must not hold the shared sync/relay HTTP lock.
+    // Borrow the idle connection on this dispatcher only. A concurrent wallet
+    // may use its own connection while the first context is suspended.
+    auto client = std::move(m_historyClient);
+    try {
+      if (!client) {
+        if (m_daemon_ssl) {
+          client = std::make_unique<HttpClient>(*m_dispatcher, m_nodeHost, m_nodePort,
+                                                m_daemon_cert, "", !m_daemon_no_verify);
+        } else {
+          client = std::make_unique<HttpClient>(*m_dispatcher, m_nodeHost, m_nodePort);
+        }
+        // A batch spans several stream-buffer writes. Avoid a delayed ACK
+        // between the first write and the rest of the same HTTP request.
+        client->enableNoDelay();
+        client->setRequestTimeout(std::chrono::seconds(5));
+      }
+      COMMAND_RPC_GET_TRANSACTIONS::request req{};
+      COMMAND_RPC_GET_TRANSACTIONS::response resp{};
+      for (const auto& id : ids) req.txs_hashes.push_back(Common::podToHex(id));
+      JsonRpc::invokeJsonCommand(*client, m_daemon_path + "gettransactions", req, resp, "POST");
+      if (resp.status != CORE_RPC_STATUS_OK || resp.txs_as_hex.size() > ids.size())
+        return make_error_code(error::REQUEST_ERROR);
+      m_historyClient = std::move(client);
+      // Match by full transaction hash, never response position. A missing
+      // or malformed item should not discard valid siblings.
+      for (const auto& hex : resp.txs_as_hex) {
+        BinaryArray blob;
+        Transaction tx{};
+        Crypto::Hash hash{}, prefix{};
+        if (Common::fromHex(hex, blob) && parseAndValidateTransactionFromBinaryArray(blob, tx, hash, prefix)
+            && std::find(ids.begin(), ids.end(), hash) != ids.end()) {
+          result->push_back(std::move(tx));
+        }
+      }
+      return {};
+    } catch (const std::exception&) {
+      return make_error_code(error::NETWORK_ERROR);
+    }
+  }, [done = std::move(done), result](std::error_code ec) { done(ec, std::move(*result)); });
 }
 
 void NodeRpcProxy::getTransaction(const Crypto::Hash& transactionHash, CryptoNote::Transaction& transaction, const Callback& callback) {

@@ -141,7 +141,7 @@ public:
   std::error_code exportPaymentProof(const std::string& transactionHash, uint32_t recipientIndex, std::string& recordHex);
   std::error_code importPaymentProof(const std::string& recordHex, std::string& transactionHash);
   std::error_code getUnconfirmedTransactionHashes(const std::vector<std::string>& addresses, std::vector<std::string>& transactionHashes);
-  std::error_code getStatus(uint32_t& blockCount, uint32_t& knownBlockCount, uint32_t& localDaemonBlockCount, std::string& lastBlockHash, uint32_t& peerCount, uint64_t& minimalFee);
+  std::error_code getStatus(uint32_t& blockCount, uint32_t& knownBlockCount, uint32_t& localDaemonBlockCount, std::string& lastBlockHash, uint32_t& peerCount, uint64_t& minimalFee, uint64_t* pendingHistoryCount = nullptr);
   std::error_code validateAddress(const std::string& address, bool& isValid, std::string& _address, std::string& spendPublicKey, std::string& viewPublicKey);
   std::error_code signMessage(const std::string& message, const std::string& address, std::string& signature);
   std::error_code verifyMessage(const std::string& message, const std::string& signature, const std::string& address, bool& isValid);

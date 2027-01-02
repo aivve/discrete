@@ -157,6 +157,10 @@ void loadWindowsRootCertificates(boost::asio::ssl::context& context) {
       else {
         connect();
       }
+      if (m_noDelay) {
+        boost::system::error_code ignored;
+        m_connection.getSocket().set_option(boost::asio::ip::tcp::no_delay(true), ignored);
+      }
     }
 
     // HTTP/1.1 requires Host, and the request is serialized as HTTP/1.1. A daemon

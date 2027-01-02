@@ -182,6 +182,13 @@ public:
   virtual void getBlocks(const std::vector<Crypto::Hash>& blockHashes, std::vector<BlockDetails>& blocks, const Callback& callback) = 0;
   virtual void getBlocks(uint64_t timestampBegin, uint64_t timestampEnd, uint32_t blocksNumberLimit, std::vector<BlockDetails>& blocks, uint32_t& blocksNumberWithinTimestamps, const Callback& callback) = 0;
   virtual void getBlock(const uint32_t blockHeight, BlockDetails &block, const Callback& callback) = 0;
+  // Raw transactions for history repair, possibly partial or out of order.
+  // The callback owns its result and may run after the requesting wallet closes.
+  using HistoryCallback = std::function<void(std::error_code, std::vector<Transaction>)>;
+  static constexpr size_t HISTORY_BATCH_SIZE = 32;
+  virtual void getHistoryTransactions(std::vector<Crypto::Hash>, HistoryCallback done) {
+    done(std::make_error_code(std::errc::operation_not_supported), {});
+  }
   virtual void getTransaction(const Crypto::Hash& transactionHash, CryptoNote::Transaction& transaction, const Callback& callback) = 0;
   virtual void getTransactions(const std::vector<Crypto::Hash>& transactionHashes, std::vector<TransactionDetails>& transactions, const Callback& callback) = 0;
   virtual void getTransactionsByPaymentId(const Crypto::Hash& paymentId, std::vector<TransactionDetails>& transactions, const Callback& callback) = 0;

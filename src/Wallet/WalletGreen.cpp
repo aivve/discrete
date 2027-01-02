@@ -242,6 +242,7 @@ void WalletGreen::shutdown() {
 }
 
 void WalletGreen::doShutdown() {
+  stopHistoryRepair();
   stopBlockchainSynchronizer();
   m_blockchainSynchronizer.removeObserver(this);
 
@@ -543,6 +544,7 @@ void WalletGreen::load(const std::string& path, const std::string& password, std
   }
   m_logger(INFO, BRIGHT_WHITE) << "Container loaded, wallet count " << m_walletsContainer.size() <<
     ", balance " << m_currency.formatAmount(getActualBalance());
+  if (!m_offlineMode && m_pqConsumer) m_pqConsumer->startHistoryRepair(m_node);
 }
 
 void WalletGreen::load(const std::string& path, const std::string& password) {
@@ -902,36 +904,8 @@ void WalletGreen::loadWalletCache(std::unordered_set<Crypto::PublicKey>& addedKe
   // cursor + owned outputs from the persisted blob so it resumes instead of
   // rescanning from genesis. No-op when there is no PQ state or no consumer.
   restorePqStateBlob();
-  repairPqConfirmedHistory();
 
   m_logger(DEBUGGING) << "Container cache loaded";
-}
-
-void WalletGreen::repairPqConfirmedHistory() {
-  if (m_offlineMode || !m_pqConsumer) return;
-  const auto ids = m_pqConsumer->lockLedger()->confirmedHistoryRepairCandidates();
-  for (const auto& id : ids) {
-    try {
-      Transaction tx{};
-      std::promise<std::error_code> promise;
-      auto future = promise.get_future();
-      // The node callback runs independently. Never hold the ledger mutex while
-      // fetching; repair rechecks every cached association before changing a row.
-      m_node.getTransaction(id, tx, [&promise](std::error_code ec) { promise.set_value(ec); });
-      const auto ec = future.get();
-      if (ec || getObjectHash(tx) != id) {
-        m_logger(WARNING) << "Confirmed history repair deferred for " << Common::podToHex(id);
-        continue;
-      }
-      if (m_pqConsumer->lockLedger()->repairConfirmedHistory(tx)) {
-        m_logger(INFO) << "Repaired confirmed history for " << Common::podToHex(id);
-      }
-    } catch (const std::exception& e) {
-      // A missing transaction must not enter load()'s cache-reset fallback.
-      m_logger(WARNING) << "Confirmed history repair deferred for " << Common::podToHex(id)
-                        << ": " << e.what();
-    }
-  }
 }
 
 void WalletGreen::saveWalletCache(ContainerStorage& storage, const Crypto::chacha8_key& key, WalletSaveLevel saveLevel,
@@ -1672,8 +1646,11 @@ WalletTransaction pqRowToWalletTx(const PqWalletTransaction& h) {
   tx.timestamp = h.timestamp;
   tx.blockHeight = h.height;
   tx.hash = h.txid;
-  tx.totalAmount = h.netAmount;
-  tx.fee = h.fee;
+  // Keep the identity and confirmation height visible, but never report a
+  // provisional change output as a payment to older clients.
+  tx.historyPending = h.historyPending;
+  tx.totalAmount = h.historyPending ? 0 : h.netAmount;
+  tx.fee = h.historyPending ? 0 : h.fee;
   tx.creationTime = h.timestamp;
   tx.unlockHeight = 0;
   tx.extra.clear();
@@ -1824,6 +1801,14 @@ uint64_t WalletGreen::getPendingBalance(const std::string& address) const {
   return total >= available ? total - available : 0;
 }
 
+void WalletGreen::stopHistoryRepair() {
+  if (m_pqConsumer) m_pqConsumer->stopHistoryRepair();
+}
+
+size_t WalletGreen::getPendingHistoryCount() const {
+  return m_pqConsumer ? m_pqConsumer->lockLedger()->pendingHistoryCount() : 0;
+}
+
 size_t WalletGreen::getTransactionCount() const {
   throwIfNotInitialized();
   throwIfStopped();
@@ -1851,7 +1836,7 @@ size_t WalletGreen::getTransactionTransferCount(size_t transactionIndex) const {
   // A PQ history row reports one transfer per OUR address the tx touched (primary +
   // deposits); counterparties aren't recoverable from owned-output scanning.
   const auto row = m_pqConsumer ? m_pqConsumer->historyEntry(transactionIndex) : std::nullopt;
-  return row ? pqTransfersForTx(row->txid, row->netAmount).size() : 0;
+  return row && !row->historyPending ? pqTransfersForTx(row->txid, row->netAmount).size() : 0;
 }
 
 WalletTransfer WalletGreen::getTransactionTransfer(size_t transactionIndex, size_t transferIndex) const {
@@ -1859,7 +1844,7 @@ WalletTransfer WalletGreen::getTransactionTransfer(size_t transactionIndex, size
   throwIfStopped();
 
   const auto row = m_pqConsumer ? m_pqConsumer->historyEntry(transactionIndex) : std::nullopt;
-  if (row) {
+  if (row && !row->historyPending) {
     std::vector<WalletTransfer> transfers = pqTransfersForTx(row->txid, row->netAmount);
     if (transferIndex < transfers.size()) {
       return transfers[transferIndex];
@@ -1943,7 +1928,7 @@ WalletTransactionWithTransfers WalletGreen::getTransaction(const Crypto::Hash& t
   }
   WalletTransactionWithTransfers w;
   w.transaction = pqRowToWalletTx(*row);
-  w.transfers = pqTransfersForTx(row->txid, row->netAmount);
+  if (!row->historyPending) w.transfers = pqTransfersForTx(row->txid, row->netAmount);
   return w;
 }
 
@@ -2086,9 +2071,11 @@ bool WalletGreen::verifyMessage(const std::string &message, const std::string& a
 void WalletGreen::start() {
   m_logger(INFO, BRIGHT_WHITE) << "Starting container";
   m_stopped = false;
+  if (!m_offlineMode && m_pqConsumer) m_pqConsumer->startHistoryRepair(m_node);
 }
 
 void WalletGreen::stop() {
+  stopHistoryRepair();
   m_logger(INFO, BRIGHT_WHITE) << "Stopping container";
   m_stopped = true;
   m_eventOccurred.set();
@@ -3390,7 +3377,7 @@ std::vector<TransactionsInBlockInfo> WalletGreen::getTransactionsInBlocks(uint32
       }
       WalletTransactionWithTransfers w;
       w.transaction = pqRowToWalletTx(row);
-      w.transfers = pqTransfersForTx(row.txid, row.netAmount);
+      if (!row.historyPending) w.transfers = pqTransfersForTx(row.txid, row.netAmount);
       info.transactions.push_back(std::move(w));
     }
     result.push_back(std::move(info));

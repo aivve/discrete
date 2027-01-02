@@ -379,6 +379,9 @@ void PaymentGateService::runWalletService(const CryptoNote::Currency& currency, 
 
     Logging::LoggerRef(logger, "PaymentGateService")(Logging::INFO, Logging::BRIGHT_WHITE) << "JSON-RPC server stopped, stopping wallet service...";
 
+    // A final save can take longer than the first retry interval. Stop before
+    // taking the snapshot so no repair can race that save or initiate a retry.
+    wallet->stopHistoryRepair();
     try {
       service->saveWallet();
     } catch (std::exception& ex) {

@@ -441,6 +441,10 @@ bool WalletLedger::processTransaction(const TransactionPrefix& tx, const Crypto:
     const uint64_t oldFee = h.fee;
     const int64_t oldNet = h.netAmount;
     reclassifyHistoryRow(h, allOutputsSum);
+    if (h.historyPending && h.outgoing) {
+      h.historyPending = false;
+      m_repairs.erase(txid);
+    }
     if (h.outgoing != wasOutgoing || h.fee != oldFee || h.netAmount != oldNet) {
       affected = true;
     }
@@ -493,19 +497,42 @@ void WalletLedger::reclassifyHistoryRow(PqWalletTransaction& row, uint64_t allOu
   }
 }
 
-std::vector<Crypto::Hash> WalletLedger::confirmedHistoryRepairCandidates() const {
-  std::set<size_t> indices;
+void WalletLedger::indexHistoryRepairs() {
+  m_repairs.clear();
+  for (auto& row : m_history) row.historyPending = false;
   for (const auto& output : m_outputs) {
     if (!output.spent || output.spentHeight == UNCONFIRMED_HEIGHT ||
         output.spentTxid == Crypto::Hash{}) continue;
     const auto found = m_historyByTxid.find(output.spentTxid);
     if (found == m_historyByTxid.end()) continue;
-    const auto& row = m_history[found->second];
-    if (!row.outgoing && !row.coinbase && row.height == output.spentHeight)
-      indices.insert(found->second);
+    auto& row = m_history[found->second];
+    if (!row.outgoing && !row.coinbase && row.height == output.spentHeight) {
+      row.historyPending = true;
+      m_repairs.try_emplace(row.txid);
+    }
   }
+  if (m_repairs.empty()) return;
+  for (size_t i = 0; i < m_outputs.size(); ++i) {
+    const auto& o = m_outputs[i];
+    auto credit = m_repairs.find(o.txid);
+    if (credit != m_repairs.end()) credit->second.credits.push_back(i);
+    if (!o.spent) continue;
+    auto spender = m_repairs.find(o.spentTxid);
+    if (spender != m_repairs.end()) ++spender->second.spent;
+    for (const auto& other : o.otherPendingSpenders) {
+      auto conflict = m_repairs.find(other);
+      if (conflict != m_repairs.end()) ++conflict->second.spent;
+    }
+  }
+}
+
+std::vector<Crypto::Hash> WalletLedger::confirmedHistoryRepairCandidates() const {
   std::vector<Crypto::Hash> ids;
-  for (const auto index : indices) ids.push_back(m_history[index].txid);
+  ids.reserve(m_repairs.size());
+  for (const auto& item : m_repairs) ids.push_back(item.first);
+  std::sort(ids.begin(), ids.end(), [this](const Crypto::Hash& a, const Crypto::Hash& b) {
+    return m_historyByTxid.at(a) < m_historyByTxid.at(b);
+  });
   return ids;
 }
 
@@ -515,6 +542,8 @@ bool WalletLedger::repairConfirmedHistory(const Transaction& tx) {
   if (found == m_historyByTxid.end()) return false;
   auto& row = m_history[found->second];
   if (row.outgoing || row.coinbase || row.height == UNCONFIRMED_HEIGHT) return false;
+  const auto evidence = m_repairs.find(txid);
+  if (evidence == m_repairs.end() || evidence->second.spent != tx.inputs.size()) return false;
 
   // A partial debit would invent a fee. Require every actual input to match a
   // distinct, confirmed cached output spent by this same transaction.
@@ -542,16 +571,21 @@ bool WalletLedger::repairConfirmedHistory(const Transaction& tx) {
     if (pq.kemCt.size() != PQ_KEM_CIPHERTEXT_SIZE || pq.encPayload.size() != PQ_ENC_PAYLOAD_SIZE ||
         !add(allOutputsSum, output.amount)) return false;
   }
-  for (size_t i = 0; i < m_outputs.size(); ++i) {
+  // Every distinct input was matched above. Equality with the indexed spend
+  // count rules out extra cached debits without rescanning unrelated outputs.
+  for (const size_t i : evidence->second.credits) {
+    if (i >= m_outputs.size() || m_outputs[i].txid != txid) return false;
     const auto& output = m_outputs[i];
-    if (isSpentBy(output, txid) && inputs.count(i) == 0) return false;
-    if (output.txid != txid) continue;
     if (output.height != row.height || output.outputIndex >= tx.outputs.size() ||
         output.amount != tx.outputs[output.outputIndex].amount || !add(credited, output.amount)) return false;
   }
   if (allOutputsSum > debited || row.fee != 0 || row.netAmount < 0 ||
       credited != static_cast<uint64_t>(row.netAmount)) return false;
-  reclassifyHistoryRow(row, allOutputsSum);
+  row.fee = debited - allOutputsSum;
+  row.netAmount = static_cast<int64_t>(credited) - static_cast<int64_t>(debited);
+  row.outgoing = true;
+  row.historyPending = false;
+  m_repairs.erase(evidence);
   return true;
 }
 
@@ -821,6 +855,7 @@ void WalletLedger::rollbackToHeight(uint32_t h) {
   for (std::size_t i = 0; i < m_history.size(); ++i) {
     m_historyByTxid.emplace(m_history[i].txid, i);
   }
+  if (!m_repairs.empty()) indexHistoryRepairs();
   if (m_lastScannedHeight >= h && h > 0) {
     m_lastScannedHeight = h - 1;
   }
@@ -865,6 +900,7 @@ void WalletLedger::removeUnconfirmedTransaction(const Crypto::Hash& txid) {
   if (kept.size() != m_outputs.size()) {
     m_outputs = std::move(kept);
     m_byNullifier.clear();
+    if (!m_repairs.empty()) indexHistoryRepairs();
     for (std::size_t i = 0; i < m_outputs.size(); ++i) {
       m_byNullifier.emplace(m_outputs[i].nullifier, i);
     }
@@ -932,6 +968,7 @@ void WalletLedger::save(std::ostream& os) const {
 }
 
 void WalletLedger::clearScanCache() {
+  m_repairs.clear();
   m_outputs.clear();
   m_byNullifier.clear();
   m_history.clear();
@@ -1047,6 +1084,8 @@ void WalletLedger::load(std::istream& is) {
   }
   if (!is) {
     clearScanCache();
+  } else {
+    indexHistoryRepairs();
   }
 }
 

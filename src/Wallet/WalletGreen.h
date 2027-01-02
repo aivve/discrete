@@ -247,6 +247,9 @@ public:
   virtual uint64_t getPendingBalance(const std::string& address) const override;
 
   virtual size_t getTransactionCount() const override;
+  size_t getPendingHistoryCount() const override;
+  // Quiesce background changes before the service takes its final checkpoint.
+  void stopHistoryRepair();
   virtual WalletTransaction getTransaction(size_t transactionIndex) const override;
 
   virtual size_t getTransactionTransferCount(size_t transactionIndex) const override;
@@ -409,9 +412,6 @@ private:
   // save), and restore them from m_pqState into a live consumer (after load).
   void buildPqStateBlob(bool includeSentPayments = true);
   void restorePqStateBlob();
-  // One bounded pass on load; failed lookups preserve the cache and retry on
-  // the next open. No block replay or periodic repair requests are scheduled.
-  void repairPqConfirmedHistory();
   // Push the current deposit scheme + count into the live WalletLedger so its
   // scanner attributes incoming deposits. Safe no-op without a PQ consumer.
   void syncPqDepositConfigToState();

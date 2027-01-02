@@ -934,6 +934,29 @@ std::error_code InProcessNode::doGetBlocks(uint64_t timestampBegin, uint64_t tim
   return std::error_code();
 }
 
+void InProcessNode::getHistoryTransactions(std::vector<Crypto::Hash> ids, HistoryCallback done) {
+  std::unique_lock<std::mutex> lock(mutex);
+  if (state != INITIALIZED || ids.empty() || ids.size() > HISTORY_BATCH_SIZE) {
+    lock.unlock();
+    done(std::make_error_code(std::errc::invalid_argument), {});
+    return;
+  }
+  boost::asio::post(ioService, [this, ids = std::move(ids), done = std::move(done)]() mutable {
+    std::list<Transaction> found;
+    std::list<Crypto::Hash> missed;
+    std::error_code ec;
+    try {
+      ec = core.executeLocked([&] {
+        core.getTransactions(ids, found, missed, true);
+        return std::error_code{};
+      });
+    } catch (const std::exception&) {
+      ec = std::make_error_code(std::errc::io_error);
+    }
+    done(ec, std::vector<Transaction>(std::make_move_iterator(found.begin()), std::make_move_iterator(found.end())));
+  });
+}
+
 void InProcessNode::getTransaction(const Crypto::Hash& transactionHash, CryptoNote::Transaction& transaction, const Callback& callback) {
   std::unique_lock<std::mutex> lock(mutex);
   if (state != INITIALIZED) {

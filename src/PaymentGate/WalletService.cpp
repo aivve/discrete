@@ -220,6 +220,7 @@ PaymentService::TransactionRpcInfo convertTransactionWithTransfersToTransactionR
   const CryptoNote::WalletTransactionWithTransfers& transactionWithTransfers) {
 
   PaymentService::TransactionRpcInfo transactionInfo;
+  transactionInfo.historyPending = transactionWithTransfers.transaction.historyPending;
 
   transactionInfo.state = static_cast<uint8_t>(transactionWithTransfers.transaction.state);
   transactionInfo.transactionHash = Common::podToHex(transactionWithTransfers.transaction.hash);
@@ -2215,7 +2216,7 @@ std::error_code WalletService::getUnconfirmedTransactionHashes(const std::vector
   return std::error_code();
 }
 
-std::error_code WalletService::getStatus(uint32_t& blockCount, uint32_t& knownBlockCount, uint32_t& localDaemonBlockCount, std::string& lastBlockHash, uint32_t& peerCount, uint64_t& minimalFee) {
+std::error_code WalletService::getStatus(uint32_t& blockCount, uint32_t& knownBlockCount, uint32_t& localDaemonBlockCount, std::string& lastBlockHash, uint32_t& peerCount, uint64_t& minimalFee, uint64_t* pendingHistoryCount) {
   try {
     System::EventLock lk(readyEvent);
 
@@ -2223,6 +2224,7 @@ std::error_code WalletService::getStatus(uint32_t& blockCount, uint32_t& knownBl
     peerCount = static_cast<uint32_t>(node.getPeerCount());
     blockCount = wallet.getBlockCount();
     localDaemonBlockCount = node.getLocalBlockCount();
+    if (pendingHistoryCount) *pendingHistoryCount = wallet.getPendingHistoryCount();
     minimalFee = node.getMinimalFee();
 
     // initBlockchain() guarantees at least the genesis hash, so blockCount >= 1 and

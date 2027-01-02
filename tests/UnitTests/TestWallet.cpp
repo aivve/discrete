@@ -982,6 +982,123 @@ TEST(PqWalletLoadFailure, SuccessfulLoadStillRetainsItsSecrets) {
   boost::filesystem::remove(path);
 }
 
+namespace {
+class DeferredHistoryNode : public INodeDummyStub {
+public:
+  void getHistoryTransactions(std::vector<Crypto::Hash> ids, HistoryCallback done) override {
+    std::lock_guard<std::mutex> guard(mutex);
+    EXPECT_FALSE(reply);
+    request = std::move(ids);
+    reply = std::move(done);
+    received.notify_one();
+  }
+
+  bool next(std::vector<Crypto::Hash>& ids, HistoryCallback& done) {
+    std::unique_lock<std::mutex> lock(mutex);
+    if (!received.wait_for(lock, std::chrono::seconds(5), [&] { return bool(reply); })) return false;
+    ids = std::move(request);
+    done = std::move(reply);
+    reply = {};
+    return true;
+  }
+
+  std::mutex mutex;
+  std::condition_variable received;
+  std::vector<Crypto::Hash> request;
+  HistoryCallback reply;
+};
+}
+
+TEST(PqWalletIntegration, BackgroundHistoryBatchesRetryPersistAndCancel) {
+  Logging::ConsoleLogger logger(Logging::ERROR);
+  Crypto::SecretKey seed{};
+  seed.data[0] = 19;
+  const auto mine = derivePqWalletKeys(seed);
+  seed.data[0] = 37;
+  const auto payer = derivePqWalletKeys(seed);
+  DeferredHistoryNode node;
+  WalletLedgerConsumer consumer(mine, SynchronizationStart{}, logger);
+  std::unordered_map<Crypto::Hash, Transaction> spends;
+  WalletLedger ledger(mine);
+  const size_t count = INode::HISTORY_BATCH_SIZE + 1;
+  for (size_t i = 0; i < count; ++i) {
+    const auto funding = makePqPayTo(payer, mine, 8001, 8000, static_cast<uint8_t>(i + 1));
+    ASSERT_TRUE(ledger.processTransaction(funding, getObjectHash(funding), 1));
+    const auto inputs = ledger.spendableInputs();
+    ASSERT_FALSE(inputs.empty());
+    const auto tx = buildPqTransaction({inputs.back()}, {PqSendOutput{mine.viewPub, mine.spendPub, 7994}},
+                                       mine.spendPub, mine.spendSk);
+    const auto id = getObjectHash(tx);
+    ASSERT_TRUE(ledger.processTransaction(tx, id, 2));
+    spends.emplace(id, tx);
+    auto& damaged = const_cast<PqWalletTransaction&>(*ledger.historyByTxid(id));
+    damaged.outgoing = false;
+    damaged.netAmount = 7994;
+    damaged.fee = 0;
+  }
+  std::stringstream original;
+  ledger.save(original);
+  consumer.lockLedger()->load(original);
+  ASSERT_EQ(consumer.lockLedger()->pendingHistoryCount(), count);
+  consumer.startHistoryRepair(node);
+  std::vector<Crypto::Hash> ids;
+  INode::HistoryCallback reply;
+  ASSERT_TRUE(node.next(ids, reply));
+  ASSERT_EQ(ids.size(), INode::HISTORY_BATCH_SIZE);
+  const auto missing = ids.front();
+  // Live reads remain possible while the node withholds the first response.
+  ASSERT_TRUE(consumer.historyEntry(missing)->historyPending);
+  EXPECT_EQ(consumer.lockLedger()->balance(), count * 7994);
+  std::vector<Transaction> partial;
+  for (size_t i = ids.size() - 1; i > 0; --i) partial.push_back(spends.at(ids[i]));
+  reply({}, std::move(partial));
+  ASSERT_TRUE(node.next(ids, reply));
+  ASSERT_EQ(ids.size(), 1u);
+  EXPECT_EQ(consumer.lockLedger()->pendingHistoryCount(), 2u);
+  reply({}, {spends.at(ids.front())});
+  ASSERT_TRUE(node.next(ids, reply));
+  ASSERT_EQ(ids, std::vector<Crypto::Hash>{missing});
+  std::stringstream checkpoint;
+  consumer.lockLedger()->save(checkpoint);
+  consumer.stopHistoryRepair();
+  reply({}, {spends.at(missing)}); // The old response cannot alter a stopped session.
+  EXPECT_EQ(consumer.lockLedger()->pendingHistoryCount(), 1u);
+  consumer.lockLedger()->load(checkpoint);
+  consumer.startHistoryRepair(node);
+  ASSERT_TRUE(node.next(ids, reply));
+  ASSERT_EQ(ids, std::vector<Crypto::Hash>{missing});
+  reply(std::make_error_code(std::errc::timed_out), {});
+  ASSERT_TRUE(node.next(ids, reply));
+  ASSERT_EQ(ids, std::vector<Crypto::Hash>{missing});
+  reply({}, {spends.at(missing)});
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  while (consumer.lockLedger()->pendingHistoryCount() && std::chrono::steady_clock::now() < deadline)
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  consumer.stopHistoryRepair();
+  ASSERT_EQ(consumer.lockLedger()->pendingHistoryCount(), 0u);
+  for (const auto& entry : spends) {
+    const auto row = consumer.historyEntry(entry.first);
+    ASSERT_TRUE(row);
+    EXPECT_FALSE(row->historyPending);
+    EXPECT_EQ(row->fee, 6u);
+    EXPECT_EQ(row->netAmount, -6);
+  }
+  EXPECT_EQ(consumer.lockLedger()->balance(), count * 7994);
+
+  // Detach the confirmed block while a batch is outstanding.
+  original.clear();
+  original.seekg(0);
+  consumer.lockLedger()->load(original);
+  consumer.startHistoryRepair(node);
+  ASSERT_TRUE(node.next(ids, reply));
+  consumer.lockLedger()->rollbackToHeight(2);
+  reply({}, {spends.at(ids.front())});
+  consumer.stopHistoryRepair();
+  EXPECT_EQ(consumer.lockLedger()->pendingHistoryCount(), 0u);
+  EXPECT_FALSE(consumer.historyEntry(ids.front()));
+  EXPECT_EQ(consumer.lockLedger()->balance(), count * 8000);
+}
+
 TEST(PqWalletIntegration, IncomingTransactionCreditsNativeBalance) {
   System::Dispatcher dispatcher;
   Logging::ConsoleLogger logger(Logging::ERROR);

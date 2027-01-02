@@ -44,6 +44,8 @@ public:
   // Exposed mainly so tests can exercise the timeout path without waiting out
   // the real production duration.
   void setRequestTimeout(std::chrono::milliseconds timeout);
+  // Opt in before connecting. Reapplied on each new connection.
+  void enableNoDelay() { m_noDelay = true; }
 
 private:
   void connect();
@@ -76,6 +78,7 @@ private:
   uint16_t m_port;
 
   bool m_connected{ false };
+  bool m_noDelay{ false };
   System::TcpConnection m_connection;
   std::unique_ptr<System::TcpStreambuf> m_streamBuf;
   std::unique_ptr<System::SslTcpStreambuf> m_sslStreamBuf;

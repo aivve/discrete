@@ -535,8 +535,10 @@ TEST_F(PaymentGateTest, GetStatusReportsALastBlockHash) {
   uint32_t blockCount = 0, knownBlockCount = 0, localDaemonBlockCount = 0, peerCount = 0;
   uint64_t minimalFee = 0;
   std::string lastBlockHash;
+  uint64_t pending = 1;
   ASSERT_FALSE(service->getStatus(blockCount, knownBlockCount, localDaemonBlockCount,
-                                  lastBlockHash, peerCount, minimalFee));
+                                  lastBlockHash, peerCount, minimalFee, &pending));
+  EXPECT_EQ(pending, 0u);
   EXPECT_GE(blockCount, 1u);
   EXPECT_EQ(lastBlockHash.size(), 64u);
   EXPECT_NE(lastBlockHash, std::string(64, '0'));

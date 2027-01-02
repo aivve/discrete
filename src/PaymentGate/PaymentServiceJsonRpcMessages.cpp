@@ -83,6 +83,7 @@ void GetStatus::Request::serialize(CryptoNote::ISerializer& serializer) {
 }
 
 void GetStatus::Response::serialize(CryptoNote::ISerializer& serializer) {
+  serializer(pendingHistoryCount, "pendingHistoryCount");
   serializer(blockCount, "blockCount");
   serializer(knownBlockCount, "knownBlockCount");
   serializer(localDaemonBlockCount, "localDaemonBlockCount");
@@ -335,6 +336,7 @@ void TransferRpcInfo::serialize(CryptoNote::ISerializer& serializer) {
 }
 
 void TransactionRpcInfo::serialize(CryptoNote::ISerializer& serializer) {
+  serializer(historyPending, "historyPending");
   serializer(state, "state");
   serializer(transactionHash, "transactionHash");
   serializer(blockIndex, "blockIndex");

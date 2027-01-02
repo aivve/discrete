@@ -18,6 +18,8 @@
 #include "WalletLedgerConsumer.h"
 
 #include <algorithm>
+#include <condition_variable>
+#include "INode.h"
 #include <sstream>
 #include "Transfers/SynchronizationState.h"
 
@@ -39,6 +41,117 @@ WalletLedgerConsumer::WalletLedgerConsumer(const PqWalletKeys& keys, const Synch
 WalletLedgerConsumer::WalletLedgerConsumer(const PqTrackingKeys& keys, const SynchronizationStart& syncStart,
                        Logging::ILogger& logger)
     : m_state(keys), m_syncStart(syncStart), m_logger(logger, "WalletLedgerConsumer") {}
+
+struct WalletLedgerConsumer::HistoryRepair {
+  std::mutex mutex;
+  std::condition_variable wake;
+  bool stopped = false;
+  bool ready = false;
+  std::error_code error;
+  std::vector<Transaction> transactions;
+};
+
+WalletLedgerConsumer::~WalletLedgerConsumer() {
+  stopHistoryRepair();
+}
+
+void WalletLedgerConsumer::stopHistoryRepair() {
+  if (!m_historyRepair) return;
+  {
+    std::lock_guard<std::mutex> lock(m_historyRepair->mutex);
+    m_historyRepair->stopped = true;
+  }
+  m_historyRepair->wake.notify_one();
+  if (m_historyThread.joinable()) m_historyThread.join();
+  m_historyRepair.reset();
+}
+
+void WalletLedgerConsumer::startHistoryRepair(INode& source) {
+  if (m_historyRepair || !lockLedger()->pendingHistoryCount()) return;
+
+  // Join the worker before destruction. Node callbacks own just the mailbox, never the wallet.
+  try {
+    auto state = std::make_shared<HistoryRepair>();
+    m_historyThread = std::thread([state, consumer = this, node = &source] {
+      try {
+        unsigned delay = 1;
+        size_t limit = INode::HISTORY_BATCH_SIZE;
+        size_t resume = 0;
+        for (;;) {
+          auto ids = consumer->lockLedger()->confirmedHistoryRepairCandidates();
+          if (ids.empty()) return;
+          // After a failed batch, give the remaining IDs a turn before retrying
+          // the same endpoint data. A single oversized reply must not starve them.
+          resume %= ids.size();
+          std::rotate(ids.begin(), ids.begin() + resume, ids.end());
+          bool failed = false;
+          for (size_t pos = 0; pos < ids.size(); pos += limit) {
+            std::vector<Crypto::Hash> batch;
+            {
+              auto ledger = consumer->lockLedger();
+              for (size_t i = pos; i < std::min(ids.size(), pos + limit); ++i) {
+                const auto row = ledger->historyByTxid(ids[i]);
+                if (row && row->historyPending) batch.push_back(ids[i]);
+              }
+            }
+            if (batch.empty()) continue;
+            {
+              std::lock_guard<std::mutex> lock(state->mutex);
+              if (state->stopped) return;
+              state->ready = false;
+            }
+            node->getHistoryTransactions(batch, [state](std::error_code ec, std::vector<Transaction> txs) {
+              std::lock_guard<std::mutex> lock(state->mutex);
+              if (state->stopped) return;
+              state->error = ec;
+              state->transactions = std::move(txs);
+              state->ready = true;
+              state->wake.notify_one();
+            });
+            std::unique_lock<std::mutex> lock(state->mutex);
+            state->wake.wait(lock, [&] { return state->ready || state->stopped; });
+            if (state->stopped || state->error == std::errc::operation_not_supported) return;
+            if (state->error) {
+              // Stop the pass on transport failure. Reduce the response size
+              // on retry, including when one large batch exceeds the RPC cap.
+              resume += pos + batch.size();
+              failed = true;
+              break;
+            }
+            auto txs = std::move(state->transactions);
+            lock.unlock();
+            for (const auto& tx : txs) {
+              const auto id = getObjectHash(tx);
+              if (std::find(batch.begin(), batch.end(), id) == batch.end()) continue;
+              // Re-check the live attribution under the ledger lock after
+              // the round trip. Normal cache saves retain each repaired row.
+              consumer->lockLedger()->repairConfirmedHistory(tx);
+            }
+          }
+          const size_t remaining = consumer->lockLedger()->pendingHistoryCount();
+          if (!remaining) return;
+          // Do not immediately replay a large unanswered pass. A single
+          // partial batch starts at one second; larger backlogs wait longer.
+          if (!failed) {
+            const size_t batches = (remaining + INode::HISTORY_BATCH_SIZE - 1) / INode::HISTORY_BATCH_SIZE;
+            delay = std::max(delay, static_cast<unsigned>(std::min<size_t>(60, batches)));
+          }
+          if (!failed) resume = 0;
+          limit = failed ? std::max<size_t>(1, limit / 2) : INode::HISTORY_BATCH_SIZE;
+          std::unique_lock<std::mutex> lock(state->mutex);
+          if (state->wake.wait_for(lock, std::chrono::seconds(delay), [&] { return state->stopped; })) return;
+          delay = std::min(60u, delay * 2);
+        }
+      } catch (const std::exception&) {
+        // Preserve the pending mark and the original row if the node shuts
+        // down or worker resources are exhausted. A later open can resume.
+      }
+    });
+    m_historyRepair = std::move(state);
+  } catch (const std::exception& e) {
+    m_logger(Logging::WARNING) << "Could not start history repair: " << e.what();
+  }
+}
 
 std::optional<PqWalletTransaction> WalletLedgerConsumer::historyEntry(size_t index) const {
   std::lock_guard<std::mutex> lock(m_mutex);

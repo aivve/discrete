@@ -105,6 +105,7 @@ struct PqWalletTransaction {
   bool         outgoing = false; // true if this tx spends any owned output
   bool         coinbase = false; // true if this row credits a mined (TX_COINBASE) output
   Crypto::Hash paymentId{};      // classic CryptoNote payment id from tx_extra (zero = none)
+  bool historyPending = false; // Derived on load, never written to the cache.
 };
 
 class WalletLedger {
@@ -206,6 +207,7 @@ public:
   // Confirmed rows marked incoming despite spending cached owned outputs.
   // Detection needs no transaction fetch; returned identities keep history order.
   std::vector<Crypto::Hash> confirmedHistoryRepairCandidates() const;
+  size_t pendingHistoryCount() const { return m_repairs.size(); }
   // Repair only the history classification from the exact transaction. All
   // inputs must be attributable; incomplete or inconsistent evidence is refused.
   // Outputs, reservations, history identity/order and scan height never change.
@@ -263,6 +265,13 @@ private:
   std::unordered_map<Crypto::Hash, std::size_t> m_byNullifier;
 
   // Transaction-history view + txid -> index, for O(1) upsert (pool -> confirmed).
+  // Only suspect confirmed rows need a reverse index. Rebuild after compaction.
+  struct RepairEvidence {
+    size_t spent = 0;
+    std::vector<size_t> credits;
+  };
+  std::unordered_map<Crypto::Hash, RepairEvidence> m_repairs;
+  void indexHistoryRepairs();
   std::vector<PqWalletTransaction> m_history;
   std::unordered_map<Crypto::Hash, std::size_t> m_historyByTxid;
 

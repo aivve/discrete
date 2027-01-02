@@ -133,6 +133,7 @@ struct GetStatus {
   };
 
   struct Response {
+    uint64_t pendingHistoryCount = 0;
     uint32_t blockCount;
     uint32_t knownBlockCount;
     uint32_t localDaemonBlockCount;
@@ -504,6 +505,7 @@ struct TransferRpcInfo {
 };
 
 struct TransactionRpcInfo {
+  bool historyPending = false;
   uint8_t state;
   std::string transactionHash;
   uint32_t blockIndex;

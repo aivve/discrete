@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
@@ -43,6 +44,7 @@
 
 namespace CryptoNote {
 
+class INode;
 class SynchronizationState;
 
 
@@ -59,6 +61,10 @@ public:
              Logging::ILogger& logger);
   WalletLedgerConsumer(const PqTrackingKeys& keys, const SynchronizationStart& syncStart,
              Logging::ILogger& logger);
+
+  ~WalletLedgerConsumer();
+  void startHistoryRepair(INode& source);
+  void stopHistoryRepair();
 
   // Hold the guard across related reads. Copy any row or collection needed
   // after releasing it, particularly before calling another wallet component.
@@ -100,6 +106,10 @@ public:
   void removeUnconfirmedTransaction(const Crypto::Hash& transactionHash) override;
 
 private:
+  struct HistoryRepair;
+  std::shared_ptr<HistoryRepair> m_historyRepair;
+  std::thread m_historyThread;
+
   // Scan one transaction (given its reader) at a height + block timestamp; returns
   // true if owned. timestamp is 0 for mempool transactions.
   void rebuildKnownPoolTxIds();
